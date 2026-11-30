@@ -619,3 +619,12 @@ test("an expired hold cannot be confirmed from the bot", async () => {
   assert.equal(res.json.confirmed, false, "expired hold is not reported as confirmed");
   assert.equal(String(res.json.candidateNumber || ""), "", "expired hold is not reported as a registration");
 });
+
+test("registration cards are operable by keyboard, not mouse only", async () => {
+  const src = await readFile(path.join(HERE, "..", "app.js"), "utf8");
+  assert.match(src, /function makeCardsAccessible\(\)/, "card a11y helper exists");
+  assert.match(src, /el\.innerHTML = [\s\S]{0,200}?makeCardsAccessible\(\);/, "render() applies it to every step");
+  assert.match(src, /setAttribute\("role", isRadio \? "radio" : "button"\)/, "cards get button/radio roles");
+  assert.match(src, /setAttribute\("tabindex", blocked \? "-1" : "0"\)/, "selectable cards are tab stops");
+  assert.match(src, /addEventListener\("keydown"/, "Enter/Space activate the focused card");
+});
