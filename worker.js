@@ -10,7 +10,7 @@ const GAS_ROUTE_CLEAR = "/" + "clear";
 const GAS_ROUTE_PHONE = (phone) => "/" + "Phone/998" + phone;
 
 const ALLOWED_PATH =
-  /^(\/?|\/search|\/change-speaking-slot|\/Slot\/[^/?]+|\/Phone\/[^/?]+|\/Key\/[^/?]+|\/admin\/.+)(\?.*)?$/;
+  /^(\/?|\/search|\/change-speaking-slot|\/telegram-status|\/Slot\/[^/?]+|\/Phone\/[^/?]+|\/Key\/[^/?]+|\/admin\/.+)(\?.*)?$/;
 const EXPECTED_ADMIN_HASH =
   "4e00966f7d1e666e33b9f63bfad60646e023890a664d10a2e9df11331c46d976";
 
@@ -143,6 +143,37 @@ async function handleApi(request, env, url, ctx) {
     return handleChangeSpeakingSlot(request, env, parsedBody, ctx);
   }
 
+  // GET /telegram-status?Phone=...&cn=... — is this registration confirmed in
+  // the bot yet? The success page polls this while the student follows the link.
+  // Both the candidate number AND the phone must match the same row: the pair is
+  // the same proof the bot demands before it releases results, so a phone alone
+  // must never reveal a candidate number.
+  if (subPath === "/telegram-status" && request.method === "GET") {
+    const db = env.MOCK_DB;
+    const cn = String(qsParams.cn || "").trim();
+    const phone = normPhone9(qsParams.Phone || qsParams.phone);
+    if (!db) return jsonResp({ linked: false, error: "DB not bound" }, 500);
+    if (!cn || !phone) {
+      return jsonResp({ ok: false, error: "candidate number and phone required" }, 400);
+    }
+    let regs = (await db.get("Registrations", "json")) || [];
+    if (!Array.isArray(regs)) regs = [];
+    regs = regs.map(correctRegistration);
+    const row = regs.find((r) => {
+      const rCN = String(r.CandidateNumber || r.candidatenumber || "").trim();
+      return rCN === cn && normPhone9(r.Phone || r.phone) === phone;
+    });
+    if (!row) return jsonResp({ ok: true, linked: false, confirmed: false, candidateNumber: "" }, 200);
+    const users = (await db.get("TelegramUsers", "json")) || {};
+    const linked = tgChatsForPhone(users, row.Phone || row.phone).length > 0;
+    return jsonResp({
+      ok: true,
+      linked: !!linked,
+      confirmed: row.Confirmed === true,
+      candidateNumber: String(row.CandidateNumber || row.candidatenumber || ""),
+    }, 200);
+  }
+
   // ----------------------------------------------------------
   // ALL THREE SHEETS served from Cloudflare KV Edge Database
   // ----------------------------------------------------------
@@ -254,12 +285,24 @@ async function handleKV(request, env, subPath, qsParams, parsedBody, ctx) {
     globalThis.__gasUrlLogged = true;
     console.log("Worker bound to GAS_URL", { sourcedFromEnv: !!env.GAS_URL, targetUrl });
   }
+  const gasRow = payload && typeof payload === "object" && !Array.isArray(payload) ? payload : null;
   const tunnelPayload = {
     method: method,
     sheet: sheet,
     path: subPath,
     query: qsParams,
-    body: parsedBody,
+    // Apps Script appends a sheet row from the TOP LEVEL of `body`. Sending the
+    // {data:{...}} wrapper left every column blank, which is why phone numbers
+    // (and the rest of the row) never reached the sheet. Spread the row flat
+    // and keep `data` for handlers that still unwrap it.
+    body:
+      sheet === "Registrations" && gasRow
+        ? Object.assign({}, gasRow, {
+            data: gasRow,
+            Phone: gasRow.Phone || gasRow.phone || "",
+            PhoneText: "'" + String(gasRow.Phone || gasRow.phone || ""),
+          })
+        : parsedBody,
   };
 
   // Run one sync attempt against the GAS endpoint and resolve to a status.
@@ -371,26 +414,29 @@ async function handleKV(request, env, subPath, qsParams, parsedBody, ctx) {
     // --- POST: add a new registration ---
     if (method === "POST" && payload) {
       correctRegistration(payload);
-      // Duplicate phone check using normalized last 9 digits and name
+      // A phone may hold several candidates (siblings, one shared handset).
+      // The identity of a registration is phone + name: the SAME person
+      // registering again — typically from a new device, where no local state
+      // survives — updates their own row instead of being rejected, so their
+      // session and speaking slot follow the latest registration.
       const phone = payload.Phone;
-      if (phone) {
-        const cleanPhone = String(phone).replace(/\D/g, "").slice(-9);
-        const cleanName = String(payload.Name || payload.name || "").trim().toLowerCase();
-        const exists = rows.some((r) => {
+      const cleanPhone = phone ? String(phone).replace(/\D/g, "").slice(-9) : "";
+      const cleanName = String(payload.Name || payload.name || "").trim().toLowerCase();
+      let existingRow = null;
+      if (cleanPhone && cleanName) {
+        existingRow = rows.find((r) => {
           const rp = String(r.Phone || r.phone || "").replace(/\D/g, "").slice(-9);
           const rn = String(r.Name || r.name || "").trim().toLowerCase();
           return rp === cleanPhone && rn === cleanName;
-        });
-        if (exists) {
-          return new Response(JSON.stringify({ error: "DUPLICATE_PHONE" }), {
-            status: 409,
-            headers: corsHeaders,
-          });
-        }
+        }) || null;
       }
+
       // --- Authoritative scheduling validation (Main + Speaking) ---
+      // For an update the candidate's own row is excluded from the seat count.
+      const ownCn = existingRow ? String(existingRow.CandidateNumber || existingRow.candidatenumber || "").trim() : "";
       try {
-        const conflict = await validateScheduling(db, rows, payload);
+        const roster = ownCn ? rows.filter((r) => String(r.CandidateNumber || r.candidatenumber || "").trim() !== ownCn) : rows;
+        const conflict = await validateScheduling(db, roster, payload);
         if (conflict) {
           return new Response(JSON.stringify({ error: conflict }), {
             status: 409,
@@ -400,18 +446,53 @@ async function handleKV(request, env, subPath, qsParams, parsedBody, ctx) {
       } catch (vErr) {
         console.warn("Scheduling validation skipped (non-fatal):", vErr);
       }
-      payload.CandidateNumber = generateUniqueCandidateNumber(rows);
-      rows.push(payload);
+
+      let updated = false;
+      let candidateNumber;
+      if (existingRow) {
+        updated = true;
+        candidateNumber = existingRow.CandidateNumber || existingRow.candidatenumber || generateUniqueCandidateNumber(rows);
+        ["Session", "SpeakingTime", "MainTime", "ExamType", "Phone", "School", "Instructions", "RegistrationMode"].forEach((k) => {
+          if (payload[k] !== undefined) existingRow[k] = payload[k];
+        });
+        // Keep the lowercase mirrors some paths rely on in sync.
+        if (payload.SpeakingTime !== undefined) existingRow.speakingtime = payload.SpeakingTime;
+        if (payload.MainTime !== undefined) existingRow.maintime = payload.MainTime;
+        existingRow.Timestamp = payload.Timestamp || new Date().toISOString();
+        existingRow.Confirmed = false; // slots changed → confirm in the bot again
+        existingRow.CandidateNumber = candidateNumber;
+      } else {
+        candidateNumber = generateUniqueCandidateNumber(rows);
+        payload.CandidateNumber = candidateNumber;
+        payload.Confirmed = false; // registration completes only after the bot link
+        rows.push(payload);
+      }
       rows = rows.map(correctRegistration);
       await db.put("Registrations", JSON.stringify(rows));
       bgSync(); // background sync to Google Sheets
+
+      // Race guard: if two requests claimed the last seat at the same moment,
+      // the later one loses it and is told the slot is full.
+      try {
+        if (payload.SpeakingTime) {
+          const dropped = await releaseOverbookedSlot(db, candidateNumber);
+          if (dropped) {
+            return new Response(JSON.stringify({ error: "SPEAKING_SLOT_FULL" }), {
+              status: 409,
+              headers: corsHeaders,
+            });
+          }
+        }
+      } catch (e) {
+        console.warn("Slot convergence check skipped:", e);
+      }
 
       // --- NEW: Registration Notification for already-linked Telegram users (using normalized last 9 digits) ---
       if (token && phone) {
         try {
           const users = await db.get("TelegramUsers", "json") || {};
           const cleanPhone = phone.replace(/\D/g, "").slice(-9);
-          const cid = users[cleanPhone];
+          const cid = tgFirstChat(users, cleanPhone);
           if (cid) {
             let settings = await db.get("Settings", "json") || {};
             let testDateStr = "";
@@ -441,10 +522,19 @@ async function handleKV(request, env, subPath, qsParams, parsedBody, ctx) {
       }
       // ----------------------------------------------------------------------
 
-      return new Response(JSON.stringify({ created: 1, candidateNumber: payload.CandidateNumber }), {
-        status: 201,
-        headers: corsHeaders,
-      });
+      return new Response(
+        JSON.stringify({
+          created: updated ? 0 : 1,
+          updated: updated ? 1 : 0,
+          candidateNumber: candidateNumber,
+          confirmed: false,
+          requiresTelegram: true,
+        }),
+        {
+          status: updated ? 200 : 201,
+          headers: corsHeaders,
+        }
+      );
     }
 
     // --- DELETE /Phone/{phone}: remove a registration ---
@@ -487,7 +577,7 @@ async function handleKV(request, env, subPath, qsParams, parsedBody, ctx) {
         if (token) {
           try {
             const users = await db.get("TelegramUsers", "json") || {};
-            const cid = users[cleanPhoneToDel];
+            const cid = tgFirstChat(users, cleanPhoneToDel);
             if (cid) {
               const cancelTexts = await loadBotTexts(db);
               await sendTelegram(token, "sendMessage", {
@@ -499,9 +589,15 @@ async function handleKV(request, env, subPath, qsParams, parsedBody, ctx) {
           } catch (e) {}
         }
 
+        const claimedNameForDel = String(request.headers.get("x-candidate-name") || "").trim().toLowerCase();
         rows = rows.map(correctRegistration).filter((r) => {
           const rp = String(r.Phone || r.phone || "").replace(/\D/g, "").slice(-9);
-          return rp !== cleanPhoneToDel;
+          if (rp !== cleanPhoneToDel) return true;
+          // Shared phone: remove only the named candidate; admin without a name
+          // clears every registration on that phone.
+          if (isAdmin && !claimedNameForDel) return false;
+          const nm = String(r.Name || r.name || "").trim().toLowerCase();
+          return claimedNameForDel ? nm !== claimedNameForDel : false;
         });
         await db.put("Registrations", JSON.stringify(rows));
 
@@ -533,10 +629,52 @@ async function handleKV(request, env, subPath, qsParams, parsedBody, ctx) {
         correctRegistration(payload);
         const phoneToUpdate = decodeURIComponent(parts[1]);
         const cleanPhoneToUpdate = phoneToUpdate.replace(/\D/g, "").slice(-9);
+        // Two candidates can share a phone: only touch the row the caller names.
+        const reqName = String(request.headers.get("X-Candidate-Name") || "").trim().toLowerCase();
+        // An admin may edit any row; a candidate must prove the row is theirs
+        // with the name on it (a guessed phone number alone is not enough).
+        const providedHash = String(request.headers.get("x-admin-hash") || "");
+        const isAdmin = providedHash === EXPECTED_ADMIN_HASH;
+        if (!isAdmin) {
+          if (!reqName) {
+            return new Response(
+              JSON.stringify({ error: "Unauthorized: candidate name required" }),
+              { status: 403, headers: corsHeaders },
+            );
+          }
+          const owns = rows.some((r) => {
+            const rp = String(r.Phone || r.phone || "").replace(/\D/g, "").slice(-9);
+            const nm = String(r.Name || r.name || "").trim().toLowerCase();
+            return rp === cleanPhoneToUpdate && nm === reqName;
+          });
+          if (!owns) {
+            return new Response(
+              JSON.stringify({ error: "Unauthorized: name does not match this registration" }),
+              { status: 403, headers: corsHeaders },
+            );
+          }
+          // Identity and confirmation stay server-controlled: a candidate cannot
+          // rename, move the row to another phone, claim another candidate
+          // number or confirm themselves.
+          for (const protectedKey of [
+            "Name", "name", "Phone", "phone",
+            "CandidateNumber", "candidatenumber",
+            "Confirmed", "confirmed",
+          ]) {
+            delete payload[protectedKey];
+          }
+        }
+        const reqCn = isAdmin
+          ? String(payload.CandidateNumber || payload.candidatenumber || "").trim()
+          : "";
         let updated = 0;
         rows = rows.map((r) => {
           const rp = String(r.Phone || r.phone || "").replace(/\D/g, "").slice(-9);
           if (rp === cleanPhoneToUpdate) {
+            const rowCn = String(r.CandidateNumber || r.candidatenumber || "").trim();
+            const rowName = String(r.Name || r.name || "").trim().toLowerCase();
+            const targeted = reqName ? rowName === reqName : reqCn ? rowCn === reqCn : isAdmin;
+            if (!targeted) return correctRegistration(r);
             updated++;
             var correctedRow = correctRegistration(r);
             var merged = Object.assign({}, correctedRow, payload);
@@ -544,6 +682,10 @@ async function handleKV(request, env, subPath, qsParams, parsedBody, ctx) {
             if (oldCN && !merged.CandidateNumber && !merged.candidatenumber) {
               merged.CandidateNumber = oldCN;
             }
+            // The sheet sync and the bot notification read the lowercase mirrors;
+            // keep them in step with the PascalCase fields, as POST does.
+            if (merged.SpeakingTime !== undefined) merged.speakingtime = merged.SpeakingTime;
+            if (merged.MainTime !== undefined) merged.maintime = merged.MainTime;
             return merged;
           }
           return correctRegistration(r);
@@ -556,7 +698,7 @@ async function handleKV(request, env, subPath, qsParams, parsedBody, ctx) {
           if (token) {
             try {
               const users = await db.get("TelegramUsers", "json") || {};
-              const cid = users[cleanPhoneToUpdate];
+              const cid = tgFirstChat(users, cleanPhoneToUpdate);
               if (cid) {
                 const fullReg = rows.find(r => {
                   const rp = String(r.Phone || r.phone || "").replace(/\D/g, "").slice(-9);
@@ -914,7 +1056,11 @@ async function handleBotAsync(update, env) {
 
     if (text.startsWith("/start")) {
       var payload = text.length > 7 ? text.slice(7).trim() : "";
-      if (payload) {
+      if (payload && /^\d{6}$/.test(payload)) {
+        // Deep link from a specific candidate's success page: confirms exactly
+        // that candidate (two people can share one phone number).
+        await botDeepLinkCandidate(db, token, chatId, payload);
+      } else if (payload) {
         await botDeepLink(db, token, chatId, payload);
       } else {
         await botWelcome(db, token, chatId);
@@ -1004,6 +1150,82 @@ async function botHelp(db, token, chatId) {
 }
 
 // /start <phone> — deep link from registration success page
+// --- Telegram user map: one phone may have several candidates and therefore
+// several chats (two siblings can share a handset). Values are string[] with
+// legacy single-string entries still accepted.
+function normPhone9(v) {
+  return String(v == null ? "" : v).replace(/\D/g, "").slice(-9);
+}
+
+function tgChatsForPhone(users, phone) {
+  var key = normPhone9(phone);
+  if (!key) return [];
+  var v = users && users[key];
+  if (!v) return [];
+  var arr = Array.isArray(v) ? v : [v];
+  var out = [];
+  for (var i = 0; i < arr.length; i++) {
+    var c = arr[i];
+    if (c === undefined || c === null || c === "") continue;
+    if (out.indexOf(c) === -1) out.push(c);
+  }
+  return out;
+}
+
+function tgPhonesForChat(users, chatId) {
+  var out = [];
+  if (!users || typeof users !== "object") return out;
+  Object.keys(users).forEach(function (k) {
+    if (tgChatsForPhone(users, k).indexOf(chatId) !== -1) out.push(k);
+  });
+  return out;
+}
+
+function tgAllChats(users) {
+  var out = [];
+  if (!users || typeof users !== "object") return out;
+  Object.keys(users).forEach(function (k) {
+    tgChatsForPhone(users, k).forEach(function (c) {
+      if (out.indexOf(c) === -1) out.push(c);
+    });
+  });
+  return out;
+}
+
+function tgLinkPhone(users, phone, chatId) {
+  var key = normPhone9(phone);
+  if (!key) return users;
+  var chats = tgChatsForPhone(users, key);
+  if (chats.indexOf(chatId) === -1) chats.push(chatId);
+  users[key] = chats;
+  return users;
+}
+
+// Single-chat helper for per-candidate messages (both people on one handset
+// share the chat, so the first link is enough).
+function tgFirstChat(users, phone) {
+  var chats = tgChatsForPhone(users, phone);
+  return chats.length ? chats[0] : "";
+}
+
+// Mark a registration confirmed (bot link followed). Returns the rows changed.
+async function confirmRegistration(db, filterFn) {
+  var regs = await db.get("Registrations", "json");
+  if (!Array.isArray(regs)) return 0;
+  var changed = 0;
+  for (var i = 0; i < regs.length; i++) {
+    if (filterFn(regs[i])) {
+      regs[i].Confirmed = true;
+      changed++;
+    }
+  }
+  if (changed) {
+    await db.put("Registrations", JSON.stringify(regs.map(correctRegistration)));
+    bgSync();
+  }
+  return changed;
+}
+
 async function botDeepLink(db, token, chatId, phone) {
   var normalized = phone.replace(/\D/g, "").slice(-9);
   if (!normalized || normalized.length < 9) {
@@ -1039,11 +1261,17 @@ async function botDeepLink(db, token, chatId, phone) {
     return;
   }
 
-  // Save phone → chatId mapping
+  // Save phone → chatId mapping (a phone can serve more than one candidate,
+  // so this appends to a list rather than overwriting a single chat).
   var users = await db.get("TelegramUsers", "json");
   if (!users || typeof users !== "object" || Array.isArray(users)) users = {};
-  users[normalized] = chatId;
+  tgLinkPhone(users, normalized, chatId);
   await db.put("TelegramUsers", JSON.stringify(users));
+
+  // Following the link is what completes a registration.
+  await confirmRegistration(db, function (r) {
+    return normPhone9(r.Phone || r.phone) === normalized;
+  });
 
   var settings = await db.get("Settings", "json") || {};
   var testDateStr = "";
@@ -1115,19 +1343,72 @@ async function botDeepLink(db, token, chatId, phone) {
   });
 }
 
+// /start <candidateNumber> — deep link from one candidate's success page.
+// Confirms only that candidate, so a shared phone still links both people.
+async function botDeepLinkCandidate(db, token, chatId, cn) {
+  var regs = await db.get("Registrations", "json");
+  if (!Array.isArray(regs)) regs = [];
+  regs = regs.map(correctRegistration);
+  var reg = null;
+  for (var i = 0; i < regs.length; i++) {
+    if (String(regs[i].CandidateNumber || regs[i].candidatenumber || "").trim() === cn) { reg = regs[i]; break; }
+  }
+  if (!reg) {
+    await sendTelegram(token, "sendMessage", {
+      chat_id: chatId,
+      text: "❌ No registration found for this link. Register on the website first, then use the Telegram button on your confirmation page.",
+      reply_markup: getReplyKeyboard()
+    });
+    return;
+  }
+
+  var phone = normPhone9(reg.Phone || reg.phone);
+  var users = await db.get("TelegramUsers", "json");
+  if (!users || typeof users !== "object" || Array.isArray(users)) users = {};
+  tgLinkPhone(users, phone, chatId);
+  await db.put("TelegramUsers", JSON.stringify(users));
+  await confirmRegistration(db, function (r) {
+    return String(r.CandidateNumber || r.candidatenumber || "").trim() === cn;
+  });
+
+  var settings = (await db.get("Settings", "json")) || {};
+  var testDateStr = "";
+  if (settings.test_date) {
+    var d = new Date(settings.test_date);
+    var dUZT = new Date(d.getTime() + UZT_OFFSET_MS);
+    testDateStr = dUZT.getDate() + " " + MONTHS[dUZT.getMonth()] + " " + dUZT.getFullYear();
+  }
+  var botTexts = await loadBotTexts(db);
+  var msg = "✅ <b>Registration confirmed!</b>\n\n" +
+    formatStudentNotification(
+      reg.Name || reg.name,
+      reg.Session,
+      reg.ExamType,
+      reg.SpeakingTime,
+      reg.MainTime,
+      testDateStr,
+      reg.School,
+      botTexts.bot_text_registration_success_prefix,
+      false,
+      cn,
+      botTexts,
+      buildRegularCtx(settings)
+    );
+  await sendTelegram(token, "sendMessage", {
+    chat_id: chatId,
+    text: msg,
+    parse_mode: "HTML",
+    reply_markup: getReplyKeyboard(),
+  });
+}
+
 // /status — show current registration details
 async function botStatus(db, token, chatId) {
   var users = await db.get("TelegramUsers", "json");
   if (!users || typeof users !== "object") users = {};
 
   // Reverse-lookup: find ALL phone numbers linked to this chatId
-  var matchedPhones = [];
-  var keys = Object.keys(users);
-  for (var i = 0; i < keys.length; i++) {
-    if (users[keys[i]] === chatId) {
-      matchedPhones.push(String(keys[i]).replace(/\D/g, "").slice(-9));
-    }
-  }
+  var matchedPhones = tgPhonesForChat(users, chatId);
 
   if (matchedPhones.length === 0) {
     await sendTelegram(token, "sendMessage", {
@@ -1214,13 +1495,7 @@ async function botCandidateNumber(db, token, chatId) {
   if (!users || typeof users !== "object") users = {};
 
   // Reverse-lookup: find ALL phone numbers linked to this chatId
-  var matchedPhones = [];
-  var keys = Object.keys(users);
-  for (var i = 0; i < keys.length; i++) {
-    if (users[keys[i]] === chatId) {
-      matchedPhones.push(String(keys[i]).replace(/\D/g, "").slice(-9));
-    }
-  }
+  var matchedPhones = tgPhonesForChat(users, chatId);
 
   if (matchedPhones.length === 0) {
     await sendTelegram(token, "sendMessage", {
@@ -1420,13 +1695,7 @@ async function botResults(db, token, chatId, env) {
   var users = await db.get("TelegramUsers", "json") || {};
 
   // Reverse-lookup: find ALL phone numbers linked to this chatId
-  var matchedPhones = [];
-  var keys = Object.keys(users);
-  for (var i = 0; i < keys.length; i++) {
-    if (users[keys[i]] === chatId) {
-      matchedPhones.push(String(keys[i]).replace(/\D/g, "").slice(-9));
-    }
-  }
+  var matchedPhones = tgPhonesForChat(users, chatId);
 
   var regs = await db.get("Registrations", "json");
   if (!Array.isArray(regs)) regs = [];
@@ -1689,7 +1958,7 @@ async function botStats(db, token, chatId) {
   var linked = 0;
   for (var i = 0; i < regs.length; i++) {
     var ph = String(regs[i].Phone || regs[i].phone || "").replace(/\D/g, "").slice(-9);
-    if (users[ph]) linked++;
+    if (tgChatsForPhone(users, ph).length) linked++;
   }
   var unlinked = totalStudents - linked;
 
@@ -1766,8 +2035,8 @@ async function sendAllReminders(db, token) {
     const chunk = regs.slice(i, i + CONCURRENCY);
     await Promise.all(
       chunk.map(async (reg) => {
-        var phone = String(reg.Phone || reg.phone || "").replace(/\D/g, "").slice(-9);
-        var cid = users[phone];
+        var cids = tgChatsForPhone(users, reg.Phone || reg.phone);
+        var cid = cids.length ? cids[0] : "";
         if (!cid) {
           unlinked++;
           return;
@@ -1908,6 +2177,18 @@ const DEFAULT_BOT_TEXTS = {
     "• Arrive 10 minutes early with your student ID.\n" +
     "{alarm}" +
     "\nGood luck! 🍀",
+  // Payment reminder — sent on its own schedule (Settings.payment_reminder).
+  // {name} {cn} {test_date} {session} {main_time} {speak_time} are substituted.
+  bot_text_payment_reminder:
+    "💳 <b>Payment reminder</b>\n\n" +
+    "Hello, {name}! 👋\n\n" +
+    "Your mock test is on <b>{test_date}</b> and your seat is reserved as " +
+    "candidate <b>#{cn}</b>.\n\n" +
+    "📅 Session: <b>{session}</b>\n" +
+    "🕘 Main test: <b>{main_time}</b>\n" +
+    "🎙️ Speaking: <b>{speak_time}</b>\n\n" +
+    "Please settle the test fee before the test day to keep your seat. " +
+    "Reply here if you have already paid or need help.",
 };
 
 // Read admin overrides from Settings, fall back to defaults. Returns a flat object.
@@ -2214,6 +2495,98 @@ async function handleAdminRoute(request, env, url, subPath, qsParams, ctx) {
     return jsonResp(await computeBotStats(db), 200);
   }
 
+  // --- Payment reminder: toggle + lead time + editable text ---
+  if (subPath === "/admin/payment-reminder" && method === "GET") {
+    const settings = (await db.get("Settings", "json")) || {};
+    const cfg = getPaymentReminderSettings(settings);
+    const botTexts = await loadBotTexts(db);
+    let last = null;
+    try { last = settings.payment_reminder_last ? JSON.parse(settings.payment_reminder_last) : null; } catch (e) {}
+    return jsonResp({
+      ok: true,
+      enabled: cfg.enabled,
+      hoursBefore: cfg.hoursBefore,
+      text: cfg.text || botTexts.bot_text_payment_reminder,
+      defaultText: botTexts.bot_text_payment_reminder,
+      firedFor: settings.payment_reminder_fired || "",
+      last: last,
+      testDate: settings.test_date || "",
+    }, 200);
+  }
+
+  if (subPath === "/admin/payment-reminder" && method === "POST") {
+    const settings = (await db.get("Settings", "json")) || {};
+    const current = getPaymentReminderSettings(settings);
+    const payload = body || {};
+    const next = {
+      enabled: payload.enabled === undefined ? current.enabled : payload.enabled === true,
+      hoursBefore:
+        payload.hoursBefore === undefined || payload.hoursBefore === ""
+          ? current.hoursBefore
+          : Math.max(1, Math.min(720, Number(payload.hoursBefore) || current.hoursBefore)),
+      text: payload.text === undefined ? current.text : String(payload.text).slice(0, 4000),
+    };
+    settings.payment_reminder = JSON.stringify(next);
+    await db.put("Settings", JSON.stringify(settings));
+    return jsonResp({ ok: true, ...next }, 200);
+  }
+
+  // POST /api/admin/payment-reminder/test — send to the admin only
+  if (subPath === "/admin/payment-reminder/test" && method === "POST") {
+    if (!token) return jsonResp({ error: "Bot token not configured" }, 500);
+    const settings = (await db.get("Settings", "json")) || {};
+    const cfg = getPaymentReminderSettings(settings);
+    const botTexts = await loadBotTexts(db);
+    const regs = (await db.get("Registrations", "json")) || [];
+    const sample = Array.isArray(regs) && regs.length ? regs[0] : {
+      Name: "Sample Candidate",
+      CandidateNumber: "000000",
+      Session: "09:00",
+      SpeakingTime: "10:00",
+      MainTime: "09:10",
+    };
+    const text = renderPaymentReminderText(cfg.text || botTexts.bot_text_payment_reminder, sample, settings);
+    try {
+      const res = await sendTelegram(token, "sendMessage", {
+        chat_id: ADMIN_TELEGRAM_ID,
+        text: text,
+        parse_mode: "HTML",
+        disable_web_page_preview: true,
+      });
+      return jsonResp({ ok: !!(res && res.ok), preview: text }, 200);
+    } catch (e) {
+      return jsonResp({ ok: false, error: e.message }, 500);
+    }
+  }
+
+  // POST /api/admin/payment-reminder/send — send now to every linked candidate
+  if (subPath === "/admin/payment-reminder/send" && method === "POST") {
+    if (!token) return jsonResp({ error: "Bot token not configured" }, 500);
+    const settings = (await db.get("Settings", "json")) || {};
+    const result = await sendPaymentReminders(db, token, settings);
+    settings.payment_reminder_last = JSON.stringify({ at: new Date().toISOString(), ...result });
+    await db.put("Settings", JSON.stringify(settings));
+    return jsonResp({ ok: true, ...result }, 200);
+  }
+
+  // --- Broadcast preview recipients: chosen candidates also get previews ---
+  if (subPath === "/admin/broadcast-preview-recipients" && method === "GET") {
+    const settings = (await db.get("Settings", "json")) || {};
+    return jsonResp({ ok: true, recipients: parsePreviewRecipients(settings) }, 200);
+  }
+
+  if (subPath === "/admin/broadcast-preview-recipients" && method === "POST") {
+    const settings = (await db.get("Settings", "json")) || {};
+    const list = Array.isArray(body && body.recipients) ? body.recipients : [];
+    const clean = list
+      .map((v) => String(v).replace(/\D/g, ""))
+      .filter((v, i, arr) => v.length > 0 && v.length <= 8 && arr.indexOf(v) === i)
+      .slice(0, 100);
+    settings.broadcast_preview_recipients = JSON.stringify(clean);
+    await db.put("Settings", JSON.stringify(settings));
+    return jsonResp({ ok: true, recipients: clean }, 200);
+  }
+
   // GET /api/admin/broadcast-preview-count?audience=...
   if (subPath === "/admin/broadcast-preview-count" && method === "GET") {
     let audience;
@@ -2254,21 +2627,44 @@ async function handleAdminRoute(request, env, url, subPath, qsParams, ctx) {
     return jsonResp({ id, recipients: recipients.length }, 201);
   }
 
-  // POST /api/admin/broadcast/preview — DM the admin only
+  // POST /api/admin/broadcast/preview — DM the admin plus any chosen preview
+  // recipients (Settings.broadcast_preview_recipients = [candidate numbers]).
   if (subPath === "/admin/broadcast/preview" && method === "POST") {
     if (!body || !body.text) return jsonResp({ error: "text required" }, 400);
     if (!token) return jsonResp({ error: "Bot token not configured" }, 500);
-    try {
-      const res = await sendTelegram(token, "sendMessage", {
-        chat_id: ADMIN_TELEGRAM_ID,
-        text: String(body.text).slice(0, 4000),
-        parse_mode: "HTML",
-        disable_web_page_preview: true,
-      });
-      return jsonResp({ ok: !!(res && res.ok), telegramResponse: res }, 200);
-    } catch (e) {
-      return jsonResp({ ok: false, error: e.message }, 500);
+    const text = String(body.text).slice(0, 4000);
+    const settings = (await db.get("Settings", "json")) || {};
+    const previewRows = parsePreviewRecipients(settings);
+    const regs = (await db.get("Registrations", "json")) || [];
+    const users = (await db.get("TelegramUsers", "json")) || {};
+    const targets = [];
+    if (ADMIN_TELEGRAM_ID) targets.push(ADMIN_TELEGRAM_ID);
+    if (Array.isArray(regs)) {
+      for (const r of regs) {
+        const cn = String(r.CandidateNumber || r.candidatenumber || "").trim();
+        if (!cn || previewRows.indexOf(cn) === -1) continue;
+        tgChatsForPhone(users, r.Phone || r.phone).forEach((cid) => {
+          if (targets.indexOf(cid) === -1) targets.push(cid);
+        });
+      }
     }
+    let okCount = 0;
+    const errors = [];
+    for (const chatId of targets) {
+      try {
+        const res = await sendTelegram(token, "sendMessage", {
+          chat_id: chatId,
+          text,
+          parse_mode: "HTML",
+          disable_web_page_preview: true,
+        });
+        if (res && res.ok) okCount++;
+        else errors.push((res && res.description) || "unknown");
+      } catch (e) {
+        errors.push(e.message);
+      }
+    }
+    return jsonResp({ ok: okCount > 0, sent: okCount, recipients: targets.length, errors }, 200);
   }
 
   // GET /api/admin/broadcast/:id
@@ -2351,9 +2747,9 @@ async function resolveAudience(audience, db) {
     if (matchSession && !matchSession(r)) continue;
     if (matchExam && !matchExam(r)) continue;
     if (matchSchool && !matchSchool(r)) continue;
-    const ph = String(r.Phone || r.phone || "").replace(/\D/g, "").slice(-9);
-    const cid = users[ph];
-    if (cid && out.indexOf(cid) === -1) out.push(cid);
+    tgChatsForPhone(users, r.Phone || r.phone).forEach((cid) => {
+      if (out.indexOf(cid) === -1) out.push(cid);
+    });
   }
   return out;
 }
@@ -2454,8 +2850,7 @@ async function computeBotStats(db) {
   const settings = (await db.get("Settings", "json")) || {};
   let linked = 0;
   for (const r of Array.isArray(regs) ? regs : []) {
-    const ph = String(r.Phone || r.phone || "").replace(/\D/g, "").slice(-9);
-    if (users[ph]) linked++;
+    if (tgChatsForPhone(users, r.Phone || r.phone).length) linked++;
   }
   const totalRegs = Array.isArray(regs) ? regs.length : 0;
   const idx = (await db.get("broadcasts_index", "json")) || [];
@@ -2547,6 +2942,49 @@ function parseTimeToMin(timeStr) {
 // Authoritative checks: structural overlap with the student's own main, and
 // over-capacity speaking-slot bookings (counted against Registrations, since
 // the client decrements Seats BEFORE this POST runs).
+
+// --- Speaking-slot capacity: ONE rule for grid, POST and slot changes ---
+// A slot is offered with capacity = teachers of the first speaking-enabled
+// session (the same number the client grid prints). Every path must use these
+// helpers, otherwise the client offers 1 seat while the server accepts 2.
+function normalizeTimeLabel(v) {
+  const s = String(v == null ? "" : v).replace(/ \(est\.\)$/i, "").trim();
+  const m = s.match(/^(\d{1,2}):(\d{2})$/);
+  if (!m) return "";
+  const h = parseInt(m[1], 10);
+  const mi = parseInt(m[2], 10);
+  if (isNaN(h) || isNaN(mi) || h > 23 || mi > 59) return "";
+  return (h < 10 ? "0" + h : String(h)) + ":" + (mi < 10 ? "0" + mi : String(mi));
+}
+
+function speakingSlotTeachers(sessions) {
+  if (!Array.isArray(sessions)) return 0;
+  for (const s of sessions) {
+    if (!s || s.speakingEnabled === false) continue;
+    const n = Number(s.teachers) || 0;
+    if (n > 0) return n;
+  }
+  return 0;
+}
+
+function speakKeyLabel(key) {
+  const m = String(key || "").match(/^speak_(\d{1,2})(\d{2})$/);
+  return m ? normalizeTimeLabel(m[1] + ":" + m[2]) : "";
+}
+
+function countSpeakingHolders(registrations, slotLabel, excludeCn) {
+  const target = normalizeTimeLabel(slotLabel);
+  if (!target) return 0;
+  let held = 0;
+  for (const r of registrations || []) {
+    const rs = normalizeTimeLabel(r.SpeakingTime || r.speakingtime);
+    if (rs !== target) continue;
+    if (excludeCn && String(r.CandidateNumber || r.candidatenumber || "").trim() === excludeCn) continue;
+    held++;
+  }
+  return held;
+}
+
 async function validateScheduling(db, registrations, payload) {
   if (!payload) return null;
   const settings = (await db.get("Settings", "json")) || {};
@@ -2582,8 +3020,8 @@ async function validateScheduling(db, registrations, payload) {
 
   const speakRaw = payload.SpeakingTime;
   if (!speakRaw) return null; // L+R only — session check done!
-  const speakLabel = String(speakRaw).replace(/ \(est\.\)$/, "").trim();
-  if (!/^\d{1,2}:\d{2}$/.test(speakLabel)) return null;
+  const speakLabel = normalizeTimeLabel(speakRaw);
+  if (!speakLabel) return null;
 
   const toMin = (s) => {
     const p = String(s).split(":");
@@ -2600,20 +3038,49 @@ async function validateScheduling(db, registrations, payload) {
   // Overlap with the student's OWN main session (with buffer) is forbidden.
   if (sStart < mEnd && sEnd > mStart) return "SPEAKING_OVERLAPS_MAIN";
 
-  // Capacity check: count existing registrations holding this exact speaking slot.
-  // (Use teachers from any session that shares the day; assume consistent.)
-  const teachers = Number(sess.teachers) || 0;
+  // Capacity check: one shared rule with the client grid (speakingSlotTeachers),
+  // so the number of seats shown and the number accepted can never disagree.
+  const teachers = speakingSlotTeachers(sessions);
   if (teachers <= 0) return "SPEAKING_DISABLED";
-  let held = 0;
-  if (Array.isArray(registrations)) {
-    for (const r of registrations) {
-      const rs = String(r.SpeakingTime || r.speakingtime || "").replace(/ \(est\.\)$/, "").trim();
-      if (rs === speakLabel) held++;
-    }
-  }
+  const held = countSpeakingHolders(registrations, speakLabel);
   if (held >= teachers) return "SPEAKING_SLOT_FULL";
 
   return null;
+}
+
+// Best-effort convergence after a write: KV has no compare-and-set, so two
+// simultaneous booking requests can both pass validation and land on the same
+// seat. Re-read, and if the slot is over capacity, keep the earliest bookings
+// (Timestamp, then CandidateNumber) and drop the row that arrived last.
+async function releaseOverbookedSlot(db, cn) {
+  const rows = (await db.get("Registrations", "json")) || [];
+  if (!Array.isArray(rows)) return false;
+  const settings = (await db.get("Settings", "json")) || {};
+  let sessions = [];
+  try {
+    sessions = typeof settings.session_config === "string" ? JSON.parse(settings.session_config) : settings.session_config;
+  } catch (e) {}
+  const cap = speakingSlotTeachers(sessions);
+  if (cap <= 0) return false;
+
+  const mine = rows.find((r) => String(r.CandidateNumber || r.candidatenumber || "").trim() === String(cn));
+  if (!mine) return false;
+  const label = normalizeTimeLabel(mine.SpeakingTime || mine.speakingtime);
+  if (!label) return false;
+
+  const holders = rows.filter((r) => normalizeTimeLabel(r.SpeakingTime || r.speakingtime) === label);
+  if (holders.length <= cap) return false;
+  holders.sort((a, b) => {
+    const ta = String(a.Timestamp || ""), tb = String(b.Timestamp || "");
+    if (ta !== tb) return ta < tb ? -1 : 1;
+    return String(a.CandidateNumber || "") < String(b.CandidateNumber || "") ? -1 : 1;
+  });
+  const winner = holders.slice(0, cap).some((r) => String(r.CandidateNumber || "").trim() === String(cn));
+  if (winner) return false;
+  const kept = rows.filter((r) => String(r.CandidateNumber || r.candidatenumber || "").trim() !== String(cn));
+  await db.put("Registrations", JSON.stringify(kept));
+  bgSync();
+  return true;
 }
 
 function correctRegistration(reg) {
@@ -2659,6 +3126,114 @@ async function clearGasSheet(env, sheetName) {
 //    entry exactly once when (test_date - hoursBeforeTest) falls in
 //    the past hour.
 // 3) Resumes any in-flight broadcasts whose Worker invocation died.
+// ----------------------------------------------------------
+// PAYMENT REMINDER — automatic, admin-toggleable, editable text.
+// Settings.payment_reminder = { enabled, hoursBefore, text? }
+// Text lives in bot_text_payment_reminder (editable in the admin Texts tab);
+// the admin may also override it inline from the Reminders tab.
+// ----------------------------------------------------------
+const DEFAULT_PAYMENT_REMINDER = { enabled: false, hoursBefore: 48 };
+
+function getPaymentReminderSettings(settings) {
+  var raw = settings && settings.payment_reminder;
+  var obj = raw;
+  if (typeof raw === "string") {
+    try { obj = JSON.parse(raw); } catch (e) { obj = null; }
+  }
+  obj = obj && typeof obj === "object" ? obj : {};
+  var hours = Number(obj.hoursBefore);
+  return {
+    enabled: obj.enabled === true,
+    hoursBefore: isFinite(hours) && hours > 0 ? hours : DEFAULT_PAYMENT_REMINDER.hoursBefore,
+    text: typeof obj.text === "string" ? obj.text : "",
+  };
+}
+
+function parsePreviewRecipients(settings) {
+  var raw = settings && settings.broadcast_preview_recipients;
+  var list = raw;
+  if (typeof raw === "string") {
+    try { list = JSON.parse(raw); } catch (e) { list = []; }
+  }
+  if (!Array.isArray(list)) return [];
+  return list.map((v) => String(v).replace(/\D/g, "")).filter((v) => v.length > 0);
+}
+
+function renderPaymentReminderText(template, reg, settings) {
+  var speak = String(reg.SpeakingTime || reg.speakingtime || "—").replace(/ \(est\.\)$/, "");
+  var main = String(reg.MainTime || reg.maintime || "").replace(/ \(est\.\)$/, "");
+  var date = "";
+  if (settings && settings.test_date) {
+    var td = new Date(settings.test_date);
+    if (!isNaN(td.getTime())) {
+      var tdUZT = new Date(td.getTime() + UZT_OFFSET_MS);
+      date = tdUZT.getDate() + " " + MONTHS[tdUZT.getMonth()] + " " + tdUZT.getFullYear();
+    }
+  }
+  return String(template || "")
+    .replace(/\{name\}/g, escHtml(reg.Name || reg.name || "Candidate"))
+    .replace(/\{cn\}/g, escHtml(reg.CandidateNumber || reg.candidatenumber || ""))
+    .replace(/\{test_date\}/g, escHtml(date))
+    .replace(/\{session\}/g, escHtml(String(reg.Session || "").replace(/ \(est\.\)$/, "")))
+    .replace(/\{main_time\}/g, escHtml(main))
+    .replace(/\{speak_time\}/g, escHtml(speak));
+}
+
+async function sendPaymentReminders(db, token, settings) {
+  var cfg = getPaymentReminderSettings(settings);
+  var botTexts = await loadBotTexts(db);
+  var template = cfg.text || botTexts.bot_text_payment_reminder;
+  var regs = (await db.get("Registrations", "json")) || [];
+  if (!Array.isArray(regs)) regs = [];
+  var users = (await db.get("TelegramUsers", "json")) || {};
+
+  var sent = 0, failed = 0, unlinked = 0;
+  var seen = {};
+  for (const reg of regs) {
+    var cids = tgChatsForPhone(users, reg.Phone || reg.phone);
+    if (!cids.length) { unlinked++; continue; }
+    var msg = renderPaymentReminderText(template, reg, settings);
+    for (const cid of cids) {
+      var key = cid + ":" + (reg.CandidateNumber || "");
+      if (seen[key]) continue;
+      seen[key] = 1;
+      try {
+        var res = await sendTelegram(token, "sendMessage", {
+          chat_id: cid,
+          text: msg,
+          parse_mode: "HTML",
+          disable_web_page_preview: true,
+        });
+        if (res && res.ok) sent++; else failed++;
+      } catch (e) { failed++; }
+    }
+  }
+  return { sent: sent, failed: failed, unlinked: unlinked };
+}
+
+// Fires once per test date when the reminder window is reached.
+async function maybeSendPaymentReminder(env) {
+  var db = env.MOCK_DB, token = env.BOT_TOKEN;
+  if (!db || !token) return;
+  var settings = (await db.get("Settings", "json")) || {};
+  var cfg = getPaymentReminderSettings(settings);
+  if (!cfg.enabled || !settings.test_date) return;
+  var testAt = new Date(settings.test_date).getTime();
+  if (!isFinite(testAt)) return;
+  var fireAt = testAt - cfg.hoursBefore * 3600 * 1000;
+  var now = Date.now();
+  if (now < fireAt) return;
+  // one hour late is still useful; beyond that (e.g. after the test) skip.
+  if (now > testAt) return;
+  var fired = settings.payment_reminder_fired || "";
+  if (fired === settings.test_date) return;
+
+  var result = await sendPaymentReminders(db, token, settings);
+  settings.payment_reminder_fired = settings.test_date;
+  settings.payment_reminder_last = JSON.stringify({ at: new Date().toISOString(), ...result });
+  await db.put("Settings", JSON.stringify(settings));
+}
+
 async function handleScheduled(env, ctx) {
   var db = env.MOCK_DB;
   var token = env.BOT_TOKEN;
@@ -2679,6 +3254,13 @@ async function handleScheduled(env, ctx) {
           else await processBroadcast(rec.id, env);
         }
       }
+    }
+
+    // Payment reminder runs on its own toggle + lead time, not on the test day.
+    try {
+      await maybeSendPaymentReminder(env);
+    } catch (pmErr) {
+      console.warn("Payment reminder skipped:", pmErr);
     }
 
     // In Regular mode, fall back to regular_arrival_at as the anchor so admin
@@ -2824,7 +3406,7 @@ async function handleChangeSpeakingSlot(request, env, parsedBody, ctx) {
 
   const cn = String(payload.CandidateNumber || "").trim();
   const phone = String(payload.Phone || "").replace(/\D/g, "").slice(-9);
-  const newTime = String(payload.NewSpeakingTime).replace(/ \(est\.\)$/, "").trim();
+  const newTime = normalizeTimeLabel(payload.NewSpeakingTime);
 
   let rows = await db.get("Registrations", "json");
   if (!Array.isArray(rows)) rows = [];
@@ -2832,7 +3414,7 @@ async function handleChangeSpeakingSlot(request, env, parsedBody, ctx) {
   const regIndex = rows.findIndex((r) => {
     const rCN = String(r.CandidateNumber || r.candidatenumber || "").trim();
     const rPhone = String(r.Phone || r.phone || "").replace(/\D/g, "").slice(-9);
-    return (cn && rCN === cn) || (phone && rPhone === phone);
+    return (cn && rCN === cn) || (!cn && phone && rPhone === phone);
   });
 
   if (regIndex === -1) {
@@ -2843,7 +3425,7 @@ async function handleChangeSpeakingSlot(request, env, parsedBody, ctx) {
   }
 
   const reg = rows[regIndex];
-  const oldTime = String(reg.SpeakingTime || reg.speakingtime || "").replace(/ \(est\.\)$/, "").trim();
+  const oldTime = normalizeTimeLabel(reg.SpeakingTime || reg.speakingtime);
 
   if (oldTime === newTime) {
     return new Response(
@@ -2852,28 +3434,16 @@ async function handleChangeSpeakingSlot(request, env, parsedBody, ctx) {
     );
   }
 
-  // Authoritative capacity validation on current live KV roster:
-  // Count how many OTHER candidates hold newTime
+  // Authoritative capacity validation on current live KV roster.
+  // Same rule as the grid and the registration POST (speakingSlotTeachers).
   const settings = (await db.get("Settings", "json")) || {};
   const cfgRaw = settings.session_config;
-  let capacity = 1;
-  if (cfgRaw) {
-    try {
-      const sessions = typeof cfgRaw === "string" ? JSON.parse(cfgRaw) : cfgRaw;
-      if (Array.isArray(sessions) && sessions.length > 0) {
-        capacity = Number(sessions[0].teachers) || 1;
-      }
-    } catch (e) {}
-  }
-
-  let held = 0;
-  for (const r of rows) {
-    const rCN = String(r.CandidateNumber || r.candidatenumber || "").trim();
-    const rTime = String(r.SpeakingTime || r.speakingtime || "").replace(/ \(est\.\)$/, "").trim();
-    if (rCN !== cn && rTime === newTime) {
-      held++;
-    }
-  }
+  let sessions = [];
+  try {
+    sessions = typeof cfgRaw === "string" ? JSON.parse(cfgRaw) : (cfgRaw || []);
+  } catch (e) {}
+  const capacity = speakingSlotTeachers(sessions) || 1;
+  const held = countSpeakingHolders(rows, newTime, String(reg.CandidateNumber || reg.candidatenumber || "").trim());
 
   if (held >= capacity) {
     return new Response(
@@ -2949,7 +3519,7 @@ async function computeAuthoritativeSeats(db) {
   if (!Array.isArray(regs)) regs = [];
 
   let seatsMap = {};
-  const teachers = (Array.isArray(sessions) && sessions.length > 0) ? (Number(sessions[0].teachers) || 1) : 1;
+  const teachers = speakingSlotTeachers(sessions) || 0;
 
   if (Array.isArray(sessions) && sessions.length > 0) {
     sessions.forEach((s) => {
@@ -2964,30 +3534,22 @@ async function computeAuthoritativeSeats(db) {
   }
 
   let rawKV = (await db.get("Seats", "json")) || {};
+  // Every speaking key is recomputed from the roster: the stored Seats value is
+  // only a cache and must never win over what is actually booked.
   Object.keys(rawKV).forEach((k) => {
-    if (k.startsWith("speak_")) {
-      const hhmm = k.substring(6, 8) + ":" + k.substring(8, 10);
-      const held = regs.filter((x) => {
-        const xSpk = String(x.SpeakingTime || x.speakingtime || "").replace(/ \(est\.\)$/, "").trim();
-        return xSpk === hhmm;
-      }).length;
-      seatsMap[k] = Math.max(0, teachers - held);
-    } else if (seatsMap[k] === undefined) {
+    const hhmm = speakKeyLabel(k);
+    if (k.startsWith("speak_") && hhmm) {
+      seatsMap[k] = Math.max(0, teachers - countSpeakingHolders(regs, hhmm));
+    } else if (!k.startsWith("speak_") && seatsMap[k] === undefined) {
       seatsMap[k] = rawKV[k];
     }
   });
 
   regs.forEach((r) => {
-    const spk = String(r.SpeakingTime || r.speakingtime || "").replace(/ \(est\.\)$/, "").trim();
-    if (spk && /^\d{1,2}:\d{2}$/.test(spk)) {
+    const spk = normalizeTimeLabel(r.SpeakingTime || r.speakingtime);
+    if (spk) {
       const poolId = "speak_" + spk.replace(":", "");
-      if (seatsMap[poolId] === undefined) {
-        const held = regs.filter((x) => {
-          const xSpk = String(x.SpeakingTime || x.speakingtime || "").replace(/ \(est\.\)$/, "").trim();
-          return xSpk === spk;
-        }).length;
-        seatsMap[poolId] = Math.max(0, teachers - held);
-      }
+      seatsMap[poolId] = Math.max(0, teachers - countSpeakingHolders(regs, spk));
     }
   });
 

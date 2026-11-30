@@ -22,6 +22,54 @@
     })();
   </script>
   <link rel="stylesheet" href="style.css">
+  <script>
+    // Telegram's in-app browser is slow and drops sessions. Hand the page to
+    // Chrome once per tab session on Android, and offer a manual button.
+    (function () {
+      try {
+        var ua = navigator.userAgent || "";
+        if (!/Telegram/i.test(ua) || !/Android/i.test(ua)) return;
+        var u = new URL(location.href);
+        var intentUrl =
+          "intent://" + u.host + u.pathname + u.search +
+          "#Intent;scheme=" + u.protocol.replace(":", "") +
+          ";package=com.android.chrome" +
+          ";S.browser_fallback_url=" + encodeURIComponent(location.href) + ";end";
+
+        function showBar() {
+          if (document.getElementById("open-in-chrome-bar")) return;
+          var bar = document.createElement("div");
+          bar.id = "open-in-chrome-bar";
+          bar.setAttribute("role", "region");
+          bar.setAttribute("aria-label", "Open in a full browser");
+          bar.style.cssText =
+            "position:fixed;left:12px;right:12px;bottom:12px;z-index:9999;display:flex;" +
+            "align-items:center;gap:10px;padding:10px 12px;border-radius:12px;" +
+            "background:#1b1b1b;color:#fff;font:13px/1.35 system-ui,sans-serif;" +
+            "box-shadow:0 6px 24px rgba(0,0,0,.35)";
+          var msg = document.createElement("span");
+          msg.style.flex = "1";
+          msg.textContent = "Open this page in Chrome for a faster, more reliable experience.";
+          var link = document.createElement("a");
+          link.href = intentUrl;
+          link.textContent = "Open in Chrome";
+          link.style.cssText =
+            "flex:0 0 auto;padding:8px 12px;border-radius:8px;background:#fff;" +
+            "color:#111;text-decoration:none;font-weight:600;white-space:nowrap";
+          bar.appendChild(msg);
+          bar.appendChild(link);
+          document.body.appendChild(bar);
+        }
+
+        if (!sessionStorage.getItem("chromeHandoff")) {
+          sessionStorage.setItem("chromeHandoff", "1");
+          location.replace(intentUrl);
+        }
+        window.addEventListener("load", showBar);
+        setTimeout(showBar, 1500);
+      } catch (e) {}
+    })();
+  </script>
 </head>
 <body>
   <button id="theme-toggle-btn" class="theme-toggle-fab" type="button" aria-label="Toggle theme"></button>

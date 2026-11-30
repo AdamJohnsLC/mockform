@@ -81,10 +81,24 @@ var adminBotBroadcastPolling = false;
 var adminBotActiveBroadcastId = null;
 var adminBotActiveBroadcast = null; // last polled record
 var adminBotBroadcastHistory = null; // array of summaries (last 10)
+var adminPreviewRecipients = null; // candidate numbers that also get broadcast previews
+var adminPreviewRecipientsLoaded = false;
+var adminPreviewRecipientsSaving = false;
 var adminBotStats = null;
 var adminBotStatsLoading = false;
 var adminBotStatsError = "";
 var adminBotStatsTimer = null;
+var adminPaymentReminder = null; // { enabled, hoursBefore, text, defaultText, firedFor, last, testDate }
+var adminPaymentReminderLoading = false;
+var adminPaymentReminderError = "";
+var adminPaymentReminderSaving = false;
+var BOT_SUBTABS = [
+  { id: "texts", label: "Texts" },
+  { id: "reminders", label: "Payment reminder" },
+  { id: "broadcast", label: "Broadcast" },
+  { id: "schedules", label: "Schedules" },
+  { id: "stats", label: "Stats" },
+];
 // Ordered list of editable text keys + admin-facing labels.
 var BOT_TEXT_FIELDS = [
   { key: "bot_text_rules", label: "Test rules (/rules)", rows: 8 },
@@ -466,6 +480,20 @@ function attachPhoneHandler() {
 }
 
 // --- API ---
+// Startup fetches retry a couple of times: the first request after a cold
+// start (Telegram webview, mobile network) can fail before the Worker is warm.
+async function fetchWithRetry(url, opts) {
+  var delays = [400, 1000];
+  for (var i = 0; ; i++) {
+    try {
+      return await fetch(url, opts);
+    } catch (e) {
+      if (i >= delays.length) throw e;
+      await new Promise(function (r) { setTimeout(r, delays[i]); });
+    }
+  }
+}
+
 async function loadSeats() {
   // Load session config FIRST so VALID_SLOT_IDS is correct before filtering seat rows
   await loadSessionConfig();
@@ -486,7 +514,7 @@ async function loadSeats() {
   }
 
   try {
-    var res = await fetch(API + "?sheet=Seats");
+    var res = await fetchWithRetry(API + "?sheet=Seats");
     if (!res.ok) throw new Error("Seats API error " + res.status);
     var rows = await res.json();
     if (!Array.isArray(rows))
@@ -704,13 +732,23 @@ async function restoreOldSeat(slotId) {
   seats[slotId] = newVal;
 }
 
+// The name on the row proves to the Worker that this device owns it: a phone
+// number alone must not let anyone rewrite a registration.
+function registrationAuthHeaders() {
+  var reg = getRegistration();
+  var name = (reg && reg.name) || (typeof form !== "undefined" && form.name) || "";
+  var headers = { "Content-Type": "application/json" };
+  if (String(name).trim()) headers["X-Candidate-Name"] = String(name).trim();
+  return headers;
+}
+
 // Generic PATCH for any fields on a registration row matched by phone
 async function updateRegistrationRecord(phone, fields) {
   var res = await fetch(
     API + "/Phone/" + phonePathSeg(phone) + "?sheet=Registrations",
     {
       method: "PATCH",
-      headers: { "Content-Type": "application/json" },
+      headers: registrationAuthHeaders(),
       body: JSON.stringify({ data: fields }),
     },
   );
@@ -733,7 +771,7 @@ async function updateRegistrationSlot(
     API + "/Phone/" + phonePathSeg(phone) + "?sheet=Registrations",
     {
       method: "PATCH",
-      headers: { "Content-Type": "application/json" },
+      headers: registrationAuthHeaders(),
       body: JSON.stringify({ data: payload }),
     },
   );
@@ -1448,6 +1486,51 @@ function renderStep2() {
   );
 }
 
+var tgStatusTimer = null;
+var tgStatusTries = 0;
+
+function stopTgStatusPolling() {
+  if (tgStatusTimer) {
+    clearInterval(tgStatusTimer);
+    tgStatusTimer = null;
+  }
+  tgStatusTries = 0;
+}
+
+// Poll the Worker while the candidate confirms in Telegram. The server's
+// Confirmed flag is the only proof that registration finished.
+function startTgStatusPolling(reg) {
+  if (tgStatusTimer) return;
+  var cn = String(reg.candidateNumber || "").trim();
+  var phone = String(reg.phone || "").replace(/\D/g, "");
+  if (!cn || !phone) return;
+  tgStatusTries = 0;
+  var tick = async function () {
+    if (tgStatusTries >= 100) { stopTgStatusPolling(); return; }
+    tgStatusTries++;
+    try {
+      var res = await fetch(
+        API + "/telegram-status?Phone=" + encodeURIComponent(phone) + "&cn=" + encodeURIComponent(cn),
+      );
+      if (!res.ok) return;
+      var data = await res.json();
+      var cur = getRegistration();
+      if (!cur || String(cur.candidateNumber || "").trim() !== cn) {
+        stopTgStatusPolling();
+        return;
+      }
+      var nowConfirmed = data && data.confirmed === true;
+      if (nowConfirmed === (cur.confirmed === true)) return;
+      cur.confirmed = nowConfirmed;
+      saveRegistration(cur);
+      if (nowConfirmed) stopTgStatusPolling();
+      render();
+    } catch (e) {}
+  };
+  tgStatusTimer = setInterval(tick, 4000);
+  tick();
+}
+
 function renderManage() {
   var reg = getRegistration();
   if (!reg) {
@@ -1459,12 +1542,22 @@ function renderManage() {
   var mainTime = plainTime(reg.mainTime);
   var tgPhone = (reg.phone || '').replace(/\D/g, '');
   var tgLink = 'https://t.me/ajmockbot?start=998' + tgPhone;
+  // A registration finishes only once the bot link is made (server keeps
+  // Confirmed=false until then), so the screen says so and waits for it.
+  var pending = reg.confirmed !== true;
+  if (pending) startTgStatusPolling(reg);
+  else stopTgStatusPolling();
   return (
     '<div class="success-screen">' +
     '<div class="confetti-wrap"><div class="confetti-dot"></div><div class="confetti-dot"></div><div class="confetti-dot"></div><div class="confetti-dot"></div><div class="confetti-dot"></div><div class="confetti-dot"></div><div class="confetti-dot"></div><div class="confetti-dot"></div></div>' +
     '<div class="success-icon"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#3dbd8b" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg></div>' +
-    '<div class="manage-title">You&#39;re registered!</div>' +
-    '<div class="manage-sub">Your spot is confirmed. Arrive 10 minutes early with your student ID.</div>' +
+    '<div class="manage-title">' + (pending ? 'One more step' : 'You&#39;re registered!') + '</div>' +
+    '<div class="manage-sub">' + (pending
+      ? 'Your seat is held, but registration finishes only after you confirm in Telegram. Tap &#8220;Open bot&#8221; below &#8212; this page updates by itself.'
+      : 'Your spot is confirmed. Arrive 10 minutes early with your student ID.') + '</div>' +
+    (pending
+      ? '<div class="tg-pending" role="status"><span class="tg-pending-dot" aria-hidden="true"></span>Waiting for Telegram confirmation&hellip;</div>'
+      : '') +
     '<div class="booking-card">' +
     '<div class="booking-row"><span class="booking-row-label">Candidate No.</span><span class="booking-row-val" style="font-weight:700;color:var(--primary)">' +
     esc(reg.candidateNumber || reg.CandidateNumber || reg.candidatenumber || 'N/A') +
@@ -1512,8 +1605,10 @@ function renderManage() {
     '<div class="tg-card">' +
     '<div class="tg-card-icon" aria-hidden="true">&#128172;</div>' +
     '<div class="tg-card-copy">' +
-    '<div class="tg-card-title">Get Telegram reminders</div>' +
-    '<div class="tg-card-sub">We&#39;ll message you the evening before your test</div>' +
+    '<div class="tg-card-title">' + (pending ? 'Finish your registration in Telegram' : 'Get Telegram reminders') + '</div>' +
+    '<div class="tg-card-sub">' + (pending
+      ? 'Open the bot and press Start so we can confirm your seat'
+      : 'We&#39;ll message you the evening before your test') + '</div>' +
     '</div>' +
     '<a class="tg-card-link" href="' + tgLink + '" target="_blank" rel="noopener">Open bot</a>' +
     '</div>' +
@@ -1791,6 +1886,7 @@ function renderChangeSlot() {
 
 function render() {
   var targetHash = step === 99 ? "#/admin" : "#step" + step;
+  if (step !== 3) stopTgStatusPolling();
   // Push state to history so mobile back button works properly
   if (!history.state || history.state.step !== step) {
     history.pushState({ step: step }, "", targetHash);
@@ -3959,8 +4055,13 @@ function adminSwitchTab(tab) {
   if (tab === "bot") {
     // Load whichever sub-tab is active so the user sees data immediately.
     if (adminBotSubtab === "texts" && !adminBotTexts) adminBotLoadTexts();
+    if (adminBotSubtab === "reminders" && !adminPaymentReminder) adminBotLoadPaymentReminder();
     if (adminBotSubtab === "schedules" && !adminBotSchedulesLoaded) adminBotLoadSchedules();
     if (adminBotSubtab === "broadcast" && !adminBotBroadcastHistory) adminBotLoadHistory();
+    if (adminBotSubtab === "broadcast" && !adminPreviewRecipientsLoaded) {
+      adminLoadStudents();
+      adminLoadPreviewRecipients();
+    }
     if (adminBotSubtab === "stats") adminBotLoadStats();
   } else {
     // Leaving the Bot tab — stop any background polling.
@@ -3972,8 +4073,13 @@ function adminSwitchTab(tab) {
 function adminBotSwitchSubtab(sub) {
   adminBotSubtab = sub;
   if (sub === "texts" && !adminBotTexts) adminBotLoadTexts();
+  if (sub === "reminders" && !adminPaymentReminder) adminBotLoadPaymentReminder();
   if (sub === "schedules" && !adminBotSchedulesLoaded) adminBotLoadSchedules();
   if (sub === "broadcast" && !adminBotBroadcastHistory) adminBotLoadHistory();
+  if (sub === "broadcast" && !adminPreviewRecipientsLoaded) {
+    adminLoadStudents();
+    adminLoadPreviewRecipients();
+  }
   if (sub === "stats") adminBotLoadStats();
   if (sub !== "stats") adminBotStopPolling();
   render();
@@ -4463,16 +4569,17 @@ function initTheme() {
 
 function renderBotTabHTML(tabs) {
   var subtabs =
-    '<div class="admin-tabs" style="margin-bottom:14px">' +
-    ['texts', 'broadcast', 'schedules', 'stats'].map(function (s) {
-      var label = s.charAt(0).toUpperCase() + s.slice(1);
-      return '<button class="admin-tab' + (adminBotSubtab === s ? ' active' : '') +
-        '" onclick="adminBotSwitchSubtab(\'' + s + '\')">' + label + '</button>';
+    '<div class="admin-subtabs" role="tablist" aria-label="Bot sections">' +
+    BOT_SUBTABS.map(function (t) {
+      var active = adminBotSubtab === t.id;
+      return '<button class="admin-tab' + (active ? ' active' : '') + '" role="tab" aria-selected="' + active +
+        '" aria-controls="admin-bot-body" onclick="adminBotSwitchSubtab(\'' + t.id + '\')">' + t.label + '</button>';
     }).join('') +
     '</div>';
 
   var body = "";
   if (adminBotSubtab === "texts") body = renderBotTexts();
+  else if (adminBotSubtab === "reminders") body = renderBotPaymentReminder();
   else if (adminBotSubtab === "broadcast") body = renderBotBroadcast();
   else if (adminBotSubtab === "schedules") body = renderBotSchedules();
   else if (adminBotSubtab === "stats") body = renderBotStats();
@@ -4482,7 +4589,9 @@ function renderBotTabHTML(tabs) {
     '<div class="admin-title">Bot</div>' +
     tabs +
     subtabs +
-    body +
+    '<div id="admin-bot-body" role="tabpanel" aria-label="' +
+      esc((BOT_SUBTABS.filter(function (t) { return t.id === adminBotSubtab; })[0] || {}).label || "Bot") + '">' +
+    body + '</div>' +
     '<button class="btn-secondary" onclick="closeAdmin()">Close</button>' +
     '<button class="btn-secondary" style="margin-top:4px;color:var(--red);border-color:var(--red-border)" onclick="adminLogout()">Log out</button>' +
     '</div>'
@@ -4582,6 +4691,192 @@ async function adminBotResetText(key) {
   render();
 }
 
+// ---- PAYMENT REMINDER ----
+// Automatic reminder sent on its own schedule (Settings.payment_reminder).
+// The text shown here is the inline override; leaving it equal to the default
+// saves an empty override so the built-in template stays in charge.
+async function adminBotLoadPaymentReminder() {
+  adminPaymentReminderLoading = true;
+  adminPaymentReminderError = "";
+  render();
+  try {
+    var res = await fetch(API + "/admin/payment-reminder", {
+      headers: { "X-Admin-Hash": ADMIN_HASH },
+    });
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    var data = await res.json();
+    adminPaymentReminder = {
+      enabled: data.enabled === true,
+      hoursBefore: Number(data.hoursBefore) || 48,
+      text: typeof data.text === "string" ? data.text : "",
+      defaultText: typeof data.defaultText === "string" ? data.defaultText : "",
+      firedFor: data.firedFor || "",
+      last: data.last || null,
+      testDate: data.testDate || "",
+    };
+  } catch (e) {
+    adminPaymentReminderError = e.message;
+  }
+  adminPaymentReminderLoading = false;
+  render();
+}
+
+function paymentReminderStateLine(r) {
+  var testDate = r.testDate ? String(r.testDate).slice(0, 10) : "";
+  if (!r.enabled) return "Off — no automatic payment reminder is sent.";
+  var line = "On — sends " + r.hoursBefore + " hours before the test date" +
+    (testDate ? " (" + testDate + ")" : " (no test date set yet)");
+  if (testDate && r.firedFor && String(r.firedFor).slice(0, 10) === testDate) {
+    line += ". Already sent for this test date.";
+  } else if (!testDate) {
+    line += ". Set the test date under Settings for it to fire.";
+  }
+  return line + ".";
+}
+
+function adminBotPaymentRefreshStateLine() {
+  var el = document.getElementById("pm-state");
+  if (el && adminPaymentReminder) el.textContent = paymentReminderStateLine(adminPaymentReminder);
+}
+
+function renderBotPaymentReminder() {
+  if (adminPaymentReminderLoading && !adminPaymentReminder) {
+    return '<div style="font-size:12px;color:var(--muted);padding:20px 0;text-align:center">Loading…</div>';
+  }
+  if (adminPaymentReminderError) {
+    return '<div class="err-banner" role="alert">' + esc(adminPaymentReminderError) + '</div>' +
+      '<button class="btn-secondary" style="margin-top:8px;padding:8px 14px;font-size:12px" onclick="adminBotLoadPaymentReminder()">Retry</button>';
+  }
+  var r = adminPaymentReminder;
+  if (!r) {
+    return '<div style="font-size:12px;color:var(--muted);padding:20px 0;text-align:center">Loading…</div>';
+  }
+  var lastHtml = "";
+  if (r.last && r.last.at) {
+    lastHtml = '<div style="font-size:12px;color:var(--muted);margin-top:10px">Last send: ' +
+      esc(String(r.last.at).slice(0, 16).replace("T", " ")) + " UTC · " +
+      (Number(r.last.sent) || 0) + " sent · " + (Number(r.last.failed) || 0) + " failed" +
+      (r.last.unlinked ? " · " + (Number(r.last.unlinked) || 0) + " not linked to the bot" : "") +
+      "</div>";
+  }
+  return (
+    '<div style="border:1px solid var(--border);border-radius:8px;padding:12px;margin-bottom:12px">' +
+    '<div style="display:flex;align-items:center;gap:10px">' +
+    '<input type="checkbox" id="pm-enabled" style="width:18px;height:18px;flex:none" ' +
+    (r.enabled ? "checked" : "") +
+    ' onchange="adminPaymentReminder.enabled=this.checked;adminBotPaymentRefreshStateLine()" />' +
+    '<label for="pm-enabled" style="font-size:13px;font-weight:600;margin:0">Send payment reminders automatically</label>' +
+    "</div>" +
+    '<p id="pm-state" style="font-size:12px;color:var(--muted);margin:6px 0 10px">' +
+    esc(paymentReminderStateLine(r)) + "</p>" +
+    '<label for="pm-hours" style="display:block;font-size:12px;font-weight:500;color:var(--muted);margin-bottom:4px">Hours before the test date (1–720)</label>' +
+    '<input type="number" id="pm-hours" class="admin-input" min="1" max="720" inputmode="numeric" ' +
+    'value="' + (Number(r.hoursBefore) || 48) + '" style="max-width:160px" ' +
+    'oninput="adminPaymentReminder.hoursBefore=+this.value;adminBotPaymentRefreshStateLine()" />' +
+    "</div>" +
+    '<label for="pm-text" style="display:block;font-size:13px;font-weight:600;margin-bottom:4px">Message text</label>' +
+    '<p style="font-size:12px;color:var(--muted);margin:0 0 6px">' +
+    "HTML tags like &lt;b&gt; are allowed. Tokens: <code>{name}</code> <code>{cn}</code> " +
+    "<code>{test_date}</code> <code>{session}</code> <code>{main_time}</code> <code>{speak_time}</code>. " +
+    "Leave it as the built-in default to keep following future template changes.</p>" +
+    '<textarea id="pm-text" class="admin-input" rows="9" ' +
+    'style="font-family:inherit;font-size:13px;resize:vertical;width:100%;box-sizing:border-box" ' +
+    'oninput="adminPaymentReminder.text=this.value">' + esc(r.text || r.defaultText || "") + "</textarea>" +
+    '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:8px">' +
+    '<button class="btn-primary" style="margin:0;padding:9px 16px;font-size:13px" onclick="adminBotSavePaymentReminder()">Save settings</button>' +
+    '<button class="btn-secondary" style="margin:0;padding:9px 16px;font-size:13px" onclick="adminBotSendPaymentReminderTest()">Send test to me</button>' +
+    '<button class="btn-secondary" style="margin:0;padding:9px 16px;font-size:13px" onclick="adminBotSendPaymentReminderNow()">Send to all linked now</button>' +
+    "</div>" +
+    '<div id="pm-status" class="admin-status" role="status" aria-live="polite"></div>' +
+    lastHtml
+  );
+}
+
+function adminBotPaymentStatus(msg, kind) {
+  var el = document.getElementById("pm-status");
+  if (!el) return;
+  el.textContent = msg;
+  el.className = "admin-status" + (kind ? " " + kind : "");
+}
+
+async function adminBotSavePaymentReminder() {
+  var r = adminPaymentReminder;
+  if (!r || adminPaymentReminderSaving) return;
+  var hours = Number(r.hoursBefore);
+  if (!isFinite(hours) || hours < 1 || hours > 720) {
+    adminBotPaymentStatus("Lead time must be between 1 and 720 hours.", "err");
+    return;
+  }
+  // Saving the untouched default as "" keeps the built-in template live.
+  var text = String(r.text === undefined ? "" : r.text).trim();
+  if (text === String(r.defaultText || "").trim()) text = "";
+  adminPaymentReminderSaving = true;
+  adminBotPaymentStatus("Saving…");
+  try {
+    var res = await fetch(API + "/admin/payment-reminder", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Admin-Hash": ADMIN_HASH },
+      body: JSON.stringify({ enabled: r.enabled, hoursBefore: hours, text: text }),
+    });
+    var data = await res.json();
+    if (!res.ok || !data.ok) throw new Error(data.error || "HTTP " + res.status);
+    r.enabled = data.enabled === true;
+    r.hoursBefore = Number(data.hoursBefore) || hours;
+    r.text = typeof data.text === "string" && data.text ? data.text : "";
+    adminPaymentReminderSaving = false;
+    render();
+    adminBotPaymentStatus("✓ Saved", "ok");
+  } catch (e) {
+    adminPaymentReminderSaving = false;
+    adminBotPaymentStatus("Save failed: " + e.message, "err");
+  }
+}
+
+async function adminBotSendPaymentReminderTest() {
+  adminBotPaymentStatus("Sending test to your Telegram…");
+  try {
+    var res = await fetch(API + "/admin/payment-reminder/test", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Admin-Hash": ADMIN_HASH },
+      body: JSON.stringify({}),
+    });
+    var data = await res.json();
+    if (!res.ok || !data.ok) throw new Error(data.error || "HTTP " + res.status);
+    adminBotPaymentStatus("✓ Test sent to your Telegram (uses the saved settings).", "ok");
+  } catch (e) {
+    adminBotPaymentStatus("Test failed: " + e.message, "err");
+  }
+}
+
+async function adminBotSendPaymentReminderNow() {
+  if (!confirm("Send the payment reminder to every candidate linked to the bot right now?")) return;
+  adminBotPaymentStatus("Sending…");
+  try {
+    var res = await fetch(API + "/admin/payment-reminder/send", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Admin-Hash": ADMIN_HASH },
+      body: JSON.stringify({}),
+    });
+    var data = await res.json();
+    if (!res.ok || !data.ok) throw new Error(data.error || "HTTP " + res.status);
+    if (adminPaymentReminder) {
+      adminPaymentReminder.last = {
+        at: new Date().toISOString(),
+        sent: data.sent,
+        failed: data.failed,
+        unlinked: data.unlinked,
+      };
+    }
+    adminBotPaymentStatus(
+      "✓ " + (Number(data.sent) || 0) + " sent · " + (Number(data.failed) || 0) + " failed" +
+      (data.unlinked ? " · " + (Number(data.unlinked) || 0) + " not linked to the bot" : ""),
+      "ok"
+    );
+  } catch (e) {
+    adminBotPaymentStatus("Send failed: " + e.message, "err");
+  }
+}
+
 // ---- BROADCAST ----
 async function adminBotLoadHistory() {
   try {
@@ -4639,6 +4934,8 @@ function renderBotBroadcast() {
     }).join("");
   }
 
+  var recipientsHtml = renderPreviewRecipientsPicker();
+
   return (
     '<div style="font-size:12px;color:var(--muted);margin-bottom:10px">' +
     'Compose a one-off broadcast to all linked Telegram users. HTML tags allowed. ' +
@@ -4652,9 +4949,102 @@ function renderBotBroadcast() {
     '<button class="btn-primary" style="margin:0;padding:8px 14px;font-size:12px" onclick="adminBotBroadcastSend()" ' + (inFlight ? 'disabled' : '') + '>Send to all linked users</button>' +
     '<span id="bot-broadcast-status" class="admin-status" style="font-size:11px;align-self:center"></span>' +
     '</div>' +
+    recipientsHtml +
     '<div style="margin-top:14px">' + progressHtml + '</div>' +
     historyHtml
   );
+}
+
+// Chosen candidates also receive the admin's preview messages, so a broadcast
+// can be sanity-checked by real recipients before it goes to everyone.
+function renderPreviewRecipientsPicker() {
+  var selected = adminPreviewRecipients || [];
+  var header =
+    '<div style="font-size:11px;font-weight:600;color:var(--muted);margin:18px 0 6px;letter-spacing:.05em;text-transform:uppercase">Preview receivers</div>' +
+    '<div style="font-size:12px;color:var(--muted);margin-bottom:8px">' +
+    'These candidates also get every preview you send, alongside your own Telegram. ' +
+    '<b>' + selected.length + '</b> selected.' +
+    '</div>';
+  if (adminStudents === null) {
+    return header +
+      '<div style="font-size:12px;color:var(--muted);padding:8px 0">Loading candidates…</div>';
+  }
+  if (!adminStudents.length) {
+    return header +
+      '<div style="font-size:12px;color:var(--muted);padding:8px 0">No registrations yet.</div>';
+  }
+  var rows = adminStudents.map(function (r) {
+    var cn = String(r.CandidateNumber || r.candidatenumber || "").trim();
+    if (!cn) return "";
+    var name = String(r.Name || r.name || "—");
+    var checked = selected.indexOf(cn) !== -1 ? " checked" : "";
+    return (
+      '<label style="display:flex;align-items:center;gap:8px;padding:6px 2px;border-bottom:1px dashed var(--border);font-size:12px;cursor:pointer">' +
+      '<input type="checkbox" value="' + esc(cn) + '"' + checked + ' onchange="adminTogglePreviewRecipient(this)"/>' +
+      '<span style="flex:1">' + esc(name) + '</span>' +
+      '<span style="color:var(--muted);font-variant-numeric:tabular-nums">' + esc(cn) + '</span>' +
+      '</label>'
+    );
+  }).join("");
+  return (
+    header +
+    '<div style="max-height:220px;overflow-y:auto;border:1px solid var(--border);border-radius:8px;padding:4px 10px;margin-bottom:8px">' + rows + '</div>' +
+    '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">' +
+    '<button class="btn-secondary" style="margin:0;padding:7px 14px;font-size:12px" onclick="adminSavePreviewRecipients()">' + (adminPreviewRecipientsSaving ? "Saving…" : "Save receivers") + '</button>' +
+    '<span id="bot-preview-status" class="admin-status" style="font-size:11px"></span>' +
+    '</div>'
+  );
+}
+
+function adminTogglePreviewRecipient(el) {
+  var cn = String(el.value);
+  adminPreviewRecipients = adminPreviewRecipients || [];
+  var idx = adminPreviewRecipients.indexOf(cn);
+  if (el.checked && idx === -1) adminPreviewRecipients.push(cn);
+  if (!el.checked && idx !== -1) adminPreviewRecipients.splice(idx, 1);
+}
+
+async function adminLoadPreviewRecipients() {
+  try {
+    var res = await fetch(API + "/admin/broadcast-preview-recipients", {
+      headers: { "X-Admin-Hash": ADMIN_HASH },
+    });
+    if (res.ok) {
+      var data = await res.json();
+      if (data && Array.isArray(data.recipients)) {
+        adminPreviewRecipients = data.recipients.map(String);
+      }
+    }
+  } catch (e) {
+    /* leave the previous selection in place */
+  }
+  adminPreviewRecipientsLoaded = true;
+  render();
+}
+
+async function adminSavePreviewRecipients() {
+  if (adminPreviewRecipientsSaving) return;
+  adminPreviewRecipientsSaving = true;
+  var statusEl = document.getElementById("bot-preview-status");
+  if (statusEl) { statusEl.textContent = "Saving…"; statusEl.className = "admin-status"; }
+  try {
+    var res = await fetch(API + "/admin/broadcast-preview-recipients", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Admin-Hash": ADMIN_HASH },
+      body: JSON.stringify({ recipients: adminPreviewRecipients || [] }),
+    });
+    var data = await res.json();
+    if (!res.ok || !data.ok) throw new Error(data.error || "HTTP " + res.status);
+    adminPreviewRecipients = (data.recipients || []).map(String);
+    adminPreviewRecipientsSaving = false;
+    render();
+    var fresh = document.getElementById("bot-preview-status");
+    if (fresh) { fresh.textContent = "✓ Saved"; fresh.className = "admin-status ok"; }
+  } catch (e) {
+    adminPreviewRecipientsSaving = false;
+    var el = document.getElementById("bot-preview-status");
+    if (el) { el.textContent = "Save failed: " + e.message; el.className = "admin-status err"; }
+  }
 }
 
 async function adminBotBroadcastPreview() {

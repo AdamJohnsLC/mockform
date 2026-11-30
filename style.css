@@ -280,6 +280,7 @@ body::before {
       color: #0284c7;
       border: 1px solid rgba(14, 165, 233, 0.25);
     }
+    .time-card-badge:not(.urgent):not(.full):not(.mine) { color: var(--heading); }
     .time-card-badge.urgent {
       background: var(--speak-dim);
       color: var(--speak);
@@ -1429,6 +1430,26 @@ textarea:focus-visible, [tabindex]:focus-visible, .time-card:focus-visible,
 
 .admin-content { padding: var(--sp-5) clamp(16px, 3vw, 32px) var(--sp-7); min-width: 0; }
 .admin-content .admin-tabs { display: none; }
+/* Bot sub-sections inside the console page (Texts, Payment reminder, …) */
+.admin-subtabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  border-bottom: 1px solid var(--border2);
+  margin-bottom: 14px;
+  padding-bottom: 2px;
+}
+.admin-subtabs .admin-tab {
+  flex: 0 0 auto;
+  padding: 8px 12px;
+  min-height: 40px;
+  border-radius: var(--radius-sm) var(--radius-sm) 0 0;
+  border-bottom: 2px solid transparent;
+}
+.admin-subtabs .admin-tab:focus-visible {
+  outline: 2px solid var(--border-focus);
+  outline-offset: 2px;
+}
 .admin-content .admin-panel { max-width: none !important; padding: 0 !important; border: 0 !important; background: none !important; box-shadow: none !important; border-radius: 0 !important; }
 .admin-content .admin-title { font-size: 19px; letter-spacing: -0.02em; margin-bottom: 4px; }
 .admin-content .admin-sub { color: var(--muted); font-size: 13px; }
@@ -1457,16 +1478,22 @@ textarea:focus-visible, [tabindex]:focus-visible, .time-card:focus-visible,
   .admin-body { grid-template-columns: 1fr; }
   .admin-nav {
     flex-direction: row;
-    overflow-x: auto;
+    flex-wrap: wrap;
+    overflow: visible;
     gap: 4px;
     border-right: 0;
     border-bottom: 1px solid var(--border2);
     position: static;
     padding: 10px 12px;
-    scrollbar-width: none;
   }
-  .admin-nav::-webkit-scrollbar { display: none; }
-  .admin-nav button { width: auto; flex: 0 0 auto; white-space: nowrap; padding: 0 14px; }
+  .admin-nav button {
+    width: auto;
+    flex: 0 1 auto;
+    max-width: 100%;
+    white-space: nowrap;
+    overflow: visible;
+    padding: 0 14px;
+  }
   .admin-nav button[aria-current="page"] { box-shadow: inset 0 -2px 0 var(--accent); }
 }
 @media (max-width: 520px) {
@@ -1576,6 +1603,33 @@ textarea:focus-visible, [tabindex]:focus-visible, .time-card:focus-visible,
 }
 .tg-card-link:hover { background: #0B5649; }
 [data-theme="dark"] .tg-card-link { color: #0C2024; }
+.tg-pending {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin: 4px 0 12px;
+  padding: 8px 14px;
+  border-radius: 999px;
+  background: var(--accent-dim);
+  border: 1px solid var(--green-border);
+  color: var(--heading);
+  font-size: 13px;
+  font-weight: 600;
+}
+.tg-pending-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: tgPulse 1.4s ease-in-out infinite;
+}
+@keyframes tgPulse {
+  0%, 100% { opacity: 0.35; transform: scale(0.85); }
+  50% { opacity: 1; transform: scale(1); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .tg-pending-dot { animation: none; opacity: 1; }
+}
 @media (max-width: 420px) {
   .tg-card { flex-wrap: wrap; }
   .tg-card-copy { flex-basis: calc(100% - 36px); }

@@ -372,7 +372,7 @@
 
         /* While a dialog is open it is the only thing on screen: the page
            behind it is taken out of the layout instead of showing through. */
-        body:has(.modal[style*="display: block"])>.container {
+        body.modal-open>.container {
             display: none;
         }
 
@@ -491,12 +491,12 @@
         }
 
         .modal-button.confirm {
-            background: #ef4444;
+            background: #b91c1c;
             color: white;
         }
 
         .modal-button.confirm:hover {
-            background: #dc2626;
+            background: #991b1b;
         }
 
         .error-message {
@@ -508,6 +508,40 @@
 
         .error-message.show {
             display: block;
+        }
+
+        .form-group input.error {
+            border-color: #b91c1c;
+            box-shadow: 0 0 0 3px rgba(185, 28, 28, 0.12);
+        }
+
+        /* Visible keyboard focus for every control */
+        .section-button:focus-visible,
+        .reset-button:focus-visible,
+        .final-button:focus-visible,
+        .retry-button:focus-visible,
+        .modal-button:focus-visible,
+        .form-group input:focus-visible {
+            outline: 2px solid var(--accent-color);
+            outline-offset: 2px;
+        }
+
+        .lock-hint {
+            color: var(--text-muted);
+            font-size: 0.85em;
+            margin-top: 6px;
+            font-style: italic;
+        }
+
+        @media (prefers-reduced-motion: reduce) {
+
+            *,
+            *::before,
+            *::after {
+                animation-duration: 0.01ms !important;
+                animation-iteration-count: 1 !important;
+                transition-duration: 0.01ms !important;
+            }
         }
 
         /* Alert Box */
@@ -622,7 +656,7 @@
 </head>
 
 <body>
-    <div id="alertBox" class="alert-box" role="alert" aria-live="polite">
+    <div id="alertBox" class="alert-box" role="status" aria-live="polite">
         <span id="alertMessage"></span>
     </div>
 
@@ -669,7 +703,7 @@
         <div class="header">
             <h1>IELTS Test Simulator</h1>
             <p>Official Candidate Assessment Portal. Please complete all sections sequentially.</p>
-            <button class="reset-button" onclick="showResetModal()" aria-label="Reset Test Progress">
+            <button class="reset-button" onclick="showResetModal(this)" aria-label="Reset Test Progress">
                 Reset Progress
             </button>
         </div>
@@ -800,15 +834,35 @@
 
             btn.disabled = !isEnabled;
 
+            const labels = {
+                listening: 'Start Listening',
+                reading: 'Start Reading',
+                writing: 'Start Writing'
+            };
+            const module = btnId.replace('Button', '');
+            const prerequisites = { reading: 'Listening', writing: 'Reading' };
+
+            const hint = section.querySelector('.lock-hint');
+            if (hint) hint.remove();
+
             if (isCompleted) {
                 section.classList.add('section-completed');
                 btn.textContent = 'Completed';
                 btn.setAttribute('aria-label', 'Section Completed');
             } else {
                 section.classList.remove('section-completed');
-                if (btnId.includes('listening')) btn.textContent = 'Start Listening';
-                if (btnId.includes('reading')) btn.textContent = 'Start Reading';
-                if (btnId.includes('writing')) btn.textContent = 'Start Writing';
+                btn.textContent = labels[module];
+                btn.removeAttribute('aria-label');
+                if (!isEnabled) {
+                    const pre = prerequisites[module];
+                    btn.title = 'Finish ' + pre + ' first to unlock this module.';
+                    const hintEl = document.createElement('p');
+                    hintEl.className = 'lock-hint';
+                    hintEl.textContent = 'Finish ' + pre + ' first to unlock this module.';
+                    section.querySelector('.section-content').appendChild(hintEl);
+                } else {
+                    btn.removeAttribute('title');
+                }
             }
         }
 
@@ -822,6 +876,8 @@
                 document.getElementById('lastName').value = '';
                 document.getElementById('candidateNumber').value = '';
                 document.getElementById('userModal').style.display = 'block';
+                document.body.classList.add('modal-open');
+                document.getElementById('firstName').focus();
             }
         }
 
@@ -877,6 +933,9 @@
                 localStorage.removeItem(CONFIG.keys.user.first);
                 localStorage.removeItem(CONFIG.keys.user.last);
                 localStorage.removeItem(CONFIG.keys.user.candidateNumber);
+                // The main app's registration must not leak into a new
+                // candidate's report after a reset.
+                localStorage.removeItem('mock_reg');
             }
             initializeState();
         }
@@ -897,6 +956,7 @@
                         localStorage.setItem(CONFIG.keys.user.last, lInput.value.trim());
                         localStorage.setItem(CONFIG.keys.user.candidateNumber, cInput.value.trim());
                         document.getElementById('userModal').style.display = 'none';
+                        document.body.classList.remove('modal-open');
                         showAlert('Registration complete. Good luck!', 'success');
                         initializeState();
                     }
@@ -923,10 +983,15 @@
             const errorSpan = document.getElementById(input.id + 'Error');
             if (val.length < CONFIG.minNameLen || val.length > CONFIG.maxNameLen) {
                 input.classList.add('error');
-                if (errorSpan) errorSpan.classList.add('show');
+                input.setAttribute('aria-invalid', 'true');
+                if (errorSpan) {
+                    errorSpan.classList.add('show');
+                    input.setAttribute('aria-describedby', errorSpan.id);
+                }
                 return false;
             }
             input.classList.remove('error');
+            input.removeAttribute('aria-invalid');
             if (errorSpan) errorSpan.classList.remove('show');
             return true;
         }
@@ -937,10 +1002,15 @@
             const isValid = /^[0-9]{6}$/.test(val);
             if (!isValid) {
                 input.classList.add('error');
-                if (errorSpan) errorSpan.classList.add('show');
+                input.setAttribute('aria-invalid', 'true');
+                if (errorSpan) {
+                    errorSpan.classList.add('show');
+                    input.setAttribute('aria-describedby', errorSpan.id);
+                }
                 return false;
             }
             input.classList.remove('error');
+            input.removeAttribute('aria-invalid');
             if (errorSpan) errorSpan.classList.remove('show');
             return true;
         }
@@ -972,7 +1042,11 @@
                 pendingUpload = null; // delivered — nothing left to retry
                 return true;
             }
-            setSendStatus('failure', 'Result was not sent. Connect to the internet, then tap Try again.', true);
+            if (result.unverified) {
+                setSendStatus('failure', 'We could not confirm delivery. Tap Try again to resend — sending twice will not duplicate the report.', true);
+            } else {
+                setSendStatus('failure', 'Result was not sent. Connect to the internet, then tap Try again.', true);
+            }
             return false;
         }
 
@@ -1149,7 +1223,16 @@
         function answerTable(moduleData, from, to) {
             let rows = '';
             for (let i = from; i <= to; i++) {
-                const r = getAnswerRow(moduleData, i) || { user: '', correct: '', ok: false };
+                const r = getAnswerRow(moduleData, i);
+                if (!r) {
+                    // No answer log stored for this module: show a neutral
+                    // row instead of a false "wrong" mark.
+                    rows += '<tr class="none-row">'
+                        + '<td class="q col-q">' + i + '</td>'
+                        + '<td class="col-ans" colspan="2"><span class="none">No answer log recorded</span></td>'
+                        + '<td class="mark col-mark"><span class="none">&mdash;</span></td></tr>';
+                    continue;
+                }
                 const noAnswer = !r.user || r.user === '(No Answer)';
                 rows += '<tr class="' + (r.ok ? 'ok' : 'bad') + '">'
                     + '<td class="q col-q">' + i + '</td>'
@@ -1544,6 +1627,10 @@ tr.bad td {
   background: var(--danger-bg);
 }
 
+tr.none-row td {
+  background: #fff;
+}
+
 tr.bad td.mark {
   color: var(--danger);
 }
@@ -1705,14 +1792,16 @@ footer {
             } catch (err) {
                 console.warn('Standard upload blocked, using direct delivery fallback:', err);
                 try {
-                    // Attempt 2: Direct fallback mode (delivers payload without CORS blocking)
+                    // Attempt 2: Direct fallback (no-cors). A no-cors response is
+                    // opaque, so delivery cannot be confirmed — report it as
+                    // unverified and keep the payload retryable.
                     await fetch(RESULTS_UPLOAD_URL, {
                         method: 'POST',
                         mode: 'no-cors',
                         headers: { 'Content-Type': 'text/plain;charset=utf-8' },
                         body: JSON.stringify(payload)
                     });
-                    return { ok: true, fallback: true };
+                    return { ok: false, unverified: true, error: 'delivery could not be confirmed' };
                 } catch (fallbackErr) {
                     console.error('Upload failed:', fallbackErr);
                     return { ok: false, error: String(fallbackErr) };
@@ -1754,8 +1843,36 @@ footer {
         // ============================
         // 7. GLOBAL EXPORTS
         // ============================
-        window.showResetModal = () => document.getElementById('resetModal').style.display = 'block';
-        window.closeResetModal = () => document.getElementById('resetModal').style.display = 'none';
+        // Modal helpers: keep one place that toggles the body class the CSS
+        // layout rule depends on, move focus into the dialog on open and
+        // return it on close, and let Escape close the reset dialog.
+        let lastModalTrigger = null;
+
+        function openModal(id, trigger) {
+            lastModalTrigger = trigger || document.activeElement;
+            const modal = document.getElementById(id);
+            modal.style.display = 'block';
+            document.body.classList.add('modal-open');
+            const first = modal.querySelector('input, button:not([type="submit"])');
+            if (first) first.focus();
+        }
+
+        function closeModal(id) {
+            document.getElementById(id).style.display = 'none';
+            document.body.classList.remove('modal-open');
+            if (lastModalTrigger && typeof lastModalTrigger.focus === 'function') lastModalTrigger.focus();
+        }
+
+        document.addEventListener('keydown', (e) => {
+            if (e.key !== 'Escape') return;
+            const reset = document.getElementById('resetModal');
+            if (reset && reset.style.display === 'block') {
+                closeResetModal();
+            }
+        });
+
+        window.showResetModal = (trigger) => openModal('resetModal', trigger);
+        window.closeResetModal = () => closeModal('resetModal');
 
         window.confirmReset = () => {
             // 1. Clear Data (False = delete user identity too)
