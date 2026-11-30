@@ -169,6 +169,13 @@ function clearRegistration() {
     localStorage.removeItem("mock_reg");
   } catch (e) {}
 }
+// The bot hold expired server-side: drop the local copy and start again.
+function startOverFromExpired() {
+  stopTgStatusPolling();
+  clearRegistration();
+  step = 1;
+  render();
+}
 
 // --- Test cycle awareness ---
 // A registration belongs to exactly one test cycle. The cycle id is the
@@ -1519,6 +1526,15 @@ function startTgStatusPolling(reg) {
         stopTgStatusPolling();
         return;
       }
+      // No such row any more: the bot hold expired and the server removed it,
+      // so this is not a registration and the page must say so.
+      if (data && data.ok === true && !String(data.candidateNumber || "").trim()) {
+        cur.expired = true;
+        saveRegistration(cur);
+        stopTgStatusPolling();
+        render();
+        return;
+      }
       var nowConfirmed = data && data.confirmed === true;
       if (nowConfirmed === (cur.confirmed === true)) return;
       cur.confirmed = nowConfirmed;
@@ -1544,7 +1560,20 @@ function renderManage() {
   var tgLink = 'https://t.me/ajmockbot?start=998' + tgPhone;
   // A registration finishes only once the bot link is made (server keeps
   // Confirmed=false until then), so the screen says so and waits for it.
-  var pending = reg.confirmed !== true;
+  var pending = reg.confirmed !== true && reg.expired !== true;
+  if (reg.expired === true) {
+    stopTgStatusPolling();
+    return (
+      '<div class="success-screen">' +
+      '<div class="success-icon" style="background:#fef3c7;color:#92400e">!</div>' +
+      '<div class="manage-title">Your hold expired</div>' +
+      '<div class="manage-sub">Registration finishes only through the Telegram bot. The 45-minute hold for ' +
+      esc(reg.candidateNumber || '') +
+      ' was released, so your seat is no longer reserved. Register again to pick a seat and confirm in the bot.</div>' +
+      '<button class="btn btn-primary" type="button" onclick="startOverFromExpired()">Register again</button>' +
+      '</div>'
+    );
+  }
   if (pending) startTgStatusPolling(reg);
   else stopTgStatusPolling();
   return (
@@ -1553,7 +1582,7 @@ function renderManage() {
     '<div class="success-icon"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#3dbd8b" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg></div>' +
     '<div class="manage-title">' + (pending ? 'One more step' : 'You&#39;re registered!') + '</div>' +
     '<div class="manage-sub">' + (pending
-      ? 'Your seat is held, but registration finishes only after you confirm in Telegram. Tap &#8220;Open bot&#8221; below &#8212; this page updates by itself.'
+      ? 'Your seat is held for 45 minutes. Registration finishes only after you confirm in Telegram &#8212; after that the hold is released. Tap &#8220;Open bot&#8221; below; this page updates by itself.'
       : 'Your spot is confirmed. Arrive 10 minutes early with your student ID.') + '</div>' +
     (pending
       ? '<div class="tg-pending" role="status"><span class="tg-pending-dot" aria-hidden="true"></span>Waiting for Telegram confirmation&hellip;</div>'

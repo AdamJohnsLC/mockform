@@ -586,3 +586,36 @@ test("a broadcast preview reaches the admin plus the chosen candidates only", as
   assert.equal(messagesTo(602).length, 0, "unselected candidate must not receive the preview");
   assert.equal(messagesTo(ADMIN_TELEGRAM_ID).length, 1, "admin always gets the preview");
 });
+
+test("an unconfirmed bot hold expires and stops counting as a registration", async () => {
+  const env = makeEnv({ Settings: settingsSeed(), Registrations: [] });
+  reset();
+  const oldTs = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+  await env.MOCK_DB.put("Registrations", JSON.stringify([
+    { ...candidate({ name: "Old Hold", phone: "901333331", speak: "15:00" }), CandidateNumber: "300001", Confirmed: false, PendingSince: oldTs },
+    { ...candidate({ name: "Fresh Hold", phone: "901333332", speak: "16:00" }), CandidateNumber: "300002", Confirmed: false, PendingSince: new Date().toISOString() },
+    { ...candidate({ name: "Confirmed", phone: "901333333", speak: "17:00" }), CandidateNumber: "300003", Confirmed: true, Timestamp: oldTs },
+  ]));
+
+  const res = await call(env, { method: "GET", path: "/api/search", query: "sheet=Registrations&phone=901333331" });
+  assert.equal(res.status, 200, res.text);
+
+  const rows = await env.MOCK_DB.get("Registrations", "json");
+  const names = rows.map((r) => r.Name || r.name);
+  assert.equal(names.includes("Old Hold"), false, "expired unconfirmed hold is removed");
+  assert.equal(names.includes("Fresh Hold"), true, "hold inside the window is kept");
+  assert.equal(names.includes("Confirmed"), true, "confirmed rows never expire");
+});
+
+test("an expired hold cannot be confirmed from the bot", async () => {
+  const env = makeEnv({ Settings: settingsSeed(), Registrations: [] });
+  reset();
+  const oldTs = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString();
+  await env.MOCK_DB.put("Registrations", JSON.stringify([
+    { ...candidate({ name: "Gone", phone: "901444441" }), CandidateNumber: "400001", Confirmed: false, PendingSince: oldTs },
+  ]));
+  const res = await call(env, { method: "GET", path: "/api/telegram-status", query: "cn=400001&phone=901444441" });
+  assert.equal(res.status, 200, res.text);
+  assert.equal(res.json.confirmed, false, "expired hold is not reported as confirmed");
+  assert.equal(String(res.json.candidateNumber || ""), "", "expired hold is not reported as a registration");
+});

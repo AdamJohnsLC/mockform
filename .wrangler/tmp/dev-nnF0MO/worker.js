@@ -7,6 +7,13 @@ var GAS_ROUTE_CLEAR = "/clear";
 var GAS_ROUTE_PHONE = /* @__PURE__ */ __name((phone) => "/Phone/998" + phone, "GAS_ROUTE_PHONE");
 var ALLOWED_PATH = /^(\/?|\/search|\/change-speaking-slot|\/telegram-status|\/Slot\/[^/?]+|\/Phone\/[^/?]+|\/Key\/[^/?]+|\/admin\/.+)(\?.*)?$/;
 var EXPECTED_ADMIN_HASH = "4e00966f7d1e666e33b9f63bfad60646e023890a664d10a2e9df11331c46d976";
+var PENDING_HOLD_MINUTES = 45;
+var CANDIDATE_NUMBER_LENGTH = 6;
+var CANDIDATE_NUMBER_RE = new RegExp("^\\d{" + CANDIDATE_NUMBER_LENGTH + "}$");
+function isCandidateNumber(value) {
+  return CANDIDATE_NUMBER_RE.test(String(value == null ? "" : value).trim());
+}
+__name(isCandidateNumber, "isCandidateNumber");
 var worker_default = {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
@@ -99,6 +106,7 @@ async function handleApi(request, env, url, ctx) {
     if (!cn || !phone) {
       return jsonResp({ ok: false, error: "candidate number and phone required" }, 400);
     }
+    await purgeExpiredPending(db);
     let regs = await db.get("Registrations", "json") || [];
     if (!Array.isArray(regs)) regs = [];
     regs = regs.map(correctRegistration);
@@ -182,6 +190,40 @@ async function handleApi(request, env, url, ctx) {
   }
 }
 __name(handleApi, "handleApi");
+async function pendingHoldMinutes(db) {
+  try {
+    const settings = await db.get("Settings", "json") || {};
+    const n = Number(settings.pending_hold_minutes);
+    if (Number.isFinite(n) && n >= 5 && n <= 1440) return n;
+  } catch (e) {
+  }
+  return PENDING_HOLD_MINUTES;
+}
+__name(pendingHoldMinutes, "pendingHoldMinutes");
+async function purgeExpiredPending(db) {
+  const rows = await db.get("Registrations", "json");
+  if (!Array.isArray(rows) || rows.length === 0) return 0;
+  const minutes = await pendingHoldMinutes(db);
+  const cutoff = Date.now() - minutes * 60 * 1e3;
+  let dirty = false;
+  const kept = rows.filter((r) => {
+    if (r && r.Confirmed === true) return true;
+    if (r && !r.PendingSince) {
+      r.PendingSince = (/* @__PURE__ */ new Date()).toISOString();
+      dirty = true;
+      return true;
+    }
+    const ts = Date.parse(r && (r.PendingSince || "") || "");
+    return !Number.isFinite(ts) ? true : ts >= cutoff;
+  });
+  const removed = rows.length - kept.length;
+  if (removed > 0 || dirty) {
+    await db.put("Registrations", JSON.stringify(kept));
+    if (removed > 0) console.log("Purged expired unconfirmed holds", { removed, minutes });
+  }
+  return removed;
+}
+__name(purgeExpiredPending, "purgeExpiredPending");
 async function handleKV(request, env, subPath, qsParams, parsedBody, ctx) {
   const db = env.MOCK_DB;
   const token = env.BOT_TOKEN;
@@ -284,6 +326,7 @@ async function handleKV(request, env, subPath, qsParams, parsedBody, ctx) {
   }
   __name(runSyncConfirmed, "runSyncConfirmed");
   if (sheet === "Registrations") {
+    await purgeExpiredPending(db);
     let rows = await db.get("Registrations", "json");
     if (!Array.isArray(rows)) rows = [];
     const changed = backfillCandidateNumbers(rows);
@@ -354,11 +397,13 @@ async function handleKV(request, env, subPath, qsParams, parsedBody, ctx) {
         if (payload.MainTime !== void 0) existingRow.maintime = payload.MainTime;
         existingRow.Timestamp = payload.Timestamp || (/* @__PURE__ */ new Date()).toISOString();
         existingRow.Confirmed = false;
+        existingRow.PendingSince = (/* @__PURE__ */ new Date()).toISOString();
         existingRow.CandidateNumber = candidateNumber;
       } else {
         candidateNumber = generateUniqueCandidateNumber(rows);
         payload.CandidateNumber = candidateNumber;
         payload.Confirmed = false;
+        payload.PendingSince = (/* @__PURE__ */ new Date()).toISOString();
         rows.push(payload);
       }
       rows = rows.map(correctRegistration);
@@ -877,7 +922,7 @@ async function handleBotAsync(update, env) {
     if (await handlePendingVerification(db, token, chatId, env, text)) return;
     if (text.startsWith("/start")) {
       var payload = text.length > 7 ? text.slice(7).trim() : "";
-      if (payload && /^\d{6}$/.test(payload)) {
+      if (payload && isCandidateNumber(payload)) {
         await botDeepLinkCandidate(db, token, chatId, payload);
       } else if (payload) {
         await botDeepLink(db, token, chatId, payload);
@@ -888,9 +933,9 @@ async function handleBotAsync(update, env) {
       await botStatus(db, token, chatId);
     } else if (text === "/candidate" || text.includes("Candidate Number")) {
       await botCandidateNumber(db, token, chatId);
-    } else if (/^\d{6}$/.test(text) || text.toLowerCase().startsWith("/results") && text.length > 8) {
+    } else if (isCandidateNumber(text) || text.toLowerCase().startsWith("/results") && text.length > 8) {
       var candidateNum = text.replace(/\D/g, "");
-      if (candidateNum.length === 6) {
+      if (isCandidateNumber(candidateNum)) {
         await botRequestResultByCandidate(db, token, chatId, env, candidateNum);
       } else {
         await botResults(db, token, chatId, env);
@@ -1005,7 +1050,6 @@ async function confirmRegistration(db, filterFn) {
   }
   if (changed) {
     await db.put("Registrations", JSON.stringify(regs.map(correctRegistration)));
-    bgSync();
   }
   return changed;
 }
@@ -1020,6 +1064,7 @@ async function botDeepLink(db, token, chatId, phone) {
     });
     return;
   }
+  await purgeExpiredPending(db);
   var regs = await db.get("Registrations", "json");
   if (!Array.isArray(regs)) regs = [];
   regs = regs.map(correctRegistration);
@@ -1521,7 +1566,7 @@ async function botResultsByCandidateNumber(db, token, chatId, env, cn) {
   try {
     var searchUrl = targetUrl + "?action=search&candidateNumber=" + encodeURIComponent(cn);
     var searchResp = await fetch(searchUrl);
-    if (searchResp.ok || searchResp.status === 200) {
+    if (searchResp.ok) {
       var searchResult = await searchResp.json();
       if (searchResult && searchResult.ok && Array.isArray(searchResult.files) && searchResult.files.length > 0) {
         var filesList = searchResult.files;
@@ -2376,14 +2421,16 @@ function generateUniqueCandidateNumber(existingRows) {
     if (val) existingSet.add(String(val));
   }
   var attempts = 0;
+  var base = Math.pow(10, CANDIDATE_NUMBER_LENGTH - 1);
+  var span = 9 * base;
   while (attempts < 1e3) {
-    var candidateNumber = String(Math.floor(1e5 + Math.random() * 9e5));
+    var candidateNumber = String(Math.floor(base + Math.random() * span));
     if (!existingSet.has(candidateNumber)) {
       return candidateNumber;
     }
     attempts++;
   }
-  return String(Math.floor(1e5 + Math.random() * 9e5));
+  return String(Math.floor(base + Math.random() * span));
 }
 __name(generateUniqueCandidateNumber, "generateUniqueCandidateNumber");
 function backfillCandidateNumbers(rows) {
@@ -2652,6 +2699,11 @@ async function handleScheduled(env, ctx) {
   if (!db || !token) return;
   try {
     var settings = await db.get("Settings", "json") || {};
+    try {
+      await purgeExpiredPending(db);
+    } catch (e) {
+      console.error("pending purge failed", String(e && e.message || e));
+    }
     var idx = await db.get("broadcasts_index", "json") || [];
     if (Array.isArray(idx)) {
       for (var i = 0; i < idx.length; i++) {
@@ -2979,7 +3031,7 @@ var jsonError = /* @__PURE__ */ __name(async (request, env, _ctx, middlewareCtx)
 }, "jsonError");
 var middleware_miniflare3_json_error_default = jsonError;
 
-// .wrangler/tmp/bundle-A4xO1B/middleware-insertion-facade.js
+// .wrangler/tmp/bundle-nMJIou/middleware-insertion-facade.js
 var __INTERNAL_WRANGLER_MIDDLEWARE__ = [
   middleware_ensure_req_body_drained_default,
   middleware_miniflare3_json_error_default
@@ -3011,7 +3063,7 @@ function __facade_invoke__(request, env, ctx, dispatch, finalMiddleware) {
 }
 __name(__facade_invoke__, "__facade_invoke__");
 
-// .wrangler/tmp/bundle-A4xO1B/middleware-loader.entry.ts
+// .wrangler/tmp/bundle-nMJIou/middleware-loader.entry.ts
 var __Facade_ScheduledController__ = class ___Facade_ScheduledController__ {
   constructor(scheduledTime, cron, noRetry) {
     this.scheduledTime = scheduledTime;

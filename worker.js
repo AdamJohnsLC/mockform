@@ -14,6 +14,19 @@ const ALLOWED_PATH =
 const EXPECTED_ADMIN_HASH =
   "4e00966f7d1e666e33b9f63bfad60646e023890a664d10a2e9df11331c46d976";
 
+// A registration exists only as a temporary hold until the candidate follows
+// the Telegram bot link. An unconfirmed hold expires and is removed, so nobody
+// stays registered without the bot.
+const PENDING_HOLD_MINUTES = 45;
+
+// Candidate numbers are issued by this system; the length is defined once and
+// used for generating, validating and parsing them.
+const CANDIDATE_NUMBER_LENGTH = 6;
+const CANDIDATE_NUMBER_RE = new RegExp("^\\d{" + CANDIDATE_NUMBER_LENGTH + "}$");
+function isCandidateNumber(value) {
+  return CANDIDATE_NUMBER_RE.test(String(value == null ? "" : value).trim());
+}
+
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
@@ -156,6 +169,8 @@ async function handleApi(request, env, url, ctx) {
     if (!cn || !phone) {
       return jsonResp({ ok: false, error: "candidate number and phone required" }, 400);
     }
+    // An expired hold is not a registration any more.
+    await purgeExpiredPending(db);
     let regs = (await db.get("Registrations", "json")) || [];
     if (!Array.isArray(regs)) regs = [];
     regs = regs.map(correctRegistration);
@@ -252,6 +267,47 @@ async function handleApi(request, env, url, ctx) {
       },
     );
   }
+}
+
+// ----------------------------------------------------
+// PENDING HOLDS
+// A new or re-registered row is Confirmed=false until the candidate
+// follows the Telegram bot link. Purge anything older than the hold window so
+// the row (and its seat) never becomes a registration without the bot.
+// ----------------------------------------------------
+async function pendingHoldMinutes(db) {
+  try {
+    const settings = (await db.get("Settings", "json")) || {};
+    const n = Number(settings.pending_hold_minutes);
+    if (Number.isFinite(n) && n >= 5 && n <= 1440) return n;
+  } catch (e) {}
+  return PENDING_HOLD_MINUTES;
+}
+
+async function purgeExpiredPending(db) {
+  const rows = await db.get("Registrations", "json");
+  if (!Array.isArray(rows) || rows.length === 0) return 0;
+  const minutes = await pendingHoldMinutes(db);
+  const cutoff = Date.now() - minutes * 60 * 1000;
+  let dirty = false;
+  const kept = rows.filter((r) => {
+    if (r && r.Confirmed === true) return true;
+    // Rows written before the hold stamp existed start their window now.
+    if (r && !r.PendingSince) {
+      r.PendingSince = new Date().toISOString();
+      dirty = true;
+      return true;
+    }
+    // A row without a readable timestamp is kept; it cannot be aged out safely.
+    const ts = Date.parse((r && (r.PendingSince || "")) || "");
+    return !Number.isFinite(ts) ? true : ts >= cutoff;
+  });
+  const removed = rows.length - kept.length;
+  if (removed > 0 || dirty) {
+    await db.put("Registrations", JSON.stringify(kept));
+    if (removed > 0) console.log("Purged expired unconfirmed holds", { removed, minutes });
+  }
+  return removed;
 }
 
 // ----------------------------------------------------
@@ -374,6 +430,8 @@ async function handleKV(request, env, subPath, qsParams, parsedBody, ctx) {
   // REGISTRATIONS — stored as a JSON Array in KV
   // ==========================================================
   if (sheet === "Registrations") {
+    // Expired bot holds are not registrations; drop them before any read or write.
+    await purgeExpiredPending(db);
     let rows = await db.get("Registrations", "json");
     if (!Array.isArray(rows)) rows = [];
 
@@ -460,11 +518,13 @@ async function handleKV(request, env, subPath, qsParams, parsedBody, ctx) {
         if (payload.MainTime !== undefined) existingRow.maintime = payload.MainTime;
         existingRow.Timestamp = payload.Timestamp || new Date().toISOString();
         existingRow.Confirmed = false; // slots changed → confirm in the bot again
+        existingRow.PendingSince = new Date().toISOString(); // server clock: the hold starts now
         existingRow.CandidateNumber = candidateNumber;
       } else {
         candidateNumber = generateUniqueCandidateNumber(rows);
         payload.CandidateNumber = candidateNumber;
         payload.Confirmed = false; // registration completes only after the bot link
+        payload.PendingSince = new Date().toISOString(); // server clock: the hold starts now
         rows.push(payload);
       }
       rows = rows.map(correctRegistration);
@@ -1056,7 +1116,7 @@ async function handleBotAsync(update, env) {
 
     if (text.startsWith("/start")) {
       var payload = text.length > 7 ? text.slice(7).trim() : "";
-      if (payload && /^\d{6}$/.test(payload)) {
+      if (payload && isCandidateNumber(payload)) {
         // Deep link from a specific candidate's success page: confirms exactly
         // that candidate (two people can share one phone number).
         await botDeepLinkCandidate(db, token, chatId, payload);
@@ -1073,9 +1133,9 @@ async function handleBotAsync(update, env) {
     else if (text === "/candidate" || text.includes("Candidate Number")) {
       await botCandidateNumber(db, token, chatId);
     }
-    else if (/^\d{6}$/.test(text) || (text.toLowerCase().startsWith("/results") && text.length > 8)) {
+    else if (isCandidateNumber(text) || (text.toLowerCase().startsWith("/results") && text.length > 8)) {
       var candidateNum = text.replace(/\D/g, "");
-      if (candidateNum.length === 6) {
+      if (isCandidateNumber(candidateNum)) {
         await botRequestResultByCandidate(db, token, chatId, env, candidateNum);
       } else {
         await botResults(db, token, chatId, env);
@@ -1221,7 +1281,6 @@ async function confirmRegistration(db, filterFn) {
   }
   if (changed) {
     await db.put("Registrations", JSON.stringify(regs.map(correctRegistration)));
-    bgSync();
   }
   return changed;
 }
@@ -1236,6 +1295,9 @@ async function botDeepLink(db, token, chatId, phone) {
     });
     return;
   }
+
+  // A hold that expired is not a registration; the candidate must register again.
+  await purgeExpiredPending(db);
 
   // Look up all registrations by phone
   var regs = await db.get("Registrations", "json");
@@ -1846,7 +1908,7 @@ async function botResultsByCandidateNumber(db, token, chatId, env, cn) {
     var searchUrl = targetUrl + "?action=search&candidateNumber=" + encodeURIComponent(cn);
     var searchResp = await fetch(searchUrl);
 
-    if (searchResp.ok || searchResp.status === 200) {
+    if (searchResp.ok) {
       var searchResult = await searchResp.json();
 
       if (searchResult && searchResult.ok && Array.isArray(searchResult.files) && searchResult.files.length > 0) {
@@ -2907,14 +2969,16 @@ function generateUniqueCandidateNumber(existingRows) {
     if (val) existingSet.add(String(val));
   }
   var attempts = 0;
+  var base = Math.pow(10, CANDIDATE_NUMBER_LENGTH - 1);
+  var span = 9 * base;
   while (attempts < 1000) {
-    var candidateNumber = String(Math.floor(100000 + Math.random() * 900000));
+    var candidateNumber = String(Math.floor(base + Math.random() * span));
     if (!existingSet.has(candidateNumber)) {
       return candidateNumber;
     }
     attempts++;
   }
-  return String(Math.floor(100000 + Math.random() * 900000));
+  return String(Math.floor(base + Math.random() * span));
 }
 
 function backfillCandidateNumbers(rows) {
@@ -3241,6 +3305,14 @@ async function handleScheduled(env, ctx) {
 
   try {
     var settings = (await db.get("Settings", "json")) || {};
+
+    // --- 0) Release holds whose Telegram confirmation never came ---
+    // Without this the cron's other jobs would keep counting phantom rows.
+    try {
+      await purgeExpiredPending(db);
+    } catch (e) {
+      console.error("pending purge failed", String(e && e.message || e));
+    }
 
     // --- 3) Resume in-flight broadcasts first ---
     var idx = (await db.get("broadcasts_index", "json")) || [];

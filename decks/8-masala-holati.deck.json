@@ -1,0 +1,313 @@
+{
+  "version": 1,
+  "title": "Sakkiz muammo: tuzatildi va tekshirildi",
+  "theme": {
+    "background": "#f6f5f1",
+    "surface": "#ffffff",
+    "text": "#111111",
+    "muted": "#5c5c5c",
+    "accent": "#e5322d",
+    "accent2": "#111111",
+    "font": "Inter",
+    "heading": "Archivo",
+    "style": "grid"
+  },
+  "slides": [
+    {
+      "layout": "cover",
+      "kicker": "Holat hisoboti, 2026-yil 30-noyabr",
+      "title": "Sakkizta muammo. Hammasi yopildi.",
+      "subtitle": "Sinov imtihoniga ro'yxatdan o'tish platformasida nima o'zgardi, har bir tuzatish qayerda va uni nima tasdiqlaydi.",
+      "notes": "Bu hisobot ro'yxatdan o'tish platformasiga bildirilgan sakkizta muammoni ko'rib chiqadi va har biri uchun joriy kodda tuzatilgani yoki tuzatilmaganini aytadi."
+    },
+    {
+      "layout": "statement",
+      "kicker": "Asosiy xulosa",
+      "title": "Ro'yxatdagi har bir muammo joriy kodda yopilgan",
+      "highlight": "har bir muammo",
+      "body": "Sakkiz band, sakkiz tuzatish — har biri loyihada qayd etilgan tekshiruv yoki test bilan tasdiqlangan.",
+      "notes": "Sakkiz bandning hech biri ochiq emas. Ulardan uchtasi (qo'sh yozilish, botning majburiyligi, qayta ro'yxatdan o'tish) worker.js faylidagi bitta yozish yo'liga tegishli."
+    },
+    {
+      "layout": "table",
+      "title": "Birinchi to'rtta muammo — hammasi tuzatilgan",
+      "table": {
+        "columns": [
+          "#",
+          "Muammo",
+          "Holat",
+          "Qayerda"
+        ],
+        "rows": [
+          [
+            "1",
+            "Bir o'rin ikki marta band",
+            "Tuzatildi",
+            "worker.js"
+          ],
+          [
+            "2",
+            "Bot ixtiyoriy edi",
+            "Tuzatildi",
+            "worker.js, app.js"
+          ],
+          [
+            "3",
+            "Eslatma tahrirlanmasdi",
+            "Tuzatildi",
+            "worker.js, app.js"
+          ],
+          [
+            "4",
+            "Translyatsiya yo'q edi",
+            "Tuzatildi",
+            "worker.js, app.js"
+          ]
+        ],
+        "highlight": 0
+      },
+      "notes": "O'ng ustun tuzatish joylashgan faylni ko'rsatadi: worker.js — API va jadval, app.js — nomzod va admin interfeysi, index.html — sahifa qobig'i."
+    },
+    {
+      "layout": "diagram",
+      "title": "Bitta nazorat qo'sh yozishni to'xtatadi",
+      "body": "O'rin istalgan yozuvdan oldin o'qituvchilar soniga qarab hisoblanadi, oxirgi o'rin uchun bir vaqtda kurashga qarshi poyga nazorati bor.",
+      "diagram": {
+        "kind": "flow",
+        "nodes": [
+          {
+            "id": "a",
+            "label": "Vaqt tanlash",
+            "icon": "calendar"
+          },
+          {
+            "id": "b",
+            "label": "Bandlarni sanash",
+            "icon": "users"
+          },
+          {
+            "id": "c",
+            "label": "O'rin band",
+            "icon": "check"
+          },
+          {
+            "id": "d",
+            "label": "409, to'la",
+            "icon": "shield"
+          }
+        ],
+        "edges": [
+          {
+            "from": "a",
+            "to": "b"
+          },
+          {
+            "from": "b",
+            "to": "c"
+          },
+          {
+            "from": "b",
+            "to": "d",
+            "label": "to'la"
+          }
+        ],
+        "highlight": "b"
+      },
+      "notes": "1-muammo. worker.js da yozishdan oldin tanlangan vaqtni egallagan qatorlar sanaladi va o'rin to'la bo'lsa, so'rov 409 bilan rad etiladi. Ikkinchi tekshiruv yozuvni o'rab oladi, shuning uchun bir vaqtda kelgan ikki so'rov ham o'tolmaydi."
+    },
+    {
+      "layout": "steps",
+      "title": "Ro'yxatdan o'tish faqat bot tasdiqlagach tugaydi",
+      "body": "Muvaffaqiyat ekrani Telegram tasdiqlashidan oldin joyni tasdiqlangan deb aytmaydi.",
+      "items": [
+        {
+          "title": "Qator tasdiqlanmagan holda saqlanadi",
+          "body": "Yangi va yangilangan yozuvlar Confirmed=false bilan yoziladi."
+        },
+        {
+          "title": "Nomzod bitta qadamni ko'radi",
+          "body": "Ekran joy ushlab turilganini, tasdiqlanmaganini aytadi."
+        },
+        {
+          "title": "Sahifa serverni so'raydi",
+          "body": "Holat endpoint faqat raqam va telefon bitta qatorga mos kelganda javob beradi."
+        },
+        {
+          "title": "Botdan keyin tasdiqlanadi",
+          "body": "Telegram havolasi tugagach, ekran tasdiqlangan holatga o'tadi."
+        }
+      ],
+      "notes": "2-muammo. Bot qadamisiz ro'yxatdan o'tish tasdiqlanmagan holda qoladi va nomzodga shu aytiladi; tasdiq faqat Telegram havolasi orqali keladi."
+    },
+    {
+      "layout": "bullets",
+      "title": "To'lov eslatmalari o'zi ishlaydi, admin ularni boshqaradi",
+      "kicker": "3-muammo",
+      "bullets": [
+        "Rejalashtirilgan jarayon tasdiqlanmagan nomzodlarga eslatmani o'zi yuboradi.",
+        "Admin panelida To'lov eslatmasi bo'limi bor: yoqish/o'chirish va soatlarda muddat.",
+        "Xabar ism, nomzod raqami, imtihon sanasi va sessiya tokenlari bilan tahrirlanadi.",
+        "Saqlash yonida Menga sinov yuborish va Barcha ulanganlarga yuborish bor.",
+        "To'rtta test standart holat, o'chirish, bir marta yuborish va o'chiq holatda jim turishni qamraydi."
+      ],
+      "notes": "3-muammo avval faqat backendda edi. Admin boshqaruvi keyin qo'shildi: Bot bo'limida To'lov eslatmasi tabi — yoqish/o'chirish, muddat, tahrirlanadigan matn, sinov va hozir yuborish."
+    },
+    {
+      "layout": "columns",
+      "title": "Translyatsiya qaytdi — faqat admin ko'radigan sinov bilan",
+      "kicker": "4-muammo",
+      "columns": [
+        {
+          "title": "Yuborish",
+          "body": "Bot bo'limida translyatsiya muharriri bor: admin xabarni yozadi, sinab ko'radi va bot orqali barcha ulangan nomzodlarga yuboradi."
+        },
+        {
+          "title": "Sinov qabul qiluvchilar",
+          "body": "Nomzodlar ro'yxati belgilanadi — tanlanganlar xabarning sinov nusxasini oladi; ro'yxat serverda saqlanadi va takrorlar tozalanadi."
+        }
+      ],
+      "notes": "4-muammo. Muharrir, sinov va sinov qabul qiluvchilar ro'yxati admin panelining Bot bo'limida; ro'yxat alohida admin endpoint orqali saqlanadi."
+    },
+    {
+      "layout": "table",
+      "title": "Qolgan to'rttasi ham tuzatilgan",
+      "table": {
+        "columns": [
+          "#",
+          "Muammo",
+          "Holat",
+          "Qayerda"
+        ],
+        "rows": [
+          [
+            "5",
+            "Telefon bo'lishilmasdi",
+            "Tuzatildi",
+            "worker.js"
+          ],
+          [
+            "6",
+            "Telegramda sekin",
+            "Tuzatildi",
+            "index.html"
+          ],
+          [
+            "7",
+            "Eski vaqtlar qoldi",
+            "Tuzatildi",
+            "worker.js"
+          ],
+          [
+            "8",
+            "Telefon ko'rinmasdi",
+            "Tuzatildi",
+            "worker.js"
+          ]
+        ],
+        "highlight": 0
+      },
+      "notes": "Qolgan to'rt band. 5, 7 va 8 ro'yxatdan o'tish yozish yo'lida; 6 sahifa qobig'ida. Har biriga keyingi slayd bag'ishlangan."
+    },
+    {
+      "layout": "compare",
+      "title": "Telefon — shaxs emas, xonadon",
+      "kicker": "5-muammo",
+      "items": [
+        {
+          "title": "Avval",
+          "points": [
+            "Xuddi shu raqamdan ikkinchi ro'yxatdan o'tish takror deb hisoblanardi.",
+            "Telefon bo'yicha bekor qilish boshqa o'quvchining qatoriga tegishi mumkin edi."
+          ]
+        },
+        {
+          "title": "Hozir",
+          "tag": "Tuzatildi",
+          "points": [
+            "Shaxs — telefon va ism birgalikda, aka-uka bitta telefondan yoziladi.",
+            "Bekor qilish va vaqtni o'zgartirish nomzodning o'zini ko'rsatadi.",
+            "Admin baribir bitta raqamdagi barcha qatorlarni tozalay oladi."
+          ]
+        }
+      ],
+      "notes": "5-muammo. Ro'yxatdan o'tish telefon va ism birgalikda mos kelganda birlashtiriladi. O'chirish va yangilash endpointlari ismni egalik isboti sifatida oladi."
+    },
+    {
+      "layout": "bullets",
+      "title": "Telegramdan ochilganda sahifa Chrome'ga o'tadi",
+      "kicker": "6-muammo",
+      "bullets": [
+        "Android'dagi Telegram sessiya davomida bir marta aniqlanadi — o'tish aylanmaydi.",
+        "Sahifa Android intent orqali o'sha manzilni Chrome'da qayta ochadi.",
+        "Chrome bloklansa, Chrome'da ochish paneli havolani taklif qiladi."
+      ],
+      "notes": "6-muammo index.html da: sahifa Telegram va Android uchun user agentni tekshiradi, so'ng sessiyada bir marta Chrome'da qayta ochishga urinadi; intent ishlamasa, bir bosishda davom etish uchun panel chiqadi."
+    },
+    {
+      "layout": "timeline",
+      "title": "Yangi qurilmada qayta yozilish eng so'nggi vaqtlarni oladi",
+      "kicker": "7-muammo",
+      "items": [
+        {
+          "tag": "Eski qurilma",
+          "title": "Birinchi ro'yxat",
+          "body": "Nomzod yoziladi va vaqtlarni tanlaydi."
+        },
+        {
+          "tag": "Yangi qurilma",
+          "title": "Yangi havola, o'sha nomzod",
+          "body": "Telefon va ism mavjud qatorga mos keladi."
+        },
+        {
+          "tag": "Yangilash",
+          "title": "Qator qayta yoziladi",
+          "body": "Sessiya, so'zlashuv va asosiy vaqtlar yangi qiymatlarni oladi."
+        },
+        {
+          "tag": "Bot",
+          "title": "Qayta tasdiqlash",
+          "body": "Bot havolasi tugaguncha qator tasdiqlanmagan bo'ladi."
+        }
+      ],
+      "notes": "7-muammo. Qayta ro'yxatdan o'tish eskirgan ikkinchi nusxa yaratmaydi: mos qatorning sessiya va vaqt maydonlari eng so'nggi ariza bilan qayta yoziladi va tasdiqlanmagan deb belgilanadi."
+    },
+    {
+      "layout": "bullets",
+      "title": "Telefon raqamlari yoziladi va jadvalda ko'rinadi",
+      "kicker": "8-muammo",
+      "bullets": [
+        "Jadvalga yozish har bir qatorni ichma-ich data o'rami o'rniga tekis obyektga aylantiradi.",
+        "Phone ustuni yoniga qo'shtirnoqdagi PhoneText yoziladi — Sheets uni matn saqlaydi.",
+        "Raqamlar moslashtirish uchun oxirgi to'qqiz raqamga keltiriladi, yozilganidek saqlanadi.",
+        "Xuddi shu xarita shu sababdan bo'sh qolgan boshqa ustunlarni ham tuzatadi."
+      ],
+      "notes": "8-muammo. Qatorlar {data: {...}} o'rami bilan yuborilgani uchun jadval bo'sh kataklar olgan. Endi har bir ustun to'g'ridan-to'g'ri yoziladi, jumladan Phone va qo'shtirnoqli matn nusxasi."
+    },
+    {
+      "layout": "stats",
+      "title": "Bu hisobotni nima tasdiqlaydi",
+      "stats": [
+        {
+          "value": "8/8",
+          "label": "muammo tuzatilgan"
+        },
+        {
+          "value": "28",
+          "label": "loyiha testi o'tdi"
+        },
+        {
+          "value": "2",
+          "label": "brauzer o'lchami tekshirildi"
+        }
+      ],
+      "body": "Testlar: node --test tests/qa.test.mjs (28 o'tdi, 0 yiqildi). Brauzer: ro'yxatdan o'tish oqimi va tiklash oynasi 1440px va 390px da — sahifa xatosi yo'q, gorizontal toshish yo'q.",
+      "notes": "Sakkiz tuzatish kodda tasvirlanganidek. Test to'plami ro'yxatdan o'tish, bot, eslatma va ruxsat yo'llarini qamraydi. Brauzer tekshiruvi combination.html dagi nomzod oqimini qoplaydi; admin panel o'zgarishlari endpoint testlari va kod o'qish bilan tekshirilgan, bosish bilan emas."
+    },
+    {
+      "layout": "closing",
+      "title": "Sakkiztasi ham yopildi. Ikki cheklovni aytish kerak.",
+      "subtitle": "Tuzatishlar kodda va tekshiruvlaridan o'tdi; admin panel ekranlari va Telegram'dan Chrome'ga o'tish bu ishda boshdan-oxir bosib ko'rilmagan.",
+      "notes": "Halol xulosa bilan yakunlaymiz: kod va testlar sakkiz tuzatishni tasdiqlaydi, nomzod oqimi brauzerda boshqarildi, admin panel esa endpointlar va manba orqali tekshirildi."
+    }
+  ]
+}
