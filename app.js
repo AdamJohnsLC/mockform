@@ -920,46 +920,34 @@ function getDoorsOpenTime(label) {
 }
 
 function renderProgressBar(activeStep) {
-  // Regular mode has a single step (details) — render a simple full bar.
+  // Confirming in the Telegram bot is mandatory, so it is always the last
+  // step: the bar must never look complete before that is done.
+  var names;
+  var current;
   if (registrationMode === "regular") {
-    return (
-      '<div class="dl-progress-wrap">' +
-      '<div class="dl-progress-labels"><span class="current">Your details</span></div>' +
-      '<div class="dl-progress">' +
-      '<div class="dl-progress-fill" style="width:100%"></div>' +
-      '</div></div>'
-    );
-  }
-  // Show 3 steps whenever at least one session has speaking enabled. Before
-  // the student picks a session we don't know which they'll choose, so we
-  // optimistically show 3 steps if any speaking session exists.
-  var anyMS = SLOTS.some(function (s) {
-    return s.speakingEnabled !== false && Number(s.teachers) > 0;
-  });
-  var hasSpeakStep = form.slot ? isMSSession(form.slot) : anyMS;
-  var labels = "";
-  var widthPct = 0;
-
-  if (hasSpeakStep) {
-    if (activeStep === 1) {
-      labels = '<span class="current">1 · Session</span><span>2 · Speaking</span><span>3 · Details</span>';
-      widthPct = 33;
-    } else if (activeStep === 6) {
-      labels = '<span>1 · Session</span><span class="current">2 · Speaking</span><span>3 · Details</span>';
-      widthPct = 66;
-    } else { // step 2
-      labels = '<span>1 · Session</span><span>2 · Speaking</span><span class="current">3 · Details</span>';
-      widthPct = 100;
-    }
+    names = ["Your details", "Telegram"];
+    current = 0;
   } else {
-    if (activeStep === 1) {
-      labels = '<span class="current">1 · Session</span><span>2 · Details</span>';
-      widthPct = 50;
-    } else {
-      labels = '<span>1 · Session</span><span class="current">2 · Details</span>';
-      widthPct = 100;
-    }
+    // Show the speaking step whenever at least one session has speaking
+    // enabled. Before the student picks a session we don't know which they'll
+    // choose, so we optimistically show it if any speaking session exists.
+    var anyMS = SLOTS.some(function (s) {
+      return s.speakingEnabled !== false && Number(s.teachers) > 0;
+    });
+    var hasSpeakStep = form.slot ? isMSSession(form.slot) : anyMS;
+    names = hasSpeakStep
+      ? ["Session", "Speaking", "Details", "Telegram"]
+      : ["Session", "Details", "Telegram"];
+    current = activeStep === 1 ? 0 : activeStep === 6 ? 1 : names.length - 2;
   }
+  var labels = "";
+  for (var i = 0; i < names.length; i++) {
+    labels +=
+      "<span" + (i === current ? ' class="current"' : "") + ">" +
+      (i + 1) + " \u00b7 " + names[i] +
+      "</span>";
+  }
+  var widthPct = Math.round(((current + 1) / names.length) * 100);
 
   return (
     '<div class="dl-progress-wrap">' +
@@ -967,6 +955,20 @@ function renderProgressBar(activeStep) {
     '<div class="dl-progress">' +
     '<div class="dl-progress-fill" style="width:' + widthPct + '%"></div>' +
     '</div>' +
+    '</div>'
+  );
+}
+
+// Shown just above the reserve button: this form does not finish a
+// registration, so the mandatory bot step is announced before the student
+// commits instead of surprising them on the next screen.
+function tgNextStepNote() {
+  return (
+    '<div class="next-step-note">' +
+    '<span class="next-step-badge" aria-hidden="true">Next step</span>' +
+    '<span class="next-step-text">' +
+    '<strong>One more step after this.</strong> Reserving holds your seat; it is only confirmed once you open our <strong>Telegram bot</strong> and press <strong>Start</strong>. It takes a few seconds.' +
+    '</span>' +
     '</div>'
   );
 }
@@ -1396,6 +1398,7 @@ function renderStep2() {
       "</div>" +
       (errors.school ? '<div class="error-msg" id="err-school">' + errors.school + "</div>" : "") +
       "</div>" +
+      tgNextStepNote() +
       '<button class="btn-primary" onclick="submitForm()" ' + (submitting ? "disabled" : "") + ">" +
       (submitting ? "Reserving…" : "Reserve my seat") +
       "</button>"
@@ -1484,6 +1487,7 @@ function renderStep2() {
       ? '<div class="error-msg" id="err-school">' + errors.school + "</div>"
       : "") +
     "</div>" +
+    tgNextStepNote() +
     '<button class="btn-primary" onclick="submitForm()" ' +
     (submitting ? "disabled" : "") +
     ">" +
@@ -1578,16 +1582,41 @@ function renderManage() {
   else stopTgStatusPolling();
   return (
     '<div class="success-screen">' +
-    '<div class="confetti-wrap"><div class="confetti-dot"></div><div class="confetti-dot"></div><div class="confetti-dot"></div><div class="confetti-dot"></div><div class="confetti-dot"></div><div class="confetti-dot"></div><div class="confetti-dot"></div><div class="confetti-dot"></div></div>' +
-    '<div class="success-icon"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#3dbd8b" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg></div>' +
-    '<div class="manage-title">' + (pending ? 'One more step' : 'You&#39;re registered!') + '</div>' +
+    (pending
+      ? ""
+      : '<div class="confetti-wrap"><div class="confetti-dot"></div><div class="confetti-dot"></div><div class="confetti-dot"></div><div class="confetti-dot"></div><div class="confetti-dot"></div><div class="confetti-dot"></div><div class="confetti-dot"></div><div class="confetti-dot"></div></div>') +
+    // A pending registration is not a success yet: show the pending clock,
+    // never the green tick, so the screen cannot read as "done".
+    '<div class="success-icon' + (pending ? ' is-pending"' : '"') + '>' +
+    (pending
+      ? '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><polyline points="12 7.5 12 12 15.5 14"/></svg>'
+      : '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>') +
+    '</div>' +
+    '<div class="manage-title">' + (pending ? 'Confirm your seat in Telegram' : 'You&#39;re registered!') + '</div>' +
     '<div class="manage-sub">' + (pending
-      ? 'Your seat is held for 45 minutes. Registration finishes only after you confirm in Telegram &#8212; after that the hold is released. Tap &#8220;Open bot&#8221; below; this page updates by itself.'
+      ? 'Registration is not finished yet. Your seat is held for 45 minutes and only becomes yours once you press <strong>Start</strong> in our Telegram bot.'
       : 'Your spot is confirmed. Arrive 10 minutes early with your student ID.') + '</div>' +
     (pending
-      ? '<div class="tg-pending" role="status"><span class="tg-pending-dot" aria-hidden="true"></span>Waiting for Telegram confirmation&hellip;</div>'
+      ? '<div class="tg-required" role="region" aria-label="Required: confirm in Telegram">' +
+        '<div class="tg-required-head">' +
+        '<span class="tg-required-badge">Required &middot; final step</span>' +
+        '<span class="tg-required-title">Finish in the Telegram bot</span>' +
+        '</div>' +
+        '<ol class="tg-required-steps">' +
+        '<li><span class="tg-step-num" aria-hidden="true">1</span><span>Tap <strong>Open Telegram bot</strong> below.</span></li>' +
+        '<li><span class="tg-step-num" aria-hidden="true">2</span><span>Press <strong>Start</strong> in the chat so we can match your phone number.</span></li>' +
+        '<li><span class="tg-step-num" aria-hidden="true">3</span><span>Come back to this page &mdash; it confirms by itself.</span></li>' +
+        '</ol>' +
+        '<a class="tg-required-btn" href="' +
+        tgLink +
+        '" target="_blank" rel="noopener"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg>Open Telegram bot</a>' +
+        '<div class="tg-pending" role="status"><span class="tg-pending-dot" aria-hidden="true"></span>Waiting for confirmation&hellip; the page updates by itself</div>' +
+        '</div>'
       : '') +
     '<div class="booking-card">' +
+    (pending
+      ? '<div class="booking-status"><span class="booking-status-pill">Not confirmed yet</span><span class="booking-status-note">The seat we are holding for you</span></div>'
+      : '') +
     '<div class="booking-row"><span class="booking-row-label">Candidate No.</span><span class="booking-row-val" style="font-weight:700;color:var(--primary)">' +
     esc(reg.candidateNumber || reg.CandidateNumber || reg.candidatenumber || 'N/A') +
     '</span></div>' +
@@ -1631,16 +1660,17 @@ function renderManage() {
         '</span></div>'
       : "") +
     "</div>" +
-    '<div class="tg-card">' +
-    '<div class="tg-card-icon" aria-hidden="true">&#128172;</div>' +
-    '<div class="tg-card-copy">' +
-    '<div class="tg-card-title">' + (pending ? 'Finish your registration in Telegram' : 'Get Telegram reminders') + '</div>' +
-    '<div class="tg-card-sub">' + (pending
-      ? 'Open the bot and press Start so we can confirm your seat'
-      : 'We&#39;ll message you the evening before your test') + '</div>' +
-    '</div>' +
-    '<a class="tg-card-link" href="' + tgLink + '" target="_blank" rel="noopener">Open bot</a>' +
-    '</div>' +
+    (pending
+      ? ""
+      : '<div class="tg-card">' +
+        '<div class="tg-card-icon" aria-hidden="true">&#128172;</div>' +
+        '<div class="tg-card-copy">' +
+        '<div class="tg-card-title">Get Telegram reminders</div>' +
+        '<div class="tg-card-sub">We&#39;ll message you the evening before your test</div>' +
+        '</div>' +
+        '<a class="tg-card-link" href="' + tgLink + '" target="_blank" rel="noopener">Open bot</a>' +
+        '</div>') +
+    '<div class="manage-divider" aria-hidden="true"></div>' +
     (reg.regular || !reg.speakTime
       ? ""
       : isRegistrationClosed()
@@ -1974,6 +2004,7 @@ function render() {
   prevStep = step;
   var containerClass = "step-view-container" + (stepChanged ? " animate-step" : "");
   el.innerHTML = '<div class="' + containerClass + '">' + html + '</div>';
+  makeCardsAccessible();
 
   if (step === 2) {
     attachNameHandler();
@@ -2014,10 +2045,19 @@ function updateCycleStatus() {
       "A new test cycle is open for <strong>" + esc(formatTestDate(testDate)) +
       "</strong>. Your saved details carry over — choose a seat for this test.";
   } else if (reg) {
-    text =
-      "Seat reserved for <strong>" + esc(formatTestDate(testDate)) + "</strong>" +
-      (reg.slotLabel ? " · " + esc(plainTime(reg.slotLabel)) : "") +
-      ' · <a href="#step3" onclick="return goManage(event)">Manage booking</a>';
+    var regPending = reg.confirmed !== true && reg.expired !== true;
+    if (regPending) {
+      // The seat is not the student's yet, so the header must not claim it is.
+      cls += " cs-warn";
+      text =
+        "Seat held, <strong>not confirmed</strong> — finish in the Telegram bot" +
+        ' · <a href="#step3" onclick="return goManage(event)">Open</a>';
+    } else {
+      text =
+        "Seat reserved for <strong>" + esc(formatTestDate(testDate)) + "</strong>" +
+        (reg.slotLabel ? " · " + esc(plainTime(reg.slotLabel)) : "") +
+        ' · <a href="#step3" onclick="return goManage(event)">Manage booking</a>';
+    }
   } else if (isRegistrationClosed()) {
     cls += " cs-off";
     text = "Registration is closed for the current test. Keep this page for the next cycle.";
@@ -2044,6 +2084,36 @@ function goManage(ev) {
   step = getRegistration() ? 3 : 1;
   render();
   return false;
+}
+
+// Clickable cards are plain divs/spans (session picker, speaking grid, school
+// choice, "Change" links). Give them button/radio semantics and Enter/Space
+// activation so the flow is usable without a mouse.
+function makeCardsAccessible() {
+  var nodes = document.querySelectorAll("#main [onclick]");
+  for (var i = 0; i < nodes.length; i++) {
+    var n = nodes[i];
+    if (["BUTTON", "A", "INPUT", "SELECT", "LABEL"].indexOf(n.tagName) !== -1) continue;
+
+    var isRadio = n.classList.contains("radio-card");
+    n.setAttribute("role", isRadio ? "radio" : "button");
+    if (isRadio) n.setAttribute("aria-checked", n.classList.contains("selected") ? "true" : "false");
+    else if (n.classList.contains("time-card") || n.classList.contains("speak-cell") || n.classList.contains("exam-card"))
+      n.setAttribute("aria-pressed", n.classList.contains("selected") || n.classList.contains("ec-main") || n.classList.contains("ec-speaking") ? "true" : "false");
+
+    var blocked = n.classList.contains("full") || n.classList.contains("disabled") || n.classList.contains("ec-full");
+    n.setAttribute("tabindex", blocked ? "-1" : "0");
+    if (blocked) n.setAttribute("aria-disabled", "true");
+
+    if (!n.__kbdActivate) {
+      n.__kbdActivate = true;
+      n.addEventListener("keydown", function (e) {
+        if (e.key !== "Enter" && e.key !== " " && e.key !== "Spacebar") return;
+        e.preventDefault();
+        this.click();
+      });
+    }
+  }
 }
 
 function updateAdminFab() {

@@ -1339,6 +1339,34 @@ textarea:focus-visible, [tabindex]:focus-visible, .time-card:focus-visible,
 .site-footer a { color: var(--muted); text-decoration: underline; text-underline-offset: 3px; }
 .site-footer a:hover { color: var(--accent); }
 .site-footer .venue { display: inline-flex; align-items: center; gap: 6px; }
+/* Admin entry: a real 44px target instead of a 15px tall text link. */
+.site-footer .admin-link,
+.site-footer .admin-fab {
+  position: static;
+  display: inline-flex;
+  align-items: center;
+  height: auto;
+  min-height: 44px;
+  padding: 0 16px;
+  border: 1px solid var(--border2);
+  border-radius: 999px;
+  background: var(--surface);
+  box-shadow: none;
+  font-size: 13px;
+  font-weight: 500;
+  text-decoration: none;
+  transition: background 0.2s ease, border-color 0.2s ease, color 0.2s ease, transform 0.2s ease;
+}
+.site-footer .admin-link:hover,
+.site-footer .admin-fab:hover,
+.site-footer .admin-link:focus-visible,
+.site-footer .admin-fab:focus-visible {
+  background: var(--surface2);
+  border-color: var(--accent);
+  color: var(--text);
+  transform: none;
+  box-shadow: none;
+}
 
 /* ---------- Admin console page ---------- */
 .admin-page { text-align: left; }
@@ -1700,4 +1728,114 @@ textarea:focus-visible, [tabindex]:focus-visible, .time-card:focus-visible,
 }
 @media (prefers-reduced-motion: reduce) {
   .renewal-offer { animation: none; }
+}
+
+/* ---------- Mandatory Telegram confirmation ---------- */
+/* The bot step is required, so it is presented as the finish line: an amber
+   "not done yet" state, a numbered checklist and one large primary action. */
+.success-icon { color: var(--green); }
+.success-icon.is-pending { background: var(--amber-dim); border-color: var(--amber); color: var(--amber); }
+.booking-status { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--sp-2); margin-bottom: var(--sp-3); }
+.booking-status-pill {
+  display: inline-flex; align-items: center;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: var(--amber-dim);
+  border: 1px solid var(--amber);
+  color: var(--amber);
+  font-size: 11px; font-weight: 700;
+  letter-spacing: 0.04em; text-transform: uppercase;
+}
+.booking-status-note { font-size: 12px; color: var(--muted); }
+.tg-required {
+  margin: var(--sp-4) 0;
+  padding: var(--sp-4);
+  background: var(--surface);
+  border: 1px solid var(--border2);
+  border-top: 3px solid var(--amber);
+  border-radius: var(--radius);
+  box-shadow: var(--card-shadow);
+}
+.tg-required-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); margin-bottom: var(--sp-3); }
+.tg-required-badge {
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: var(--amber-dim);
+  border: 1px solid var(--amber);
+  color: var(--amber);
+  font-size: 11px; font-weight: 700;
+  letter-spacing: 0.04em; text-transform: uppercase;
+}
+.tg-required-title { font-size: 15px; font-weight: 650; color: var(--heading); letter-spacing: -0.01em; }
+.tg-required-steps { list-style: none; display: flex; flex-direction: column; gap: var(--sp-2); margin: 0 0 var(--sp-4); }
+.tg-required-steps li { display: flex; align-items: flex-start; gap: var(--sp-3); font-size: 14px; line-height: 1.5; color: var(--text); }
+.tg-step-num {
+  flex: 0 0 auto;
+  width: 22px; height: 22px;
+  display: inline-flex; align-items: center; justify-content: center;
+  border-radius: 50%;
+  background: var(--surface2);
+  border: 1px solid var(--border2);
+  color: var(--muted);
+  font-size: 11px; font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.tg-required-btn {
+  display: flex; align-items: center; justify-content: center;
+  gap: var(--sp-2);
+  width: 100%;
+  min-height: 48px;
+  padding: 0 var(--sp-4);
+  border-radius: var(--radius);
+  background: var(--btn-primary-bg);
+  color: var(--btn-primary-text);
+  font-size: 15px; font-weight: 600;
+  text-decoration: none;
+  transition: background var(--t-fast) var(--ease), transform var(--t-fast) var(--ease);
+}
+.tg-required-btn:hover { background: var(--btn-primary-hover); }
+.tg-required-btn:active { transform: translateY(1px); }
+.tg-required-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.tg-required .tg-pending {
+  display: flex;
+  margin: var(--sp-3) 0 0;
+  background: var(--surface2);
+  border-color: var(--border2);
+  color: var(--muted);
+  font-weight: 500;
+  font-size: 12px;
+}
+.tg-required .tg-pending-dot { background: var(--amber); }
+.next-step-note {
+  display: flex; align-items: flex-start;
+  gap: var(--sp-3);
+  margin: var(--sp-4) 0 var(--sp-3);
+  padding: var(--sp-3) var(--sp-4);
+  background: var(--surface2);
+  border: 1px solid var(--border2);
+  border-radius: var(--radius-sm);
+  font-size: 13px; line-height: 1.5;
+  color: var(--muted);
+}
+.next-step-note strong { color: var(--heading); font-weight: 600; }
+.next-step-badge {
+  flex: 0 0 auto;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--amber-dim);
+  border: 1px solid var(--amber);
+  color: var(--amber);
+  font-size: 11px; font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.manage-divider { height: 1px; background: var(--border2); margin: var(--sp-2) 0 var(--sp-3); }
+.dl-progress-labels { flex-wrap: wrap; gap: 2px 10px; }
+.dl-progress-labels span { white-space: nowrap; }
+@media (max-width: 420px) {
+  .dl-progress-labels { font-size: 11px; gap: 2px 6px; }
+  .tg-required { padding: var(--sp-3); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .tg-pending-dot { animation: none; }
+  .tg-required-btn:active { transform: none; }
 }

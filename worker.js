@@ -63,6 +63,11 @@ export default {
       return handleApi(request, env, url, ctx);
     }
 
+    // The admin console lives on the hash route; a typed /admin goes there.
+    if (url.pathname === "/admin" || url.pathname === "/admin/") {
+      return Response.redirect(url.origin + "/#/admin", 302);
+    }
+
     // Everything else → serve static file (index.html, style.css, app.js)
     // SAFETY CHECK: Prevent the "Cannot read properties of undefined (reading 'fetch')" crash
     if (env.ASSETS) {
