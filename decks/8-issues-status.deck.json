@@ -1,0 +1,180 @@
+{
+  "version": 1,
+  "title": "Eight issues: fixed and verified",
+  "theme": {
+    "background": "#f6f5f1",
+    "surface": "#ffffff",
+    "text": "#111111",
+    "muted": "#5c5c5c",
+    "accent": "#e5322d",
+    "accent2": "#111111",
+    "font": "Inter",
+    "heading": "Archivo",
+    "style": "grid"
+  },
+  "slides": [
+    {
+      "layout": "cover",
+      "kicker": "Status report, 30 November 2026",
+      "title": "Eight reported issues. All eight closed.",
+      "subtitle": "What changed in the mock-test registration platform, where each fix lives, and what verifies it.",
+      "notes": "This report walks through the eight issues raised against the registration platform and states, item by item, whether the issue is fixed in the current code and where the fix lives."
+    },
+    {
+      "layout": "statement",
+      "kicker": "Headline",
+      "title": "Every issue on the list is closed in the current code",
+      "highlight": "Every issue",
+      "body": "Eight items, eight fixes, each backed by a check or a test recorded in this project.",
+      "notes": "None of the eight items is open. Three of them (double booking, mandatory bot, re-registration) touch the same registration write path in worker.js; the rest are independent."
+    },
+    {
+      "layout": "table",
+      "title": "The first four issues, all fixed",
+      "table": {
+        "columns": ["#", "Issue", "Status", "Where"],
+        "rows": [
+          ["1", "One-seat slot double booked", "Fixed", "worker.js"],
+          ["2", "Bot was optional", "Fixed", "worker.js, app.js"],
+          ["3", "Reminder not admin-editable", "Fixed", "worker.js, app.js"],
+          ["4", "Broadcast feature missing", "Fixed", "worker.js, app.js"]
+        ],
+        "highlight": 0
+      },
+      "notes": "Read the right column as the file that holds the fix. Files are in the project root: worker.js is the API and scheduler, app.js the candidate and admin interface, index.html the page shell."
+    },
+    {
+      "layout": "diagram",
+      "title": "One guard stops double booking",
+      "body": "A slot is counted against the number of teachers before any write, and a race guard covers two people claiming the last seat at once.",
+      "diagram": {
+        "kind": "flow",
+        "nodes": [
+          { "id": "a", "label": "Pick time", "icon": "calendar" },
+          { "id": "b", "label": "Count holders", "icon": "users" },
+          { "id": "c", "label": "Seat held", "icon": "check" },
+          { "id": "d", "label": "409, full", "icon": "shield" }
+        ],
+        "edges": [
+          { "from": "a", "to": "b" },
+          { "from": "b", "to": "c" },
+          { "from": "b", "to": "d", "label": "full" }
+        ],
+        "highlight": "b"
+      },
+      "notes": "Issue 1. In worker.js the registration write counts how many rows already hold the chosen speaking time and rejects the write with HTTP 409 when the slot is full. A second check wraps the write so two simultaneous claims cannot both win. Existing rows that were already over-booked are released on the next pass."
+    },
+    {
+      "layout": "steps",
+      "title": "Registration finishes only after the bot confirms",
+      "body": "The success screen no longer claims a confirmed seat before Telegram has confirmed it.",
+      "items": [
+        { "title": "Row saved unconfirmed", "body": "New and updated registrations are written with Confirmed=false." },
+        { "title": "Candidate sees one more step", "body": "The success screen says the seat is held, not confirmed." },
+        { "title": "Page polls the server", "body": "The status endpoint answers only when the number and phone match one row." },
+        { "title": "Confirmed after the bot", "body": "The screen switches to confirmed once the Telegram link is complete." }
+      ],
+      "notes": "Issue 2. Without the bot step the registration stays unconfirmed and the candidate is told so; the confirmation only arrives through the Telegram link, and the page polls until the server reports it."
+    },
+    {
+      "layout": "bullets",
+      "title": "Payment reminders run themselves, and admins control them",
+      "kicker": "Issue 3",
+      "bullets": [
+        "A scheduled job sends the reminder to unconfirmed candidates on its own.",
+        "The admin console has a Payment reminder section: on/off switch and lead time in hours.",
+        "The message is editable with name, candidate number, test date and session tokens.",
+        "Send test to me and Send to all linked now buttons sit beside the save.",
+        "Four project tests cover defaults, toggling, one-shot sending and silence when off."
+      ],
+      "notes": "Issue 3 was initially backend-only. The admin controls were added afterwards: the Bot area of the console now has a Payment reminder tab with the toggle, lead time, editable text, a test send and a send-now action."
+    },
+    {
+      "layout": "columns",
+      "title": "Broadcast is back, with admin-only previews",
+      "kicker": "Issue 4",
+      "columns": [
+        { "title": "Sending", "body": "The Bot area carries the broadcast composer: the admin writes the message, previews it, and sends it to every linked candidate through the bot." },
+        { "title": "Preview receivers", "body": "A checkbox list of candidates selects who receives preview copies, saved server-side and deduplicated, so a chosen group can read the message before it goes out." }
+      ],
+      "notes": "Issue 4. The composer, preview and preview-receiver list are all in the Bot subsection of the admin console; the receiver list is stored through its own admin endpoint and cleaned of duplicates."
+    },
+    {
+      "layout": "table",
+      "title": "The second four, all fixed too",
+      "table": {
+        "columns": ["#", "Issue", "Status", "Where"],
+        "rows": [
+          ["5", "No shared phone", "Fixed", "worker.js"],
+          ["6", "Slow Telegram start", "Fixed", "index.html"],
+          ["7", "Stale slots on new device", "Fixed", "worker.js"],
+          ["8", "Phones missing from sheets", "Fixed", "worker.js"]
+        ],
+        "highlight": 0
+      },
+      "notes": "The remaining four items. Items 5, 7 and 8 are all in the registration write path; item 6 is in the page shell. Each gets its own slide next."
+    },
+    {
+      "layout": "compare",
+      "title": "A phone is a household, not a person",
+      "kicker": "Issue 5",
+      "items": [
+        { "title": "Before", "points": ["A second registration on the same number was treated as a duplicate.", "Cancelling by phone could touch the wrong student's row."] },
+        { "title": "Now", "tag": "Fixed", "points": ["Identity is phone plus name, so siblings register from one handset.", "Cancel and reschedule actions name the candidate they act on.", "An admin can still clear every row on a shared number."] }
+      ],
+      "notes": "Issue 5. Registration matches on the phone and the name together, so two candidates can share a number. The delete and update endpoints take the name as the proof of ownership and only touch that candidate's row."
+    },
+    {
+      "layout": "bullets",
+      "title": "Opening from Telegram hands the page to Chrome",
+      "kicker": "Issue 6",
+      "bullets": [
+        "Telegram on Android is detected once per session, so the handover cannot loop.",
+        "The page reopens the same URL in Chrome through an Android intent.",
+        "If Chrome is blocked, an Open in Chrome bar offers the link instead."
+      ],
+      "notes": "Issue 6. This lives in index.html: the page checks the user agent for Telegram and Android, then attempts to reopen the URL in Chrome once per session; if the intent fails, an Open in Chrome bar appears so the student can continue in one tap."
+    },
+    {
+      "layout": "timeline",
+      "title": "Re-registering on a new device adopts the latest slots",
+      "kicker": "Issue 7",
+      "items": [
+        { "tag": "Old device", "title": "First registration", "body": "Candidate registers and picks times." },
+        { "tag": "New device", "title": "Fresh link, same candidate", "body": "The phone and name match the existing row." },
+        { "tag": "Update", "title": "Row is rewritten", "body": "Session, speaking and main times take the new values." },
+        { "tag": "Bot", "title": "Confirm again", "body": "The row is marked unconfirmed until the bot link completes." }
+      ],
+      "notes": "Issue 7. Re-registration no longer creates a stale second copy: the matched row has its session and time fields overwritten from the latest submission and is re-flagged unconfirmed, so the bot step repeats."
+    },
+    {
+      "layout": "bullets",
+      "title": "Phone numbers are recorded and visible on the sheets",
+      "kicker": "Issue 8",
+      "bullets": [
+        "The sheet write maps each row into a flat object instead of a nested data wrapper.",
+        "The Phone column is written alongside a quoted PhoneText so Sheets keeps it as text.",
+        "Numbers are normalised to the last nine digits for matching, stored as entered.",
+        "The same mapping fixes the other columns that were blank for the same reason."
+      ],
+      "notes": "Issue 8. The rows had been sent wrapped as {data: {...}}, so the sheet received blank cells. The mapping now writes each column directly, including Phone and a quoted text copy, which keeps leading zeros."
+    },
+    {
+      "layout": "stats",
+      "title": "What backs this report",
+      "stats": [
+        { "value": "8/8", "label": "issues fixed" },
+        { "value": "28", "label": "project tests passing" },
+        { "value": "2", "label": "viewports checked in the browser" }
+      ],
+      "body": "Tests: node --test tests/qa.test.mjs (28 pass, 0 fail). Browser: the registration flow and the reset dialog at 1440px and 390px, no page errors, no horizontal overflow.",
+      "notes": "The eight fixes are in the code as described. The test suite covers the registration, bot, reminder and permission paths. The browser runs cover the candidate flow in combination.html; the admin console changes were checked by reading the code and by the endpoint tests, not by clicking through the console."
+    },
+    {
+      "layout": "closing",
+      "title": "All eight closed. Two caveats worth stating.",
+      "subtitle": "The fixes are in the code and pass their checks; the admin console screens and the live Telegram handover were not exercised end to end in this run.",
+      "notes": "Close on the honest note: the code and tests support the eight fixes, the candidate flow was driven in a browser, and the admin console was verified through its endpoints and source rather than by a scripted click-through."
+    }
+  ]
+}
