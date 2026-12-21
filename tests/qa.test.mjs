@@ -761,6 +761,34 @@ test("results submit rejects bad candidate numbers and impossible bands", async 
   assert.equal(unknown.json.verified, false, "stored but flagged");
 });
 
+test("platform attempts: retries of one attempt update one row and record attempt, content and renderer", async () => {
+  const env = makeEnv(seeded());
+  reset();
+  const body = { CandidateNumber: "111111", Listening: "7", Reading: "7", TestID: "test-1",
+    AttemptID: "33f83ffa-0b1d-47bc-9b93-5cf6bcfe3e3a", ContentHash: "L:1565821b485675b9 R:c958e896da3afe6b", RendererVersion: "1.0.0" };
+  await call(env, { method: "POST", path: "/api/results/submit", body });
+  await call(env, { method: "POST", path: "/api/results/submit", body });
+  const list = (await env.MOCK_DB.get("Results", "json")).filter((r) => r.TestID === "test-1");
+  assert.equal(list.length, 1, "a retried attempt never adds a second row");
+  assert.equal(list[0].AttemptID, body.AttemptID);
+  assert.equal(list[0].ContentHash, body.ContentHash);
+  assert.equal(list[0].RendererVersion, "1.0.0");
+  const up = gasCalls().filter((c) => c.method === "UPSERT" && c.sheet === "Results").pop();
+  assert.equal(up.body.data.AttemptID, body.AttemptID);
+});
+
+test("test keys are served only for a known test and module, and only for matching content", async () => {
+  const env = makeEnv(seeded());
+  await env.MOCK_DB.put("testkey:test-1", JSON.stringify({ contentHashes: { reading: "abc123" }, reading: { 1: "TRUE" } }));
+  const ok = await call(env, { method: "POST", path: "/api/tests/key", body: { testId: "test-1", module: "reading", contentHash: "abc123" } });
+  assert.equal(ok.status, 200, ok.text);
+  assert.deepEqual(ok.json.key, { 1: "TRUE" });
+  assert.equal((await call(env, { method: "POST", path: "/api/tests/key", body: { testId: "test-1", module: "reading", contentHash: "other" } })).status, 409);
+  assert.equal((await call(env, { method: "POST", path: "/api/tests/key", body: { testId: "test-1", module: "listening" } })).status, 404);
+  assert.equal((await call(env, { method: "POST", path: "/api/tests/key", body: { testId: "../Registrations", module: "reading" } })).status, 400);
+  assert.equal((await call(env, { method: "POST", path: "/api/tests/key", body: { testId: "test-1", module: "Registrations" } })).status, 400);
+});
+
 // ===========================================================================
 // Test-cycle cleanup
 // ===========================================================================

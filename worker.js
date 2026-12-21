@@ -9,7 +9,7 @@ const APP_SCRIPT_URL="https://script.google.com/macros/s/AKfycbxRzENke9rtXj2GPdZ
 const GAS_ROUTE_CLEAR = "/" + "clear";
 
 const ALLOWED_PATH =
-  /^(\/?|\/search|\/change-speaking-slot|\/telegram-status|\/results\/submit|\/Slot\/[^/?]+|\/Phone\/[^/?]+|\/Key\/[^/?]+|\/admin\/.+)(\?.*)?$/;
+  /^(\/?|\/search|\/change-speaking-slot|\/telegram-status|\/results\/submit|\/tests\/key|\/Slot\/[^/?]+|\/Phone\/[^/?]+|\/Key\/[^/?]+|\/admin\/.+)(\?.*)?$/;
 
 // The admin password hash lives in a Worker secret (ADMIN_PASSWORD_HASH), never
 // in source: the old hard-coded hash was readable from the live site, and the
@@ -358,6 +358,14 @@ async function handleApi(request, env, url, ctx) {
     return handleResultSubmit(env, parsedBody, ctx);
   }
 
+  // POST /tests/key — answer key for one module of a platform test, handed to the
+  // test page only when the student submits (the page itself never contains it).
+  // Keys live in KV under "testkey:<testId>" and are uploaded by the teacher with
+  // scripts/upload-test-keys.mjs; they are never part of the public site.
+  if (subPath === "/tests/key" && request.method === "POST") {
+    return handleTestKey(env, parsedBody);
+  }
+
   // GET /telegram-status?Phone=...&cn=... — is this registration confirmed in
   // the bot yet? The success page polls this while the student follows the link.
   // Both the candidate number AND the phone must match the same row: the pair is
@@ -443,6 +451,23 @@ function cleanBandScore(v) {
   return formatCommaScore(n.toFixed(1));
 }
 
+async function handleTestKey(env, body) {
+  const b = body || {};
+  const testId = String(b.testId || "").trim();
+  const module = String(b.module || "").trim();
+  if (!/^[\w-]{1,80}$/.test(testId) || !["listening", "reading"].includes(module)) {
+    return jsonResp({ ok: false, error: "BAD_REQUEST" }, 400);
+  }
+  const keys = await env.MOCK_DB.get("testkey:" + testId, "json");
+  if (!keys || !keys[module]) return jsonResp({ ok: false, error: "KEY_NOT_FOUND" }, 404);
+  // A page built from other content than the key was made for must not be marked with it.
+  const want = keys.contentHashes && keys.contentHashes[module];
+  if (want && b.contentHash && String(b.contentHash) !== want) {
+    return jsonResp({ ok: false, error: "CONTENT_MISMATCH" }, 409);
+  }
+  return jsonResp({ ok: true, key: keys[module] }, 200);
+}
+
 async function handleResultSubmit(env, body, ctx) {
   const db = env.MOCK_DB;
   const b = body && body.data && typeof body.data === "object" ? body.data : (body || {});
@@ -476,6 +501,14 @@ async function handleResultSubmit(env, body, ctx) {
     Timestamp: String(b.Timestamp || new Date().toISOString()).slice(0, 40),
     Verified: known ? "Yes" : "No - candidate number not found",
   };
+  // Platform attempts: which attempt, test content and renderer produced this row.
+  // Retries of one attempt carry the same AttemptID and update the same row.
+  const attemptId = String(b.AttemptID || "").trim();
+  if (/^[\w-]{8,64}$/.test(attemptId)) {
+    record.AttemptID = attemptId;
+    record.ContentHash = String(b.ContentHash || "").replace(/[^\w: ]/g, "").slice(0, 80);
+    record.RendererVersion = String(b.RendererVersion || "").replace(/[^\w.-]/g, "").slice(0, 20);
+  }
 
   let resultsList = (await db.get("Results", "json")) || [];
   if (!Array.isArray(resultsList)) resultsList = [];
