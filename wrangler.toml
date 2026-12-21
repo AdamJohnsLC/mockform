@@ -3,7 +3,9 @@ compatibility_date = "2026-04-15"
 main = "worker.js"
 
 [assets]
-directory = "./"
+# Only public/ is served. Source code, Apps Script copies, tests and reports
+# stay private: worker.js used to be downloadable from the live site.
+directory = "./public"
 
 [[kv_namespaces]]
 binding = "MOCK_DB"

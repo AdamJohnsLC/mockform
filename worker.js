@@ -7,12 +7,182 @@ const APP_SCRIPT_URL="https://script.google.com/macros/s/AKfycbxRzENke9rtXj2GPdZ
 // Script backend. They are API endpoints on that script, not pages of this app,
 // so they are built from parts and never read as site navigation.
 const GAS_ROUTE_CLEAR = "/" + "clear";
-const GAS_ROUTE_PHONE = (phone) => "/" + "Phone/998" + phone;
 
 const ALLOWED_PATH =
-  /^(\/?|\/search|\/change-speaking-slot|\/telegram-status|\/Slot\/[^/?]+|\/Phone\/[^/?]+|\/Key\/[^/?]+|\/admin\/.+)(\?.*)?$/;
-const EXPECTED_ADMIN_HASH =
-  "4e00966f7d1e666e33b9f63bfad60646e023890a664d10a2e9df11331c46d976";
+  /^(\/?|\/search|\/change-speaking-slot|\/telegram-status|\/results\/submit|\/Slot\/[^/?]+|\/Phone\/[^/?]+|\/Key\/[^/?]+|\/admin\/.+)(\?.*)?$/;
+
+// The admin password hash lives in a Worker secret (ADMIN_PASSWORD_HASH), never
+// in source: the old hard-coded hash was readable from the live site, and the
+// hash itself is what the admin console sends. Without the secret, admin access
+// is refused rather than falling back to a known value.
+function isAdminRequest(request, env) {
+  const expected = String((env && env.ADMIN_PASSWORD_HASH) || "").trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(expected)) return false;
+  const provided = String(request.headers.get("x-admin-hash") || "").trim().toLowerCase();
+  if (provided.length !== expected.length) return false;
+  let diff = 0;
+  for (let i = 0; i < expected.length; i++) diff |= expected.charCodeAt(i) ^ provided.charCodeAt(i);
+  return diff === 0;
+}
+
+// ------------------------------------------------------------
+// GOOGLE APPS SCRIPT CALLS
+// Every call carries GAS_SECRET; both Apps Scripts refuse requests without it.
+// Apps Script always answers HTTP 200, so a body of {ok:false} is a failure.
+// ------------------------------------------------------------
+function gasUrl(env) {
+  const u = (env && env.GAS_URL) || APP_SCRIPT_URL;
+  return u && !u.includes("PASTE_YOUR_WEB") ? u : "";
+}
+
+async function gasCall(env, payload, url) {
+  const target = url || gasUrl(env);
+  if (!target) return { ok: false, error: "GAS_URL not configured" };
+  try {
+    const resp = await fetch(target, {
+      method: "POST",
+      body: JSON.stringify(Object.assign({}, payload, { secret: (env && env.GAS_SECRET) || "" })),
+      headers: { "Content-Type": "text/plain" },
+    });
+    let body = null;
+    try { body = await resp.clone().json(); } catch (e) {}
+    if (!resp.ok || (body && !Array.isArray(body) && body.ok === false)) {
+      let text = "";
+      if (!body) { try { text = await resp.text(); } catch (e) {} }
+      const error = (body && body.error) || text.slice(0, 300) || ("HTTP " + resp.status);
+      console.error("Apps Script call failed", { method: payload.method || payload.action, sheet: payload.sheet, error });
+      return { ok: false, status: resp.status, body, error };
+    }
+    return { ok: true, status: resp.status, body };
+  } catch (e) {
+    console.error("Apps Script call threw", { method: payload.method || payload.action, error: String(e && e.message || e) });
+    return { ok: false, error: String(e && e.message || e) };
+  }
+}
+
+async function gasCallWithRetry(env, payload, attempts = 3, url) {
+  let last = null;
+  for (let i = 0; i < attempts; i++) {
+    last = await gasCall(env, payload, url);
+    if (last.ok) return last;
+    if (i < attempts - 1) await new Promise((r) => setTimeout(r, 500 * Math.pow(2, i)));
+  }
+  return last;
+}
+
+// ------------------------------------------------------------
+// REGISTRATIONS SHEET = MIRROR OF KV
+// KV is the source of truth. After any write to the Registrations key, the
+// whole sheet is replaced with the current rows (debounced per request), so
+// confirmations, cancellations, expired holds and cleanups always show up, and
+// phone numbers are written as text. Columns the admin added by hand are kept,
+// matched by CandidateNumber.
+// ------------------------------------------------------------
+const MIRROR_DEBOUNCE_MS = 250;
+const REG_COLUMN_ORDER = [
+  "CandidateNumber", "Name", "Phone", "School", "Session", "MainTime",
+  "SpeakingTime", "ExamType", "Confirmed", "Timestamp",
+];
+// Old sync artefacts and lowercase mirrors that must not show as columns.
+const REG_HIDDEN_KEYS = [
+  "data", "PhoneText", "PendingSince", "LinkToken", "speakingtime", "maintime",
+  "candidatenumber", "phone", "name", "session", "examtype", "school",
+  "confirmed", "timestamp",
+];
+
+function formatPhoneForSheet(v) {
+  const d = String(v == null ? "" : v).replace(/\D/g, "");
+  if (d.length === 12 && d.startsWith("998")) {
+    return "+998 " + d.slice(3, 5) + " " + d.slice(5, 8) + " " + d.slice(8, 10) + " " + d.slice(10, 12);
+  }
+  if (d.length === 9) {
+    return "+998 " + d.slice(0, 2) + " " + d.slice(2, 5) + " " + d.slice(5, 7) + " " + d.slice(7, 9);
+  }
+  return String(v == null ? "" : v);
+}
+
+function buildRegistrationsTable(rows) {
+  const list = Array.isArray(rows) ? rows : [];
+  const hidden = new Set(REG_HIDDEN_KEYS.map((k) => k.toLowerCase()));
+  const known = new Set(REG_COLUMN_ORDER.map((k) => k.toLowerCase()));
+  const extra = [];
+  for (const r of list) {
+    if (!r || typeof r !== "object") continue;
+    for (const k of Object.keys(r)) {
+      const lk = k.toLowerCase();
+      if (hidden.has(lk) || known.has(lk)) continue;
+      if (!extra.some((e) => e.toLowerCase() === lk)) extra.push(k);
+    }
+  }
+  extra.sort();
+  const headers = REG_COLUMN_ORDER.concat(extra);
+  const values = list
+    .filter((r) => r && typeof r === "object")
+    .map((r) => headers.map((h) => {
+      let v = r[h];
+      if (v === undefined) v = r[h.toLowerCase()];
+      if (h === "Phone") return formatPhoneForSheet(r.Phone || r.phone);
+      if (h === "Confirmed") return r.Confirmed === true ? "Yes" : "Pending";
+      if (v === undefined || v === null) return "";
+      if (typeof v === "object") return JSON.stringify(v);
+      return v;
+    }));
+  return { headers, rows: values };
+}
+
+async function syncRegistrationsMirror(env, rows, version) {
+  const table = buildRegistrationsTable(rows);
+  return gasCallWithRetry(env, {
+    method: "REPLACE",
+    sheet: "Registrations",
+    body: {
+      headers: table.headers,
+      rows: table.rows,
+      textColumns: ["CandidateNumber", "Phone"],
+      keyColumn: "CandidateNumber",
+      dropColumns: REG_HIDDEN_KEYS,
+      version: version || Date.now(),
+    },
+  });
+}
+
+// Wrap the KV binding so every put of "Registrations" schedules one mirror
+// sync for this request, carrying the exact snapshot that was written.
+function withRegistrationMirror(env, ctx) {
+  if (!env || !env.MOCK_DB || env.__mirrorWrapped) return env;
+  const raw = env.MOCK_DB;
+  let latest = null;
+  let scheduled = false;
+  const wrapped = Object.assign({}, env, { __mirrorWrapped: true });
+  function queue(value) {
+    latest = { json: String(value), version: Date.now() };
+    if (scheduled) return;
+    scheduled = true;
+    const job = (async () => {
+      await new Promise((r) => setTimeout(r, MIRROR_DEBOUNCE_MS));
+      scheduled = false;
+      const snap = latest;
+      let rows = [];
+      try { rows = JSON.parse(snap.json); } catch (e) {}
+      await syncRegistrationsMirror(wrapped, rows, snap.version);
+    })();
+    if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(job);
+  }
+  wrapped.MOCK_DB = new Proxy(raw, {
+    get(target, prop) {
+      if (prop === "put") {
+        return async function (key, value, opts) {
+          const res = await target.put(key, value, opts);
+          if (key === "Registrations") queue(value);
+          return res;
+        };
+      }
+      const v = target[prop];
+      return typeof v === "function" ? v.bind(target) : v;
+    },
+  });
+  return wrapped;
+}
 
 // A registration exists only as a temporary hold until the candidate follows
 // the Telegram bot link. An unconfirmed hold expires and is removed, so nobody
@@ -23,12 +193,25 @@ const PENDING_HOLD_MINUTES = 45;
 // used for generating, validating and parsing them.
 const CANDIDATE_NUMBER_LENGTH = 6;
 const CANDIDATE_NUMBER_RE = new RegExp("^\\d{" + CANDIDATE_NUMBER_LENGTH + "}$");
+
+// Private Telegram link code issued with each registration ("k" + 20 chars).
+// Only this code may link a chat to an already confirmed registration.
+const LINK_TOKEN_RE = /^k[A-Za-z0-9]{20}$/;
+function newLinkToken() {
+  const abc = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+  const bytes = new Uint8Array(20);
+  crypto.getRandomValues(bytes);
+  let out = "k";
+  for (let i = 0; i < bytes.length; i++) out += abc[bytes[i] % abc.length];
+  return out;
+}
 function isCandidateNumber(value) {
   return CANDIDATE_NUMBER_RE.test(String(value == null ? "" : value).trim());
 }
 
 export default {
   async fetch(request, env, ctx) {
+    env = withRegistrationMirror(env, ctx);
     const url = new URL(request.url);
 
     // CORS preflight
@@ -46,6 +229,13 @@ export default {
 
     // Telegram bot webhook
     if (url.pathname === "/bot" || url.pathname === "//bot" || url.pathname.endsWith("/bot")) {
+      // With TELEGRAM_WEBHOOK_SECRET set (and the same value given to
+      // setWebhook as secret_token), only Telegram itself can post updates.
+      // Without it anyone could post a fake update "from" the admin chat.
+      const hookSecret = env.TELEGRAM_WEBHOOK_SECRET;
+      if (hookSecret && request.headers.get("X-Telegram-Bot-Api-Secret-Token") !== hookSecret) {
+        return new Response("Forbidden", { status: 403 });
+      }
       if (request.method === "POST") {
         try {
           // WE MUST READ THE MESSAGE FIRST before telling Telegram "OK", otherwise it gets deleted!
@@ -78,6 +268,7 @@ export default {
   },
 
   async scheduled(event, env, ctx) {
+    env = withRegistrationMirror(env, ctx);
     ctx.waitUntil(handleScheduled(env, ctx));
   },
 };
@@ -127,8 +318,7 @@ async function handleApi(request, env, url, ctx) {
     isAdminRoute ||
     isPrivateRead
   ) {
-    const providedHash = request.headers.get("x-admin-hash");
-    if (providedHash !== EXPECTED_ADMIN_HASH) {
+    if (!isAdminRequest(request, env)) {
       return new Response(
         JSON.stringify({ error: "Unauthorized: Admin access required" }),
         {
@@ -159,6 +349,13 @@ async function handleApi(request, env, url, ctx) {
 
   if (subPath === "/change-speaking-slot" && request.method === "POST") {
     return handleChangeSpeakingSlot(request, env, parsedBody, ctx);
+  }
+
+  // POST /results/submit — band scores sent by the test pages (combination.html).
+  // Public on purpose (test PCs have no admin login); it only ever writes the
+  // Listening/Reading columns of one CandidateNumber + TestID row.
+  if (subPath === "/results/submit" && request.method === "POST") {
+    return handleResultSubmit(env, parsedBody, ctx);
   }
 
   // GET /telegram-status?Phone=...&cn=... — is this registration confirmed in
@@ -219,59 +416,86 @@ async function handleApi(request, env, url, ctx) {
     }
   }
 
-  // ----------------------------------------------------------
-  // FALLBACK: Tunnel anything else to Google Apps Script
-  // ----------------------------------------------------------
-  const targetUrl = env.GAS_URL || APP_SCRIPT_URL;
-  if (!targetUrl || targetUrl.includes("PASTE_YOUR_WEB")) {
-    return new Response(
-      JSON.stringify({
-        error: "Google Apps Script URL not configured in worker.js",
-      }),
-      {
-        status: 500,
-        headers: {
-          "Content-Type": "application/json",
-          "Access-Control-Allow-Origin": "*",
-        },
-      },
-    );
-  }
-
-  const tunnelPayload = {
-    method: request.method,
-    sheet: qsParams.sheet || "",
-    path: subPath,
-    query: qsParams,
-    body: parsedBody,
-  };
-
-  try {
-    const upstream = await fetch(targetUrl, {
-      method: "POST",
-      body: JSON.stringify(tunnelPayload),
-      headers: { "Content-Type": "text/plain" },
-    });
-    const body = await upstream.text();
-    return new Response(body, {
-      status: upstream.status,
+  // Anything else used to be tunnelled straight to Google Apps Script with no
+  // checks; with no sheet name the script fell back to the Registrations sheet,
+  // so the whole roster could be read or deleted by anyone. Unknown sheets are
+  // now refused.
+  return new Response(
+    JSON.stringify({ error: "Unknown sheet: " + String(qsParams.sheet || "(none)") }),
+    {
+      status: 400,
       headers: {
         "Content-Type": "application/json",
         "Access-Control-Allow-Origin": "*",
       },
-    });
-  } catch (err) {
-    return new Response(
-      JSON.stringify({ error: "Apps Script request failed: " + err.message }),
-      {
-        status: 502,
-        headers: {
-          "Content-Type": "application/json",
-          "Access-Control-Allow-Origin": "*",
-        },
-      },
-    );
+    },
+  );
+}
+
+// ----------------------------------------------------
+// RESULTS SUBMIT (from the test pages)
+// ----------------------------------------------------
+function cleanBandScore(v) {
+  const s = String(v == null ? "" : v).trim().replace(",", ".");
+  if (s === "" || s === "-") return "-";
+  const n = Number(s.replace(/^below\s+/i, ""));
+  if (!Number.isFinite(n) || n < 0 || n > 9 || Math.round(n * 2) !== n * 2) return null;
+  return formatCommaScore(n.toFixed(1));
+}
+
+async function handleResultSubmit(env, body, ctx) {
+  const db = env.MOCK_DB;
+  const b = body && body.data && typeof body.data === "object" ? body.data : (body || {});
+  const cn = String(b.CandidateNumber || b.candidateNumber || "").trim();
+  if (!isCandidateNumber(cn)) {
+    return jsonResp({ ok: false, error: "INVALID_CANDIDATE_NUMBER" }, 400);
   }
+  const listening = cleanBandScore(b.Listening);
+  const reading = cleanBandScore(b.Reading);
+  if (listening === null || reading === null) {
+    return jsonResp({ ok: false, error: "INVALID_BAND_SCORE" }, 400);
+  }
+  const testId = String(b.TestID || b.testId || "Unknown_Test").trim().slice(0, 80) || "Unknown_Test";
+  let name = String(b.Name || "").trim().replace(/\s+/g, " ").slice(0, 120);
+
+  // Verified = the candidate number was issued by this system (current test or
+  // an earlier one). Unknown numbers are still stored, flagged for the teacher.
+  let regs = (await db.get("Registrations", "json")) || [];
+  if (!Array.isArray(regs)) regs = [];
+  const reg = regs.find((r) => String(r.CandidateNumber || r.candidatenumber || "").trim() === cn);
+  const ledger = (await db.get("CandidateLedger", "json")) || {};
+  const known = reg || ledger[cn];
+  if (!name && known) name = String((reg && (reg.Name || reg.name)) || (ledger[cn] && ledger[cn].n) || "");
+
+  const record = {
+    CandidateNumber: cn,
+    Name: name,
+    Listening: listening,
+    Reading: reading,
+    TestID: testId,
+    Timestamp: String(b.Timestamp || new Date().toISOString()).slice(0, 40),
+    Verified: known ? "Yes" : "No - candidate number not found",
+  };
+
+  let resultsList = (await db.get("Results", "json")) || [];
+  if (!Array.isArray(resultsList)) resultsList = [];
+  const idx = resultsList.findIndex((r) =>
+    String(r.CandidateNumber || "").trim() === cn && String(r.TestID || "") === testId);
+  if (idx >= 0) resultsList[idx] = Object.assign({}, resultsList[idx], record);
+  else resultsList.push(record);
+  await db.put("Results", JSON.stringify(resultsList));
+
+  // Update-or-insert one row in the Results sheet; Writing/Speaking/Overall that
+  // teachers typed are never touched.
+  const sync = gasCallWithRetry(env, {
+    method: "UPSERT",
+    sheet: "Results",
+    body: { match: ["CandidateNumber", "TestID"], textColumns: ["CandidateNumber"], data: record },
+  });
+  if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(sync);
+  else await sync;
+
+  return jsonResp({ ok: true, verified: !!known, updated: idx >= 0 }, 200);
 }
 
 // ----------------------------------------------------
@@ -338,98 +562,21 @@ async function handleKV(request, env, subPath, qsParams, parsedBody, ctx) {
     "Access-Control-Allow-Origin": "*",
   };
 
-  // Build the GAS tunnel payload for background sync
-  const targetUrl = env.GAS_URL || APP_SCRIPT_URL;
-  // Cold-start log so an admin tail can confirm which GAS endpoint is being
-  // hit. Throttled to once per worker isolate to avoid log spam.
-  if (!globalThis.__gasUrlLogged) {
-    globalThis.__gasUrlLogged = true;
-    console.log("Worker bound to GAS_URL", { sourcedFromEnv: !!env.GAS_URL, targetUrl });
-  }
-  const gasRow = payload && typeof payload === "object" && !Array.isArray(payload) ? payload : null;
-  const tunnelPayload = {
-    method: method,
-    sheet: sheet,
-    path: subPath,
-    query: qsParams,
-    // Apps Script appends a sheet row from the TOP LEVEL of `body`. Sending the
-    // {data:{...}} wrapper left every column blank, which is why phone numbers
-    // (and the rest of the row) never reached the sheet. Spread the row flat
-    // and keep `data` for handlers that still unwrap it.
-    body:
-      sheet === "Registrations" && gasRow
-        ? Object.assign({}, gasRow, {
-            data: gasRow,
-            Phone: gasRow.Phone || gasRow.phone || "",
-            PhoneText: "'" + String(gasRow.Phone || gasRow.phone || ""),
-          })
-        : parsedBody,
-  };
+  const targetUrl = gasUrl(env);
 
-  // Run one sync attempt against the GAS endpoint and resolve to a status.
-  // Always logs the outcome (success or failure) so Cloudflare tail surfaces
-  // it. Used both by bgSync (fire-and-forget) and runSyncConfirmed
-  // (awaited from admin actions that need to confirm the Sheets write).
-  async function runOneSync() {
-    if (!targetUrl || targetUrl.includes("PASTE_YOUR_WEB")) {
-      return { ok: false, error: "GAS_URL not configured" };
-    }
-    const meta = { method, sheet, path: subPath };
-    try {
-      const resp = await fetch(targetUrl, {
-        method: "POST",
-        body: JSON.stringify(tunnelPayload),
-        headers: { "Content-Type": "text/plain" },
-      });
-      if (resp.ok) {
-        let body = null;
-        try { body = await resp.clone().json(); } catch (e) {}
-        return { ok: true, status: resp.status, body };
-      }
-      let bodyText = "";
-      try { bodyText = await resp.text(); } catch (e) {}
-      console.error("bgSync non-2xx", { status: resp.status, body: bodyText.slice(0, 400), ...meta });
-      return { ok: false, status: resp.status, error: bodyText.slice(0, 400) || ("HTTP " + resp.status) };
-    } catch (e) {
-      console.error("bgSync threw", { error: String(e && e.message || e), ...meta });
-      return { ok: false, error: String(e && e.message || e) };
-    }
-  }
+  // Registrations reach Google Sheets through the KV mirror (see
+  // withRegistrationMirror): every write to the Registrations key replaces the
+  // sheet with the current rows. bgSync stays as a named no-op so the call
+  // sites read clearly.
+  function bgSync() {}
 
-  // Fire-and-forget sync to Google Sheets with exponential backoff retry.
-  function bgSync() {
-    if (!ctx) return;
-    ctx.waitUntil(
-      (async function () {
-        const retries = 3;
-        for (let attempt = 0; attempt <= retries; attempt++) {
-          const result = await runOneSync();
-          if (result.ok) return;
-          if (attempt < retries) {
-            await new Promise((r) => setTimeout(r, 1000 * Math.pow(2, attempt)));
-          } else {
-            console.error("bgSync permanently failed after retries", { attempts: retries + 1, lastError: result.error });
-          }
-        }
-      })()
-    );
-  }
-
-  // Awaited sync — used when the client explicitly requests confirmation
-  // (e.g. admin cancellation via ?confirm=1). Tries up to 3 attempts.
+  // Awaited sync, used when the admin asks for confirmation (?confirm=1).
   async function runSyncConfirmed() {
-    const retries = 2;
-    let last = null;
-    for (let attempt = 0; attempt <= retries; attempt++) {
-      const r = await runOneSync();
-      if (r.ok) return r;
-      last = r;
-      if (attempt < retries) {
-        await new Promise((res) => setTimeout(res, 500 * (attempt + 1)));
-      }
-    }
-    return last || { ok: false, error: "Sync attempt produced no result" };
+    let rows = (await db.get("Registrations", "json")) || [];
+    if (!Array.isArray(rows)) rows = [];
+    return syncRegistrationsMirror(env, rows);
   }
+
 
   // ==========================================================
   // REGISTRATIONS — stored as a JSON Array in KV
@@ -440,7 +587,10 @@ async function handleKV(request, env, subPath, qsParams, parsedBody, ctx) {
     let rows = await db.get("Registrations", "json");
     if (!Array.isArray(rows)) rows = [];
 
-    const changed = backfillCandidateNumbers(rows);
+    // Candidate numbers issued in earlier test cycles stay reserved, so a new
+    // student never inherits someone else's number (and their results file).
+    const usedNumbers = (await db.get("CandidateLedger", "json")) || {};
+    const changed = backfillCandidateNumbers(rows, usedNumbers);
     if (changed) {
       await db.put("Registrations", JSON.stringify(rows));
       bgSync(); // Background sync to Google Sheets
@@ -452,7 +602,7 @@ async function handleKV(request, env, subPath, qsParams, parsedBody, ctx) {
       if (subPath === "/search" || subPath.startsWith("/search")) {
         const searchPhone = qsParams.Phone || qsParams.phone;
         const cleanSearchPhone = searchPhone ? String(searchPhone).replace(/\D/g, "").slice(-9) : null;
-        const filtered = rows.map(correctRegistration).filter((r) => {
+        const filtered = rows.map(correctRegistration).map(withoutLinkToken).filter((r) => {
           if (cleanSearchPhone) {
             const rPhone = String(r.Phone || r.phone || "").replace(/\D/g, "").slice(-9);
             if (rPhone !== cleanSearchPhone) return false;
@@ -468,7 +618,7 @@ async function handleKV(request, env, subPath, qsParams, parsedBody, ctx) {
           headers: corsHeaders,
         });
       }
-      return new Response(JSON.stringify(rows.map(correctRegistration)), {
+      return new Response(JSON.stringify(rows.map(correctRegistration).map(withoutLinkToken)), {
         status: 200,
         headers: corsHeaders,
       });
@@ -514,7 +664,7 @@ async function handleKV(request, env, subPath, qsParams, parsedBody, ctx) {
       let candidateNumber;
       if (existingRow) {
         updated = true;
-        candidateNumber = existingRow.CandidateNumber || existingRow.candidatenumber || generateUniqueCandidateNumber(rows);
+        candidateNumber = existingRow.CandidateNumber || existingRow.candidatenumber || generateUniqueCandidateNumber(rows, usedNumbers);
         ["Session", "SpeakingTime", "MainTime", "ExamType", "Phone", "School", "Instructions", "RegistrationMode"].forEach((k) => {
           if (payload[k] !== undefined) existingRow[k] = payload[k];
         });
@@ -525,11 +675,13 @@ async function handleKV(request, env, subPath, qsParams, parsedBody, ctx) {
         existingRow.Confirmed = false; // slots changed → confirm in the bot again
         existingRow.PendingSince = new Date().toISOString(); // server clock: the hold starts now
         existingRow.CandidateNumber = candidateNumber;
+        if (!existingRow.LinkToken) existingRow.LinkToken = newLinkToken();
       } else {
-        candidateNumber = generateUniqueCandidateNumber(rows);
+        candidateNumber = generateUniqueCandidateNumber(rows, usedNumbers);
         payload.CandidateNumber = candidateNumber;
         payload.Confirmed = false; // registration completes only after the bot link
         payload.PendingSince = new Date().toISOString(); // server clock: the hold starts now
+        payload.LinkToken = newLinkToken();
         rows.push(payload);
       }
       rows = rows.map(correctRegistration);
@@ -592,6 +744,7 @@ async function handleKV(request, env, subPath, qsParams, parsedBody, ctx) {
           created: updated ? 0 : 1,
           updated: updated ? 1 : 0,
           candidateNumber: candidateNumber,
+          linkToken: (existingRow ? existingRow.LinkToken : payload.LinkToken) || "",
           confirmed: false,
           requiresTelegram: true,
         }),
@@ -611,8 +764,7 @@ async function handleKV(request, env, subPath, qsParams, parsedBody, ctx) {
         const phoneToDel = decodeURIComponent(parts[1]);
         const cleanPhoneToDel = phoneToDel.replace(/\D/g, "").slice(-9);
 
-        const providedHash = request.headers.get("x-admin-hash");
-        const isAdmin = providedHash === EXPECTED_ADMIN_HASH;
+        const isAdmin = isAdminRequest(request, env);
         if (!isAdmin) {
           const claimedName = String(request.headers.get("x-candidate-name") || "")
             .trim()
@@ -698,8 +850,7 @@ async function handleKV(request, env, subPath, qsParams, parsedBody, ctx) {
         const reqName = String(request.headers.get("X-Candidate-Name") || "").trim().toLowerCase();
         // An admin may edit any row; a candidate must prove the row is theirs
         // with the name on it (a guessed phone number alone is not enough).
-        const providedHash = String(request.headers.get("x-admin-hash") || "");
-        const isAdmin = providedHash === EXPECTED_ADMIN_HASH;
+        const isAdmin = isAdminRequest(request, env);
         if (!isAdmin) {
           if (!reqName) {
             return new Response(
@@ -724,7 +875,7 @@ async function handleKV(request, env, subPath, qsParams, parsedBody, ctx) {
           for (const protectedKey of [
             "Name", "name", "Phone", "phone",
             "CandidateNumber", "candidatenumber",
-            "Confirmed", "confirmed",
+            "Confirmed", "confirmed", "LinkToken",
           ]) {
             delete payload[protectedKey];
           }
@@ -821,13 +972,9 @@ async function handleKV(request, env, subPath, qsParams, parsedBody, ctx) {
       // Pull latest teacher edits directly from Google Sheets "Results" tab if configured
       if (targetUrl && !targetUrl.includes("PASTE_YOUR_WEB")) {
         try {
-          const gasResp = await fetch(targetUrl, {
-            method: "POST",
-            body: JSON.stringify({ method: "GET", sheet: "Results", path: subPath }),
-            headers: { "Content-Type": "text/plain" }
-          });
-          if (gasResp.ok) {
-            const freshData = await gasResp.json();
+          const gas = await gasCall(env, { method: "GET", sheet: "Results", path: subPath });
+          if (gas.ok) {
+            const freshData = gas.body;
             if (Array.isArray(freshData) && freshData.length > 0) {
               resultsList = freshData;
               await db.put("Results", JSON.stringify(resultsList));
@@ -910,25 +1057,12 @@ async function handleKV(request, env, subPath, qsParams, parsedBody, ctx) {
         ctx.waitUntil(
           (async () => {
             try {
-              await fetch(targetUrl, {
-                method: "POST",
-                body: JSON.stringify({
-                  method: "POST",
-                  sheet: "Results",
-                  headers: [
-                    "CandidateNumber",
-                    "Name",
-                    "Listening",
-                    "Reading",
-                    "Writing",
-                    "Speaking",
-                    "Overall",
-                    "TestID",
-                    "Timestamp"
-                  ],
-                  body: record
-                }),
-                headers: { "Content-Type": "text/plain" }
+              // Update the candidate's row for this test instead of appending a
+              // duplicate every time the admin saves.
+              await gasCallWithRetry(env, {
+                method: "UPSERT",
+                sheet: "Results",
+                body: { match: ["CandidateNumber", "TestID"], textColumns: ["CandidateNumber"], data: record },
               });
             } catch (e) {
               console.error("Results sheet GAS sync error:", e);
@@ -1005,6 +1139,9 @@ async function handleKV(request, env, subPath, qsParams, parsedBody, ctx) {
     });
   }
 
+  // Test date before this write, to spot "new date set after the old test".
+  const prevAnchor = sheet === "Settings" ? testAnchor(dataObj) : "";
+
   // WRITE OPERATIONS (POST, PATCH, DELETE)
   if (sheet === "Seats") {
     if (method === "POST") {
@@ -1049,9 +1186,37 @@ async function handleKV(request, env, subPath, qsParams, parsedBody, ctx) {
     }
   }
 
+  // New test date while the previous test is over but its data is still
+  // there (the automatic cleanup runs N days later): clear the old test's
+  // registrations now, so the new test starts with an empty list and sheet.
+  let clearedOldTest = 0;
+  if (sheet === "Settings") {
+    const newAnchor = testAnchor(dataObj);
+    if (
+      prevAnchor &&
+      newAnchor !== prevAnchor &&
+      dataObj.cleaned_up !== prevAnchor &&
+      testDayIsOver(prevAnchor)
+    ) {
+      clearedOldTest = await cleanupTestCycle(env, prevAnchor);
+      dataObj.cleaned_up = prevAnchor;
+      dataObj.bot_schedule_fired = "{}";
+      if (token) {
+        try {
+          await sendTelegram(token, "sendMessage", {
+            chat_id: ADMIN_TELEGRAM_ID,
+            text: "🧹 <b>Old test cleared</b>\n\nA new test date was set, so the " + clearedOldTest +
+              " registration(s) from the previous test and the Registrations sheet were cleared. Results are kept.",
+            parse_mode: "HTML",
+          });
+        } catch (e) {}
+      }
+    }
+  }
+
   // WRITE STATE BACK TO EDGE
   await db.put(sheet, JSON.stringify(dataObj));
-  return new Response(JSON.stringify({ updated: 1, deleted: 1 }), {
+  return new Response(JSON.stringify({ updated: 1, deleted: 1, clearedOldTest }), {
     status: 200,
     headers: corsHeaders,
   });
@@ -1121,7 +1286,9 @@ async function handleBotAsync(update, env) {
 
     if (text.startsWith("/start")) {
       var payload = text.length > 7 ? text.slice(7).trim() : "";
-      if (payload && isCandidateNumber(payload)) {
+      if (payload && LINK_TOKEN_RE.test(payload)) {
+        await botDeepLinkToken(db, token, chatId, payload);
+      } else if (payload && isCandidateNumber(payload)) {
         // Deep link from a specific candidate's success page: confirms exactly
         // that candidate (two people can share one phone number).
         await botDeepLinkCandidate(db, token, chatId, payload);
@@ -1257,6 +1424,19 @@ function tgAllChats(users) {
   return out;
 }
 
+// Union of two phone -> chats maps (current TelegramUsers + the directory of
+// links kept from earlier test cycles).
+function mergeTgMaps(a, b) {
+  var out = {};
+  [a, b].forEach(function (m) {
+    if (!m || typeof m !== "object") return;
+    Object.keys(m).forEach(function (k) {
+      tgChatsForPhone(m, k).forEach(function (c) { tgLinkPhone(out, k, c); });
+    });
+  });
+  return out;
+}
+
 function tgLinkPhone(users, phone, chatId) {
   var key = normPhone9(phone);
   if (!key) return users;
@@ -1309,10 +1489,13 @@ async function botDeepLink(db, token, chatId, phone) {
   if (!Array.isArray(regs)) regs = [];
   regs = regs.map(correctRegistration);
 
+  // Phone-number links are guessable, so they only complete OLD pending
+  // registrations made before private link codes existed. They can never take
+  // over a confirmed registration (that would expose its results).
   var matchedRegs = [];
   for (var i = 0; i < regs.length; i++) {
     var rp = String(regs[i].Phone || regs[i].phone || "").replace(/\D/g, "").slice(-9);
-    if (rp === normalized) {
+    if (rp === normalized && regs[i].Confirmed !== true && !regs[i].LinkToken) {
       matchedRegs.push(regs[i]);
     }
   }
@@ -1321,8 +1504,9 @@ async function botDeepLink(db, token, chatId, phone) {
     await sendTelegram(token, "sendMessage", {
       chat_id: chatId,
       text:
-        "❌ No registration found for this phone number.\n\n" +
-        "Please register first at the mock test website, then click the Telegram link on your success page.",
+        "❌ This link does not work any more.\n\n" +
+        "Open the mock test website and press the Telegram button on your registration page. " +
+        "If you have not registered yet, register first.",
       reply_markup: getReplyKeyboard()
     });
     return;
@@ -1337,7 +1521,7 @@ async function botDeepLink(db, token, chatId, phone) {
 
   // Following the link is what completes a registration.
   await confirmRegistration(db, function (r) {
-    return normPhone9(r.Phone || r.phone) === normalized;
+    return normPhone9(r.Phone || r.phone) === normalized && r.Confirmed !== true && !r.LinkToken;
   });
 
   var settings = await db.get("Settings", "json") || {};
@@ -1412,7 +1596,26 @@ async function botDeepLink(db, token, chatId, phone) {
 
 // /start <candidateNumber> — deep link from one candidate's success page.
 // Confirms only that candidate, so a shared phone still links both people.
-async function botDeepLinkCandidate(db, token, chatId, cn) {
+// Private link code from the registration page: the only way to link a chat to
+// a registration that is already confirmed (e.g. a new phone or Telegram account).
+async function botDeepLinkToken(db, token, chatId, linkToken) {
+  await purgeExpiredPending(db);
+  var regs = (await db.get("Registrations", "json")) || [];
+  if (!Array.isArray(regs)) regs = [];
+  var reg = regs.find(function (r) { return r && r.LinkToken === linkToken; });
+  if (!reg) {
+    await sendTelegram(token, "sendMessage", {
+      chat_id: chatId,
+      text: "❌ This registration link has expired. Please register again on the mock test website.",
+      reply_markup: getReplyKeyboard()
+    });
+    return;
+  }
+  var cn = String(reg.CandidateNumber || reg.candidatenumber || "").trim();
+  await botDeepLinkCandidate(db, token, chatId, cn, true);
+}
+
+async function botDeepLinkCandidate(db, token, chatId, cn, trusted) {
   var regs = await db.get("Registrations", "json");
   if (!Array.isArray(regs)) regs = [];
   regs = regs.map(correctRegistration);
@@ -1420,6 +1623,9 @@ async function botDeepLinkCandidate(db, token, chatId, cn) {
   for (var i = 0; i < regs.length; i++) {
     if (String(regs[i].CandidateNumber || regs[i].candidatenumber || "").trim() === cn) { reg = regs[i]; break; }
   }
+  // Candidate numbers can be guessed too: without the private code they only
+  // complete old pending registrations, never take over a confirmed one.
+  if (reg && !trusted && (reg.Confirmed === true || reg.LinkToken)) reg = null;
   if (!reg) {
     await sendTelegram(token, "sendMessage", {
       chat_id: chatId,
@@ -1721,6 +1927,12 @@ async function handlePendingVerification(db, token, chatId, env, text) {
     var rp = String(r.Phone || r.phone || "").replace(/\D/g, "").slice(-9);
     return rp && rp === last9;
   });
+  if (!matched) {
+    // After the test-day cleanup the registration is gone; the ledger keeps
+    // candidate number + phone so results can still be released.
+    var ledger = (await db.get("CandidateLedger", "json")) || {};
+    matched = !!(ledger[cnNorm] && ledger[cnNorm].p && ledger[cnNorm].p === last9);
+  }
 
   if (matched) {
     await clearVerifyState(db, chatId);
@@ -1759,7 +1971,10 @@ async function handlePendingVerification(db, token, chatId, env, text) {
 
 // /results — search and retrieve IELTS results HTML & Band Scores
 async function botResults(db, token, chatId, env) {
-  var users = await db.get("TelegramUsers", "json") || {};
+  var users = mergeTgMaps(
+    await db.get("TelegramUsers", "json") || {},
+    await db.get("TelegramDirectory", "json") || {}
+  );
 
   // Reverse-lookup: find ALL phone numbers linked to this chatId
   var matchedPhones = tgPhonesForChat(users, chatId);
@@ -1776,6 +1991,13 @@ async function botResults(db, token, chatId, env) {
       if (cn) candidateNumbersToSearch.add(String(cn).trim());
     }
   }
+
+  // Candidates from earlier test cycles (registrations already cleaned up).
+  var ledgerForChat = (await db.get("CandidateLedger", "json")) || {};
+  Object.keys(ledgerForChat).forEach(function (lcn) {
+    var e = ledgerForChat[lcn];
+    if (e && e.p && matchedPhones.includes(e.p)) candidateNumbersToSearch.add(lcn);
+  });
 
   // Also check KV Results store for candidate numbers matching this chatId
   var resultsList = await db.get("Results", "json") || [];
@@ -1823,15 +2045,10 @@ async function botResultsByCandidateNumber(db, token, chatId, env, cn) {
 
   // 1. Fetch fresh scores for this candidate from Google Sheets if available
   try {
-    var gasTargetUrl = env.GAS_URL || APP_SCRIPT_URL;
-    if (gasTargetUrl && !gasTargetUrl.includes("PASTE_YOUR_WEB")) {
-      var gasResp = await fetch(gasTargetUrl, {
-        method: "POST",
-        body: JSON.stringify({ method: "GET", sheet: "Results" }),
-        headers: { "Content-Type": "text/plain" }
-      });
-      if (gasResp.ok) {
-        var freshData = await gasResp.json();
+    if (gasUrl(env)) {
+      var gasRes = await gasCall(env, { method: "GET", sheet: "Results" });
+      if (gasRes.ok) {
+        var freshData = gasRes.body;
         if (Array.isArray(freshData) && freshData.length > 0) {
           var matchedFresh = freshData.find(r => String(r.CandidateNumber || r.candidateNumber || r.candidate_number || "").trim() === cn);
           if (matchedFresh) {
@@ -1910,26 +2127,26 @@ async function botResultsByCandidateNumber(db, token, chatId, env, cn) {
   // 3. Search Google Drive for full HTML result document (send ONLY the latest file)
   var targetUrl = env.RESULTS_UPLOAD_URL || "https://script.google.com/macros/s/AKfycbx_2KtfAOmA59QRSaXMFRkq0aa4ovsrjBPLcvFCX8JZSoVHC-oVf0i3dU6ju10KUaxS2w/exec";
   try {
-    var searchUrl = targetUrl + "?action=search&candidateNumber=" + encodeURIComponent(cn);
-    var searchResp = await fetch(searchUrl);
+    // The Drive script only answers search/getFile when GAS_SECRET is supplied.
+    var searchRes = await gasCall(env, { action: "search", candidateNumber: cn }, targetUrl);
 
-    if (searchResp.ok) {
-      var searchResult = await searchResp.json();
+    if (searchRes.ok) {
+      var searchResult = searchRes.body;
 
       if (searchResult && searchResult.ok && Array.isArray(searchResult.files) && searchResult.files.length > 0) {
         var filesList = searchResult.files;
         // Sort descending by timestamp so the latest document comes first
         filesList.sort(function(a, b) {
-          var tA = new Date(a.createdTime || a.modifiedDate || a.date || 0).getTime();
-          var tB = new Date(b.createdTime || b.modifiedDate || b.date || 0).getTime();
+          var tA = new Date(a.created || a.createdTime || a.modifiedDate || a.date || 0).getTime();
+          var tB = new Date(b.created || b.createdTime || b.modifiedDate || b.date || 0).getTime();
           return tB - tA;
         });
 
         // Pick only the latest file to prevent duplicate file transmissions
         var fileInfo = filesList[0];
-        var fileResp = await fetch(targetUrl + "?action=getFile&fileId=" + fileInfo.id);
-        if (fileResp.ok) {
-          var fileData = await fileResp.json();
+        var fileRes = await gasCall(env, { action: "getFile", fileId: fileInfo.id }, targetUrl);
+        if (fileRes.ok) {
+          var fileData = fileRes.body;
           if (fileData && fileData.ok && fileData.html) {
             const formData = new FormData();
             formData.append("chat_id", chatId);
@@ -2445,11 +2662,8 @@ async function handleAdminRoute(request, env, url, subPath, qsParams, ctx) {
     // 1. Fetch fresh evaluated scores directly from Google Sheets "Results" sheet
     if (targetUrl && !targetUrl.includes("PASTE_YOUR_WEB")) {
       try {
-        const gasResp = await fetch(targetUrl, {
-          method: "POST",
-          body: JSON.stringify({ method: "GET", sheet: "Results", path: "" }),
-          headers: { "Content-Type": "text/plain" }
-        });
+        const gasRes = await gasCall(env, { method: "GET", sheet: "Results", path: "" });
+        const gasResp = { ok: gasRes.ok, json: async () => gasRes.body };
         if (gasResp.ok) {
           const freshData = await gasResp.json();
           if (Array.isArray(freshData) && freshData.length > 0) {
@@ -2472,9 +2686,15 @@ async function handleAdminRoute(request, env, url, subPath, qsParams, ctx) {
       }
     }
 
-    const usersMap = await db.get("TelegramUsers", "json") || {};
+    // Current links plus links kept from earlier test cycles, so results that
+    // arrive after the cleanup still reach the student.
+    const usersMap = mergeTgMaps(
+      await db.get("TelegramUsers", "json") || {},
+      await db.get("TelegramDirectory", "json") || {}
+    );
     const candMap = await db.get("TelegramCandidateNumbers", "json") || {};
     const regsList = await db.get("Registrations", "json") || [];
+    const ledgerMap = await db.get("CandidateLedger", "json") || {};
 
     let sentCount = 0;
     let totalProcessed = 0;
@@ -2503,12 +2723,12 @@ async function handleAdminRoute(request, env, url, subPath, qsParams, ctx) {
       }
 
       // Match by Registration phone number -> TelegramUsers[phone]
+      // (Was usersMap[phone], which is a LIST of chats: Telegram rejected it
+      // while the result was still counted as sent.)
       if (!targetChatId && Array.isArray(regsList)) {
         const reg = regsList.find(rg => String(rg.CandidateNumber || rg.candidatenumber || "").trim() === cn);
-        if (reg && reg.Phone) {
-          const cleanPhone = String(reg.Phone).replace(/\D/g, "").slice(-9);
-          targetChatId = usersMap[cleanPhone];
-        }
+        const phone = reg ? (reg.Phone || reg.phone) : (ledgerMap[cn] && ledgerMap[cn].p);
+        if (phone) targetChatId = tgFirstChat(usersMap, phone) || null;
       }
 
       if (targetChatId && token) {
@@ -2541,13 +2761,14 @@ async function handleAdminRoute(request, env, url, subPath, qsParams, ctx) {
         }
 
         try {
-          await sendTelegram(token, "sendMessage", {
+          const tgRes = await sendTelegram(token, "sendMessage", {
             chat_id: targetChatId,
             text: msg,
             parse_mode: "HTML",
             reply_markup: getReplyKeyboard()
           });
-          sentCount++;
+          if (tgRes && tgRes.ok) sentCount++;
+          else console.error("Result notification refused for candidate " + cn, tgRes && tgRes.description);
         } catch (err) {
           console.error("Failed to send result notification to candidate " + cn, err);
         }
@@ -2967,8 +3188,8 @@ async function computeBotStats(db) {
   };
 }
 
-function generateUniqueCandidateNumber(existingRows) {
-  var existingSet = new Set();
+function generateUniqueCandidateNumber(existingRows, reserved) {
+  var existingSet = new Set(reserved && typeof reserved === "object" ? Object.keys(reserved) : []);
   for (var i = 0; i < existingRows.length; i++) {
     var val = existingRows[i].CandidateNumber || existingRows[i].candidatenumber;
     if (val) existingSet.add(String(val));
@@ -2986,12 +3207,12 @@ function generateUniqueCandidateNumber(existingRows) {
   return String(Math.floor(base + Math.random() * span));
 }
 
-function backfillCandidateNumbers(rows) {
+function backfillCandidateNumbers(rows, reserved) {
   var changed = false;
   for (var i = 0; i < rows.length; i++) {
     var r = rows[i];
     if (!r.CandidateNumber && !r.candidatenumber) {
-      r.CandidateNumber = generateUniqueCandidateNumber(rows);
+      r.CandidateNumber = generateUniqueCandidateNumber(rows, reserved);
       changed = true;
     }
   }
@@ -3147,9 +3368,18 @@ async function releaseOverbookedSlot(db, cn) {
   const winner = holders.slice(0, cap).some((r) => String(r.CandidateNumber || "").trim() === String(cn));
   if (winner) return false;
   const kept = rows.filter((r) => String(r.CandidateNumber || r.candidatenumber || "").trim() !== String(cn));
+  // The sheet follows through the KV mirror. (This used to call bgSync(), which
+  // does not exist in this scope: the ReferenceError was swallowed by the
+  // caller, so the losing candidate was removed but still told "registered".)
   await db.put("Registrations", JSON.stringify(kept));
-  bgSync();
   return true;
+}
+
+function withoutLinkToken(reg) {
+  if (!reg || typeof reg !== "object" || reg.LinkToken === undefined) return reg;
+  const copy = Object.assign({}, reg);
+  delete copy.LinkToken;
+  return copy;
 }
 
 function correctRegistration(reg) {
@@ -3167,23 +3397,63 @@ function correctRegistration(reg) {
 }
 
 async function clearGasSheet(env, sheetName) {
-  const targetUrl = env.GAS_URL || APP_SCRIPT_URL;
-  if (!targetUrl || targetUrl.includes("PASTE_YOUR_WEB")) return;
-  try {
-    await fetch(targetUrl, {
-      method: "POST",
-      body: JSON.stringify({
-        method: "DELETE",
-        sheet: sheetName,
-        path: GAS_ROUTE_CLEAR,
-        query: { sheet: sheetName },
-        body: null
-      }),
-      headers: { "Content-Type": "text/plain" },
-    });
-  } catch (e) {
-    console.error("Failed to clear Google Sheet: " + sheetName, e);
+  const r = await gasCall(env, {
+    method: "DELETE",
+    sheet: sheetName,
+    path: GAS_ROUTE_CLEAR,
+    query: { sheet: sheetName },
+    body: null,
+  });
+  if (!r.ok) console.error("Failed to clear Google Sheet: " + sheetName, r.error);
+}
+
+// ------------------------------------------------------------
+// TEST-CYCLE CLEANUP
+// Shared by the hourly cron (N days after the test) and by the Settings save
+// (admin sets a new test date after the old test day is over). Registrations,
+// seats and the current Telegram links are cleared; the Registrations sheet
+// empties itself through the KV mirror. Kept for later: candidate number ->
+// phone/name (results lookups and unique numbers) and phone -> Telegram chats
+// (results can still be delivered). Results are never touched.
+// ------------------------------------------------------------
+function testAnchor(settings) {
+  return String((settings && (settings.test_date || settings.regular_arrival_at)) || "").trim();
+}
+
+// True once the whole test day (Tashkent time) is over, not merely the start time.
+function testDayIsOver(anchorStr, nowMs) {
+  const t = Date.parse(anchorStr);
+  if (!Number.isFinite(t)) return false;
+  const local = new Date(t + UZT_OFFSET_MS);
+  const nextMidnightLocal = Date.UTC(local.getUTCFullYear(), local.getUTCMonth(), local.getUTCDate() + 1);
+  return (nowMs || Date.now()) >= nextMidnightLocal - UZT_OFFSET_MS;
+}
+
+async function cleanupTestCycle(env, anchorStr) {
+  const db = env.MOCK_DB;
+  let regs = (await db.get("Registrations", "json")) || [];
+  if (!Array.isArray(regs)) regs = [];
+
+  const ledger = (await db.get("CandidateLedger", "json")) || {};
+  for (const r of regs) {
+    const cn = String((r && (r.CandidateNumber || r.candidatenumber)) || "").trim();
+    if (!cn) continue;
+    ledger[cn] = {
+      p: normPhone9(r.Phone || r.phone),
+      n: String(r.Name || r.name || "").slice(0, 120),
+      d: anchorStr,
+    };
   }
+  await db.put("CandidateLedger", JSON.stringify(ledger));
+
+  const users = (await db.get("TelegramUsers", "json")) || {};
+  const directory = mergeTgMaps((await db.get("TelegramDirectory", "json")) || {}, users);
+  await db.put("TelegramDirectory", JSON.stringify(directory));
+
+  await db.put("Registrations", JSON.stringify([]));
+  await db.put("TelegramUsers", JSON.stringify({}));
+  await db.put("Seats", JSON.stringify({}));
+  return regs.length;
 }
 
 // ============================================================
@@ -3303,6 +3573,10 @@ async function maybeSendPaymentReminder(env) {
   await db.put("Settings", JSON.stringify(settings));
 }
 
+// How late a scheduled reminder may still go out (missed cron tick, or a test
+// date set closer than the reminder's lead time).
+const REMINDER_CATCHUP_MS = 6 * 3600_000;
+
 async function handleScheduled(env, ctx) {
   var db = env.MOCK_DB;
   var token = env.BOT_TOKEN;
@@ -3339,6 +3613,17 @@ async function handleScheduled(env, ctx) {
     } catch (pmErr) {
       console.warn("Payment reminder skipped:", pmErr);
     }
+    // Re-read: the payment reminder saved its own "sent" mark, and writing the
+    // copy read above would erase it (the reminder then went out again).
+    settings = (await db.get("Settings", "json")) || {};
+
+    // Self-heal the Registrations sheet once an hour in case a sync was lost.
+    try {
+      var mirrorRows = (await db.get("Registrations", "json")) || [];
+      await syncRegistrationsMirror(env, Array.isArray(mirrorRows) ? mirrorRows : []);
+    } catch (mErr) {
+      console.warn("Hourly sheet mirror skipped:", mErr);
+    }
 
     // In Regular mode, fall back to regular_arrival_at as the anchor so admin
     // doesn't have to set two separate dates. test_date still wins when set.
@@ -3367,20 +3652,16 @@ async function handleScheduled(env, ctx) {
       (nowUZT.getUTCFullYear() === clearDateUZT.getUTCFullYear() && nowUZT.getUTCMonth() === clearDateUZT.getUTCMonth() && nowUZT.getUTCDate() >= clearDateUZT.getUTCDate());
 
     if (isClearDayOrAfter && settings.cleaned_up !== actualTestDateStr) {
-      await db.put("Registrations", JSON.stringify([]));
-      await db.put("TelegramUsers", JSON.stringify({}));
-      await db.put("Seats", JSON.stringify({}));
-      settings.cleaned_up = actualTestDateStr;
-      settings.bot_schedule_fired = "{}"; // reset so next test_date can fire schedules
-      await db.put("Settings", JSON.stringify(settings));
-      
-      // Wipe Google Sheets Registrations sheet too!
-      await clearGasSheet(env, "Registrations");
+      var clearedCount = await cleanupTestCycle(env, actualTestDateStr);
+      var freshS = (await db.get("Settings", "json")) || {};
+      freshS.cleaned_up = actualTestDateStr;
+      freshS.bot_schedule_fired = "{}"; // reset so next test_date can fire schedules
+      await db.put("Settings", JSON.stringify(freshS));
 
       try {
         await sendTelegram(token, "sendMessage", {
           chat_id: ADMIN_TELEGRAM_ID,
-          text: "🧹 <b>Database & Sheets Auto-Cleaned</b>\n\nThe test day has passed! All registered students, Google Sheets rows, and Telegram links have been wiped to prepare for your next test.",
+          text: "🧹 <b>Database & Sheets Auto-Cleaned</b>\n\nThe test day has passed. " + clearedCount + " registration(s) and the Registrations sheet were cleared for your next test. Candidates can still get their results from the bot.",
           parse_mode: "HTML"
         });
       } catch (e) {}
@@ -3413,15 +3694,21 @@ async function handleScheduled(env, ctx) {
       if (!entry.active) continue;
       if (firedLedger[actualTestDateStr][entry.id]) continue;
       var fireMs = testDate.getTime() - Number(entry.hoursBeforeTest || 0) * 3600_000;
-      // Fire if we're within the past hour of fireAt (window = [fireAt, fireAt + 1h)).
+      // Fire once the time is reached. A late run (a cron tick that failed, or
+      // a test date set less than hoursBeforeTest away) still sends, up to
+      // REMINDER_CATCHUP_MS late and never after the test has started.
       var dt = now.getTime() - fireMs;
-      if (dt < 0 || dt >= 3600_000) continue;
+      if (dt < 0 || dt >= REMINDER_CATCHUP_MS) continue;
+      if (now.getTime() >= testDate.getTime()) continue;
 
       var result = await sendAllReminders(db, token);
       firedLedger[actualTestDateStr][entry.id] = true;
-      settings.bot_schedule_fired = JSON.stringify(firedLedger);
-      settings.reminder_sent = nowUZT.toISOString().slice(0, 10); // legacy field — keep for /stats
-      await db.put("Settings", JSON.stringify(settings));
+      // Write onto a fresh copy so admin edits made while sending are kept.
+      var freshSettings = (await db.get("Settings", "json")) || {};
+      freshSettings.bot_schedule_fired = JSON.stringify(firedLedger);
+      freshSettings.reminder_sent = nowUZT.toISOString().slice(0, 10); // legacy field — keep for /stats
+      await db.put("Settings", JSON.stringify(freshSettings));
+      settings = freshSettings;
       fired = true;
 
       try {
@@ -3551,31 +3838,7 @@ async function handleChangeSpeakingSlot(request, env, parsedBody, ctx) {
   }
   await db.put("Seats", JSON.stringify(seatsObj));
 
-  // Sync to Google Sheets in background via in-place PATCH (updates student's existing row in Sheets)
-  if (ctx && ctx.waitUntil) {
-    ctx.waitUntil(
-      (async () => {
-        try {
-          const targetUrl = env.GAS_URL || APP_SCRIPT_URL;
-          if (targetUrl && !targetUrl.includes("PASTE_YOUR_WEB")) {
-            const regPhone = String(reg.Phone || reg.phone || "").replace(/\D/g, "").slice(-9);
-            await fetch(targetUrl, {
-              method: "POST", // Apps Script proxy endpoint receives POST with payload method "PATCH"
-              body: JSON.stringify({
-                method: "PATCH",
-                sheet: "Registrations",
-                path: GAS_ROUTE_PHONE(regPhone),
-                body: {
-                  SpeakingTime: formattedNewTime
-                }
-              }),
-              headers: { "Content-Type": "text/plain" },
-            });
-          }
-        } catch (e) {}
-      })()
-    );
-  }
+  // The Registrations sheet follows through the KV mirror.
 
   return new Response(
     JSON.stringify({ ok: true, speakingTime: newTime }),

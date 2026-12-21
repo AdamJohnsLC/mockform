@@ -1,10 +1,10 @@
 # Deploy
 
 Host: Cloudflare Workers. `wrangler.toml` sets `main = "worker.js"`, KV binding `MOCK_DB`,
-and `[assets] directory = "./"` (every repo file is served as a static asset).
+and `[assets] directory = "./public"` (only public/ is served; see DEPLOY-SECURITY-UPDATE.md).
 
 ## Verify (no test framework in the repo)
-1. `node --check worker.js && node --check app.js`
+1. `node --check worker.js && node --check public/app.js && node --test tests/qa.test.mjs`
 2. `npx wrangler deploy --dry-run --outdir /tmp/wbuild` — bundles the Worker and reads assets.
 3. Run `npx wrangler dev --port 8787 --ip 127.0.0.1 --local` and smoke test:
    `/` , `/style.css`, `/app.js`, `/combination` return 200; `/api?sheet=Settings` 200;

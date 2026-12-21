@@ -1,0 +1,5 @@
+# Local wrangler dev state (holds copies of real KV data: never commit)
+.wrangler/
+node_modules/
+# Apps Script sources are pasted into script.google.com, not deployed from here
+appscripts*.txt

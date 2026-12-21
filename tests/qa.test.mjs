@@ -16,7 +16,9 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const ADMIN_HASH = "4e00966f7d1e666e33b9f63bfad60646e023890a664d10a2e9df11331c46d976";
+// Test-only admin hash, handed to the Worker as the ADMIN_PASSWORD_HASH secret.
+const ADMIN_HASH = "a".repeat(64);
+const TEST_GAS_SECRET = "unit-test-gas-secret";
 const ADMIN_TELEGRAM_ID = 85075658;
 const TEST_BOT_TOKEN = "unit-test-placeholder";
 
@@ -107,6 +109,8 @@ function makeEnv(seed = {}) {
   return {
     MOCK_DB: kv,
     BOT_TOKEN: TEST_BOT_TOKEN,
+    ADMIN_PASSWORD_HASH: ADMIN_HASH,
+    GAS_SECRET: TEST_GAS_SECRET,
     __pending: pending,
     __ctx: ctx,
     async drain() {
@@ -621,10 +625,310 @@ test("an expired hold cannot be confirmed from the bot", async () => {
 });
 
 test("registration cards are operable by keyboard, not mouse only", async () => {
-  const src = await readFile(path.join(HERE, "..", "app.js"), "utf8");
+  const src = await readFile(path.join(HERE, "..", "public", "app.js"), "utf8");
   assert.match(src, /function makeCardsAccessible\(\)/, "card a11y helper exists");
   assert.match(src, /el\.innerHTML = [\s\S]{0,200}?makeCardsAccessible\(\);/, "render() applies it to every step");
   assert.match(src, /setAttribute\("role", isRadio \? "radio" : "button"\)/, "cards get button/radio roles");
   assert.match(src, /setAttribute\("tabindex", blocked \? "-1" : "0"\)/, "selectable cards are tab stops");
   assert.match(src, /addEventListener\("keydown"/, "Enter/Space activate the focused card");
+});
+
+// ===========================================================================
+// Security: secrets, closed pass-through
+// ===========================================================================
+function gasCalls() {
+  return outbound
+    .filter((c) => c.url.includes("script.google.com"))
+    .map((c) => { try { return JSON.parse(c.body || "{}"); } catch (e) { return {}; } });
+}
+
+test("admin access is refused when no admin secret is configured", async () => {
+  const env = makeEnv({ Settings: settingsSeed() });
+  delete env.ADMIN_PASSWORD_HASH;
+  reset();
+  const res = await call(env, { path: "/api/admin/bot-stats", headers: { "X-Admin-Hash": ADMIN_HASH } });
+  assert.equal(res.status, 403);
+});
+
+test("the old hard-coded admin hash no longer works", async () => {
+  const env = makeEnv({ Settings: settingsSeed() });
+  reset();
+  const leaked = "4e00966f7d1e666e33b9f63bfad60646e023890a664d10a2e9df11331c46d976";
+  const res = await call(env, { path: "/api/admin/bot-stats", headers: { "X-Admin-Hash": leaked } });
+  assert.equal(res.status, 403);
+});
+
+test("requests without a known sheet are refused, not passed to Apps Script", async () => {
+  const env = makeEnv({ Settings: settingsSeed() });
+  reset();
+  for (const req of [
+    { path: "/api/search" },
+    { method: "DELETE", path: "/api/Phone/998901234567" },
+    { method: "POST", path: "/api", body: { data: { Name: "x" } } },
+    { path: "/api/search", query: "sheet=Teachers" },
+  ]) {
+    const res = await call(env, req);
+    assert.equal(res.status, 400, JSON.stringify(req));
+  }
+  assert.equal(gasCalls().length, 0, "nothing reached Apps Script");
+});
+
+test("every Apps Script call carries the shared secret", async () => {
+  const env = makeEnv({ Settings: settingsSeed(), Registrations: [] });
+  reset();
+  await call(env, { method: "POST", query: "sheet=Registrations", body: { data: candidate({ phone: "901212121" }) } });
+  const calls = gasCalls();
+  assert.ok(calls.length > 0);
+  for (const c of calls) assert.equal(c.secret, TEST_GAS_SECRET);
+});
+
+// ===========================================================================
+// Registrations sheet mirror
+// ===========================================================================
+test("a registration mirrors the whole sheet with the phone as text", async () => {
+  const env = makeEnv({ Settings: settingsSeed(), Registrations: [] });
+  reset();
+  const res = await call(env, { method: "POST", query: "sheet=Registrations", body: { data: candidate({ name: "Ali V", phone: "901234500" }) } });
+  assert.equal(res.status, 201);
+  const mirrors = gasCalls().filter((c) => c.method === "REPLACE" && c.sheet === "Registrations");
+  assert.ok(mirrors.length >= 1, "sheet mirror sent");
+  const m = mirrors[mirrors.length - 1].body;
+  const phoneCol = m.headers.indexOf("Phone");
+  assert.ok(phoneCol >= 0);
+  assert.equal(m.rows.length, 1);
+  assert.equal(m.rows[0][phoneCol], "+998 90 123 45 00");
+  assert.ok(m.textColumns.includes("Phone"));
+  assert.ok(!m.headers.includes("PhoneText") && !m.headers.includes("speakingtime"));
+  assert.equal(m.rows[0][m.headers.indexOf("Confirmed")], "Pending");
+});
+
+test("deleting a registration updates the sheet mirror", async () => {
+  const env = makeEnv({
+    Settings: settingsSeed(),
+    Registrations: [{ ...candidate({ name: "Del Me", phone: "901000222" }), CandidateNumber: "333333", Confirmed: true }],
+  });
+  reset();
+  const res = await call(env, {
+    method: "DELETE", path: "/api/Phone/998901000222", query: "sheet=Registrations",
+    headers: { "X-Candidate-Name": "Del Me" },
+  });
+  assert.equal(res.status, 200);
+  const mirrors = gasCalls().filter((c) => c.method === "REPLACE");
+  assert.equal(mirrors[mirrors.length - 1].body.rows.length, 0);
+});
+
+// ===========================================================================
+// Results from the test pages
+// ===========================================================================
+test("test pages can submit band scores without the admin password", async () => {
+  const env = makeEnv(seeded());
+  reset();
+  const res = await call(env, {
+    method: "POST", path: "/api/results/submit",
+    body: { CandidateNumber: "111111", Name: "Alice A", Listening: "6,5", Reading: "7", TestID: "Test_9" },
+  });
+  assert.equal(res.status, 200, res.text);
+  assert.equal(res.json.verified, true);
+  const list = await env.MOCK_DB.get("Results", "json");
+  const row = list.find((r) => r.TestID === "Test_9");
+  assert.equal(row.Listening, "6,5");
+  assert.equal(row.Reading, "7,0");
+  const up = gasCalls().find((c) => c.method === "UPSERT" && c.sheet === "Results");
+  assert.ok(up, "results sheet upsert sent");
+  assert.deepEqual(up.body.match, ["CandidateNumber", "TestID"]);
+  assert.equal(up.body.data.Writing, undefined, "teacher columns are not overwritten");
+});
+
+test("submitting the same test twice updates one result instead of adding another", async () => {
+  const env = makeEnv(seeded());
+  reset();
+  const body = { CandidateNumber: "111111", Listening: "5", Reading: "5", TestID: "Test_10" };
+  await call(env, { method: "POST", path: "/api/results/submit", body });
+  const again = await call(env, { method: "POST", path: "/api/results/submit", body: { ...body, Listening: "6" } });
+  assert.equal(again.json.updated, true);
+  const list = (await env.MOCK_DB.get("Results", "json")).filter((r) => r.TestID === "Test_10");
+  assert.equal(list.length, 1);
+  assert.equal(list[0].Listening, "6,0");
+});
+
+test("results submit rejects bad candidate numbers and impossible bands", async () => {
+  const env = makeEnv(seeded());
+  reset();
+  assert.equal((await call(env, { method: "POST", path: "/api/results/submit", body: { CandidateNumber: "12", Listening: "5", Reading: "5" } })).status, 400);
+  assert.equal((await call(env, { method: "POST", path: "/api/results/submit", body: { CandidateNumber: "111111", Listening: "9.7", Reading: "5" } })).status, 400);
+  const unknown = await call(env, { method: "POST", path: "/api/results/submit", body: { CandidateNumber: "999999", Listening: "5", Reading: "5" } });
+  assert.equal(unknown.status, 200);
+  assert.equal(unknown.json.verified, false, "stored but flagged");
+});
+
+// ===========================================================================
+// Test-cycle cleanup
+// ===========================================================================
+function pastTestSeed(extra = {}) {
+  const oldDate = new Date(Date.now() - 3 * 24 * 3600 * 1000).toISOString();
+  return {
+    Settings: settingsSeed({ test_date: oldDate, cleanup_delay_days: "30", ...extra }),
+    Registrations: [{ ...candidate({ name: "Old Student", phone: "901234567" }), CandidateNumber: "111111", Confirmed: true }],
+    Results: [{ CandidateNumber: "111111", Name: "Old Student", Listening: "7,0", Reading: "7,5", Writing: "6,5", Speaking: "7,0", Overall: "7.0" }],
+    TelegramUsers: { 901234567: [808] },
+    Seats: { s1: 3 },
+  };
+}
+
+test("setting a new test date after the old test day clears the old data", async () => {
+  const env = makeEnv(pastTestSeed());
+  reset();
+  const newDate = new Date(Date.now() + 10 * 24 * 3600 * 1000).toISOString();
+  const res = await call(env, {
+    method: "PATCH", path: "/api/Key/test_date", query: "sheet=Settings",
+    headers: { "X-Admin-Hash": ADMIN_HASH }, body: { Value: newDate },
+  });
+  assert.equal(res.status, 200, res.text);
+  assert.equal(res.json.clearedOldTest, 1);
+  assert.deepEqual(await env.MOCK_DB.get("Registrations", "json"), []);
+  assert.deepEqual(await env.MOCK_DB.get("Seats", "json"), {});
+  const settings = await env.MOCK_DB.get("Settings", "json");
+  assert.equal(settings.test_date, newDate);
+  const mirrors = gasCalls().filter((c) => c.method === "REPLACE");
+  assert.equal(mirrors[mirrors.length - 1].body.rows.length, 0, "Registrations sheet emptied");
+  const ledger = await env.MOCK_DB.get("CandidateLedger", "json");
+  assert.equal(ledger["111111"].p, "901234567");
+  assert.ok((await env.MOCK_DB.get("Results", "json")).length === 1, "results kept");
+});
+
+test("changing the date before the old test day is over keeps registrations", async () => {
+  const soon = new Date(Date.now() + 24 * 3600 * 1000).toISOString();
+  const env = makeEnv({ ...pastTestSeed(), Settings: settingsSeed({ test_date: soon }) });
+  reset();
+  const later = new Date(Date.now() + 5 * 24 * 3600 * 1000).toISOString();
+  const res = await call(env, {
+    method: "PATCH", path: "/api/Key/test_date", query: "sheet=Settings",
+    headers: { "X-Admin-Hash": ADMIN_HASH }, body: { Value: later },
+  });
+  assert.equal(res.json.clearedOldTest, 0);
+  assert.equal((await env.MOCK_DB.get("Registrations", "json")).length, 1);
+});
+
+test("results can still be unlocked from the bot after the cleanup", async () => {
+  const env = makeEnv(pastTestSeed());
+  reset();
+  await call(env, {
+    method: "PATCH", path: "/api/Key/test_date", query: "sheet=Settings",
+    headers: { "X-Admin-Hash": ADMIN_HASH }, body: { Value: new Date(Date.now() + 9 * 864e5).toISOString() },
+  });
+  await botSays(env, 909, "111111");
+  const msgs = await botSays(env, 909, "901234567");
+  assert.match(msgs.join("\n"), /Identity verified/i);
+  assert.match(msgs.join("\n"), /Overall Band Score/);
+});
+
+test("candidate numbers from earlier tests are never issued again", async () => {
+  // The generator's first pick is a number used in an earlier test (ledger);
+  // it must skip it and take the next pick.
+  const env = makeEnv({ Settings: settingsSeed(), Registrations: [], CandidateLedger: { 555555: { p: "901000000", n: "Old", d: "x" } } });
+  reset();
+  const picks = [(555555 - 100000 + 0.5) / 900000, (444444 - 100000 + 0.5) / 900000];
+  const realRandom = Math.random;
+  Math.random = () => (picks.length ? picks.shift() : realRandom());
+  try {
+    const res = await call(env, { method: "POST", query: "sheet=Registrations", body: { data: candidate({ phone: "901999000" }) } });
+    assert.equal(res.json.candidateNumber, "444444");
+  } finally {
+    Math.random = realRandom;
+  }
+});
+
+// ===========================================================================
+// Reminders
+// ===========================================================================
+test("a reminder whose hour was missed still goes out (once) on the next run", async () => {
+  // Default schedule fires 9h before; the test is 6h away, so it is 3h late.
+  const testDate = new Date(Date.now() + 6 * 3600 * 1000).toISOString();
+  const env = makeEnv({
+    Settings: settingsSeed({ test_date: testDate }),
+    Registrations: [{ ...candidate({ name: "Late Larry", phone: "901234567" }), CandidateNumber: "111111", Confirmed: true }],
+    TelegramUsers: { 901234567: [606] },
+  });
+  reset();
+  await worker.scheduled({ scheduledTime: Date.now() }, env, env.__ctx);
+  await env.drain();
+  assert.equal(messagesTo(606).length, 1, "late reminder sent");
+  reset();
+  await worker.scheduled({ scheduledTime: Date.now() }, env, env.__ctx);
+  await env.drain();
+  assert.equal(messagesTo(606).length, 0, "not sent twice");
+});
+
+test("the payment reminder is not repeated when a scheduled reminder fires the same hour", async () => {
+  const testDate = new Date(Date.now() + 8 * 3600 * 1000).toISOString();
+  const env = makeEnv({
+    Settings: settingsSeed({
+      test_date: testDate,
+      payment_reminder: JSON.stringify({ enabled: true, hoursBefore: 24, text: "PAY-TOKEN" }),
+    }),
+    Registrations: [{ ...candidate({ name: "Pat P", phone: "901234567" }), CandidateNumber: "111111", Confirmed: true }],
+    TelegramUsers: { 901234567: [707] },
+  });
+  reset();
+  await worker.scheduled({ scheduledTime: Date.now() }, env, env.__ctx);
+  await env.drain();
+  assert.equal(messagesTo(707).filter((m) => /PAY-TOKEN/.test(m)).length, 1);
+  reset();
+  await worker.scheduled({ scheduledTime: Date.now() }, env, env.__ctx);
+  await env.drain();
+  assert.equal(messagesTo(707).filter((m) => /PAY-TOKEN/.test(m)).length, 0, "payment reminder must not repeat");
+});
+
+// ===========================================================================
+// Telegram linking needs the private code
+// ===========================================================================
+test("the private link code confirms the registration and links the chat", async () => {
+  const env = makeEnv({ Settings: settingsSeed(), Registrations: [] });
+  reset();
+  const res = await call(env, { method: "POST", query: "sheet=Registrations", body: { data: candidate({ name: "Tok En", phone: "901313131" }) } });
+  assert.match(res.json.linkToken, /^k[A-Za-z0-9]{20}$/);
+  await botSays(env, 4242, "/start " + res.json.linkToken);
+  const rows = await env.MOCK_DB.get("Registrations", "json");
+  assert.equal(rows[0].Confirmed, true);
+  const users = await env.MOCK_DB.get("TelegramUsers", "json");
+  assert.deepEqual(users["901313131"], [4242]);
+});
+
+test("a phone or candidate-number link cannot take over a confirmed registration", async () => {
+  const env = makeEnv({
+    Settings: settingsSeed(),
+    Registrations: [{ ...candidate({ name: "Vic Tim", phone: "901414141" }), CandidateNumber: "414141", Confirmed: true, LinkToken: "k" + "A".repeat(20) }],
+    TelegramUsers: { 901414141: [1111] },
+  });
+  await botSays(env, 6666, "/start 998901414141");
+  await botSays(env, 6666, "/start 414141");
+  const users = await env.MOCK_DB.get("TelegramUsers", "json");
+  assert.deepEqual(users["901414141"], [1111], "attacker chat not linked");
+  const results = await botSays(env, 6666, "/results");
+  assert.doesNotMatch(results.join("\n"), /Overall Band Score/);
+});
+
+test("link codes are never returned by roster reads", async () => {
+  const env = makeEnv({
+    Settings: settingsSeed(),
+    Registrations: [{ ...candidate({ name: "Hid Den", phone: "901515151" }), CandidateNumber: "515151", LinkToken: "k" + "B".repeat(20) }],
+  });
+  reset();
+  const scoped = await call(env, { path: "/api/search", query: "sheet=Registrations&Phone=901515151" });
+  assert.equal(scoped.json[0].LinkToken, undefined);
+  const all = await call(env, { query: "sheet=Registrations", headers: { "X-Admin-Hash": ADMIN_HASH } });
+  assert.equal(all.json[0].LinkToken, undefined);
+});
+
+test("with a webhook secret set, forged bot updates are refused", async () => {
+  const env = makeEnv(seeded());
+  env.TELEGRAM_WEBHOOK_SECRET = "hook-secret";
+  reset();
+  const forged = await worker.fetch(new Request("https://app.test/bot", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(botUpdate(ADMIN_TELEGRAM_ID, "/send_now")),
+  }), env, env.__ctx);
+  await env.drain();
+  assert.equal(forged.status, 403);
+  assert.equal(telegramCalls().length, 0);
 });

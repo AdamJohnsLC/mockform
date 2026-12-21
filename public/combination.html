@@ -1125,14 +1125,17 @@
                 // Auto-sync band scores to Cloudflare Worker & Google Sheets "Results" sheet (max 4s wait)
                 try {
                     const WORKER_URL = 'https://mockform.gretogg77.workers.dev';
+                    // /api/results/submit is the public results endpoint. The old
+                    // target (/api?sheet=Results) needs the admin password, so
+                    // every score sent from a test PC was refused (403).
                     const apiEndpoint = (window.location.origin === WORKER_URL)
-                        ? '/api?sheet=Results'
-                        : `${WORKER_URL}/api?sheet=Results`;
+                        ? '/api/results/submit'
+                        : `${WORKER_URL}/api/results/submit`;
 
                     const workerController = new AbortController();
                     const workerTimeout = setTimeout(() => workerController.abort(), 4000);
 
-                    await fetch(apiEndpoint, {
+                    const workerRes = await fetch(apiEndpoint, {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify({
@@ -1140,14 +1143,14 @@
                             Name: `${data.user.first} ${data.user.last}`.trim(),
                             Listening: formatCommaScore(lBand),
                             Reading: formatCommaScore(rBand),
-                            Writing: '-',
-                            Speaking: '-',
-                            Overall: '-',
                             TestID: folderName,
                             Timestamp: new Date().toLocaleString()
                         }),
                         signal: workerController.signal
                     }).finally(() => clearTimeout(workerTimeout));
+                    if (!workerRes.ok) {
+                        console.warn('Results sheet refused the scores:', workerRes.status, await workerRes.text().catch(() => ''));
+                    }
                 } catch (apiErr) {
                     console.warn('Sync to Cloudflare Worker sheet skipped/timed out:', apiErr);
                 }
