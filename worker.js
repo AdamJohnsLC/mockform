@@ -1612,6 +1612,8 @@ async function botWelcome(db, token, chatId, env) {
   var texts = await loadBotTexts(db);
   await sendTelegram(token, "sendMessage", { chat_id: chatId, text: texts.bot_text_welcome, parse_mode: "HTML", reply_markup: getReplyKeyboard() });
   var settings = await readSettings(db);
+  // Somebody with a seat sees it, not an offer to book one.
+  if ((await seatsOfChat(db, chatId)).length) return botStatus(db, token, chatId, env);
   if (!registrationClosed(settings)) await botRegister(db, token, chatId, env);
 }
 
@@ -2293,15 +2295,25 @@ async function appButton(env, text, query) {
   return origin ? { text, web_app: { url: origin + "/mini" + (query || "") } } : null;
 }
 
+async function seatsOfChat(db, chatId) {
+  const users = (await db.get("TelegramUsers", "json")) || {};
+  return regsOfChat(await readRegistrations(db), chatId, await tgRecord(db, chatId), users);
+}
+
 async function botRegister(db, token, chatId, env) {
   const settings = await readSettings(db);
   const closed = registrationClosed(settings);
   const button = await appButton(env, closed ? "Open" : "📝 Open registration");
   const label = testDateLabel(settings);
+  const seats = closed ? [] : await seatsOfChat(db, chatId);
   await sendTelegram(token, "sendMessage", {
     chat_id: chatId,
     text: closed
       ? "Registration for this test is closed. You can still see your place and results."
+      : seats.length
+      ? "✅ <b>You already have a seat</b>\n" + (label ? "📅 " + escHtml(label) + "\n" : "") + "\n" +
+        seats.map((r) => "👤 " + escHtml(r.Name || r.name || "Student") + ", candidate number <code>" + escHtml(cnOf(r)) + "</code>").join("\n") +
+        "\n\nOpen registration to change the time or to register another person."
       : "📝 <b>Mock test registration</b>\n" + (label ? "📅 " + escHtml(label) + "\n" : "") +
         "\nChoose your session and speaking time, check the details, and your seat is confirmed straight away.",
     parse_mode: "HTML",

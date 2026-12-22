@@ -272,6 +272,18 @@ test("a booking made in Telegram is confirmed at once and opens its own results"
   assert.equal((await mini(env, 11, "state")).json.results[0].overall, "7,0");
 });
 
+test("somebody who already has a seat sees it on /start and Register; others are offered one", async () => {
+  const env = makeEnv({ Settings: settings(), Registrations: [row("111111", "Ali V", "901234567", { TgChats: [11] })] });
+  const start = await says(env, 11, "/start");
+  assert.match(start, /Your registration/);
+  assert.match(start, /111111/);
+  assert.doesNotMatch(start, /Mock test registration/);
+  assert.match(await says(env, 11, "📝 Register"), /already have a seat[\s\S]*111111/);
+  const stranger = await says(env, 66, "/start");
+  assert.match(stranger, /Mock test registration/);
+  assert.doesNotMatch(stranger, /111111|Your registration/);
+});
+
 test("the app refuses bad names, phones, times and full seats, and books nothing", async () => {
   const env = makeEnv({ Settings: settings(), Registrations: [row("222222", "Bob B", "902345678")] });
   const tryIt = async (o) => (await mini(env, 11, "register", { ...good, ...o })).json.error;
