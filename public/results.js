@@ -51,9 +51,13 @@
       return d;
     } catch (e) { return { error: "OFFLINE" }; }
   }
+  // Back and Forward (keys, buttons, a phone's swipe): the screen on view says what they do.
+  var onMove = null;
+  addEventListener("popstate", function () { if (onMove) onMove(history.state || {}); });
+
   // Every screen gets a number: an answer meant for an earlier one is ignored.
   function show(state, head) {
-    view++; clearTimeout(timer);
+    view++; clearTimeout(timer); onMove = null;
     document.body.style.setProperty("--head", head + "px");
     page.dataset.state = state; page.replaceChildren(); nav.replaceChildren();
     return view;
@@ -152,9 +156,11 @@
   function printButton() { return el("button", { class: "btn quiet", type: "button", onclick: function () { print(); } }, "Print or save as PDF"); }
 
   function mine(who, first) {
-    var me = show("mine", 280), now = null, last = "", chosen = "";
+    var me = show("mine", 280), now = null, last = "", chosen = (history.state || {}).test || "", seen = null;
+    onMove = function (at) { chosen = at.test || ""; now = null; if (seen) draw(seen); scrollTo(0, 0); };
     links(el("button", { type: "button", onclick: function () { keep.set("results_who", ""); if (who.attempt) window.close(); find(); } }, who.attempt ? "Close" : "Look up another number"));
     function draw(d) {
+      seen = d;
       var list = d.results, sig = JSON.stringify(list) + chosen;
       if (sig === last) return;
       last = sig;
@@ -174,7 +180,7 @@
       SKILLS.concat("overall").forEach(function (s) { head.append(el("th", { scope: "col" }, NAMES[s])); });
       rest.forEach(function (x) {
         body.append(line(x, x.test, day(x.at), function () {
-          chosen = key(x); now = null; draw(d);
+          chosen = key(x); now = null; history.pushState({ test: chosen }, ""); draw(d);
           scrollTo({ top: 0, behavior: still ? "auto" : "smooth" }); page.focus({ preventScroll: true });
         }));
       });
@@ -235,7 +241,7 @@
       for (var h in heads) { if (h === sort) heads[h].setAttribute("aria-sort", down ? "descending" : "ascending"); else heads[h].removeAttribute("aria-sort"); }
       [].forEach.call(box.children, function (b) { b.setAttribute("aria-pressed", String(b.dataset.w === when)); });
       facts.replaceChildren(facts.firstChild, fact(taking, "taking a test now"), fact(span.length - taking, { today: "finished today", week: "finished in 7 days", all: "finished in all" }[when]), fact(mean("listening", span), "average Listening"), fact(mean("reading", span), "average Reading"));
-      body.replaceChildren.apply(body, list.map(function (r) { return line(r, r.name || "Not registered", "No. " + r.cn, function () { open(r); }, true, live ? prev[key(r)] || {} : null); }));
+      body.replaceChildren.apply(body, list.map(function (r) { return line(r, r.name || "Not registered", "No. " + r.cn, function () { history.pushState({ sheet: key(r) }, ""); open(r); }, true, live ? prev[key(r)] || {} : null); }));
       empty.hidden = !!list.length;
       empty.textContent = q ? "Nobody matches “" + search.value.trim() + "”." : when === "today" ? "No results today yet. They appear here by themselves." : "No results yet.";
     }
@@ -244,7 +250,10 @@
       sheet.replaceChildren(result(r.name || "Not registered", r, was), el("div", { class: "under" }, el("p"), printButton(), el("button", { class: "btn", type: "button", onclick: function () { sheet.close(); } }, "Close")));
       if (!sheet.open) sheet.showModal();
     }
-    sheet.onclose = function () { opened = ""; };
+    function reopen(at) { (all || []).forEach(function (r) { if (key(r) === at.sheet) open(r); }); }
+    onMove = function (at) { if (at.sheet) reopen(at); else if (sheet.open) sheet.close(); };
+    // Closed by its button, Escape or a click beside it: its entry in the history goes too.
+    sheet.onclose = function () { opened = ""; if ((history.state || {}).sheet) history.back(); };
     sheet.onclick = function (e) {
       if (e.target !== sheet) return;
       var b = sheet.getBoundingClientRect();
@@ -261,6 +270,7 @@
         rows(live);
         if (opened) all.forEach(function (r) { if (key(r) === opened && JSON.stringify(r) !== JSON.stringify(prev[opened])) open(r, prev[opened]); });
         prev = {}; all.forEach(function (r) { prev[key(r)] = r; });
+        if (!live && (history.state || {}).sheet) reopen(history.state); // a reloaded page
       } else if (!d.ok && !all) empty.textContent = ERR[d.error] || "The results couldn't be loaded. Trying again…";
       later(me, 4000, load);
     }

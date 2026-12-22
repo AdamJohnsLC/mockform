@@ -569,7 +569,12 @@ async function loadSeats() {
     } else {
       step = 2;
     }
+    navStart();
+    if (OPENED_ON_HISTORY) step = HISTORY_STEP;
+    if (location.hash === "#/admin") step = 99;
     render();
+    adminStart();
+    navReady = true;
     return;
   }
 
@@ -670,6 +675,7 @@ async function loadSeats() {
     step = 1;
   }
   if (step === 1 || step === 10) restoreDraft();
+  navStart();
   if (OPENED_ON_HISTORY || location.hash === "#/history") step = HISTORY_STEP;
   if (location.hash === "#/admin") {
     step = 99;
@@ -677,6 +683,7 @@ async function loadSeats() {
   }
   render();
   adminStart();
+  navReady = true;
 }
 
 async function addRegistration(payload) {
@@ -1630,14 +1637,8 @@ function renderChangeSlot() {
 }
 
 function render() {
-  var targetHash = step === 99 ? "#/admin" : step === HISTORY_STEP ? "#/history" : "#step" + step;
   if (step !== 3) stopTgStatusPolling();
-  // Push state to history so mobile back button works properly
-  if (!history.state || history.state.step !== step) {
-    history.pushState({ step: step }, "", targetHash);
-  } else if (location.hash !== targetHash) {
-    history.replaceState({ step: step }, "", targetHash);
-  }
+  syncHistory(); // nav.js
 
   var appEl = document.getElementById("app");
   if (appEl) {
@@ -2015,7 +2016,7 @@ function goBackToStep1() {
   errors = {};
   // If already registered, go back to manage screen (student came via goChangeExamType)
   var existingReg = getRegistration();
-  if (existingReg) {
+  if (existingReg && !isStaleRegistration(existingReg)) {
     step = 3;
     render();
     return;
@@ -2094,7 +2095,9 @@ async function submitForm() {
     render();
     return;
   }
-  if (getRegistration()) {
+  // A registration kept from an earlier test must not stand in for this one.
+  var kept = getRegistration();
+  if (kept && !isStaleRegistration(kept)) {
     step = 3;
     render();
     return;
@@ -2917,38 +2920,6 @@ function adminStart() {
   adminSwitchTab(adminActiveTab);
   if (!botHealth) adminLoadBotHealth();
 }
-function routeFromHash() {
-  var hash = location.hash || "";
-  if (hash === "#/history") {
-    if (step !== HISTORY_STEP) { step = HISTORY_STEP; render(); }
-    return;
-  }
-  if (hash === "#/admin") {
-    if (step !== 99) {
-      enterAdmin();
-    }
-    return;
-  }
-  var m = /^#step(\d+)$/.exec(hash);
-  if (!m) return;
-  var n = parseInt(m[1], 10);
-  if (n === 99) {
-    if (!adminAuthenticated) {
-      step = homeStep();
-      render();
-    }
-    return;
-  }
-  if (n !== step) {
-    step = n;
-    render();
-  }
-}
-try {
-  window.addEventListener("hashchange", routeFromHash);
-  window.addEventListener("popstate", routeFromHash);
-} catch (e) {}
-
 // --- Admin panel ---
 function onHeaderClick() {
   headerClickCount++;
@@ -3835,26 +3806,6 @@ async function adminClearDates() {
     if (btn) { btn.disabled = false; btn.textContent = "Clear both dates"; }
   }
 }
-
-// Navigate history state (Mobile Back Button fix)
-window.addEventListener("popstate", function(e) {
-  if (e.state && typeof e.state.step === 'number') {
-    step = e.state.step;
-    // Regular mode has no step 1 (the session picker). A stale history entry
-    // from before a mode switch can point there — land on the real home instead
-    // so Back doesn't show the CDI session list in Regular mode.
-    if (step === 1 && registrationMode === "regular") step = homeStep();
-    render();
-  } else if (location.hash === "#/admin" || location.hash === "#/history" || /^#step\d+$/.test(location.hash)) {
-    // Entry without our history state (initial load of a deep link): honour the
-    // hash instead of dropping the visitor on the home screen.
-    routeFromHash();
-  } else {
-    // If no state (loaded root), route to the mode-appropriate home.
-    step = homeStep();
-    render();
-  }
-});
 
 function initTheme() {
   var toggleBtn = document.getElementById("theme-toggle-btn");
