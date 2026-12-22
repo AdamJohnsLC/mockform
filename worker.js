@@ -9,7 +9,7 @@ const APP_SCRIPT_URL="https://script.google.com/macros/s/AKfycbxRzENke9rtXj2GPdZ
 const GAS_ROUTE_CLEAR = "/" + "clear";
 
 const ALLOWED_PATH =
-  /^(\/?|\/search|\/change-speaking-slot|\/telegram-status|\/results\/submit|\/results\/view|\/tests\/key|\/tests\/assign|\/tg\/[a-z]+|\/Slot\/[^/?]+|\/Phone\/[^/?]+|\/Key\/[^/?]+|\/admin\/.+)(\?.*)?$/;
+  /^(\/?|\/search|\/change-speaking-slot|\/telegram-status|\/results\/submit|\/results\/view|\/tests\/key|\/tests\/assign|\/tg\/[a-z]+|\/account\/[a-z]+|\/Slot\/[^/?]+|\/Phone\/[^/?]+|\/Key\/[^/?]+|\/admin\/.+)(\?.*)?$/;
 
 // The admin password hash lives in a Worker secret (ADMIN_PASSWORD_HASH), never
 // in source: the old hard-coded hash was readable from the live site, and the
@@ -441,7 +441,7 @@ export default {
 
     // The admin console lives on the hash route; a typed /admin goes there.
     if (url.pathname === "/admin" || url.pathname === "/admin/") {
-      return Response.redirect(url.origin + "/#/admin", 302);
+      return Response.redirect(url.origin + "/register#/admin", 302);
     }
 
     // Everything else → serve static file (index.html, style.css, app.js)
@@ -566,6 +566,9 @@ async function handleApi(request, env, url, ctx) {
     if (!env.MOCK_DB) return jsonResp({ ok: false, error: "DB not bound" }, 500);
     return handleTgApi(request, env, subPath, parsedBody, ctx);
   }
+
+  // /account/* — people signed in through the bot (see ACCOUNTS).
+  if (subPath.startsWith("/account/")) return handleAccountApi(request, env, url, subPath, parsedBody, ctx);
 
   // GET /telegram-status?Phone=...&cn=... — is this registration confirmed in
   // the bot yet? The success page polls this while the student follows the link.
@@ -1071,6 +1074,13 @@ async function handleResultSubmit(env, body, ctx) {
   };
   await db.put("LiveResults", JSON.stringify(liveAll));
   const finished = !!liveAll[liveKey].stages.done;
+
+  // Which questions were right, for the candidate's own page. A score never waits for this.
+  const marks = record.AttemptID ? cleanMarks(b.Marks) : null;
+  if (marks && env.ACCOUNTS) {
+    try { await askAccounts(env, { op: "mark", attempt: record.AttemptID, cn, test: testId, marks }); }
+    catch (e) { console.error("Question marks not kept", String(e)); }
+  }
 
   // The test handed out to this number stays theirs until the whole test is in.
   const assigns = (await db.get("TestAssignments", "json")) || {};
@@ -1851,7 +1861,8 @@ async function handleBotMessage(db, token, env, message, chatId) {
 
   if (low === "/start" || low.startsWith("/start ")) {
     var payload = text.slice(7).trim();
-    if (LINK_TOKEN_RE.test(payload)) return botDeepLinkToken(db, token, chatId, env, payload);
+    if (LINK_TOKEN_RE.test(payload)) return botDeepLinkToken(db, token, chatId, env, payload, message.from);
+    if (SIGNIN_RE.test(payload)) return botSignin(db, token, chatId, env, message.from, payload);
     if (RESULT_LINK_RE.test(payload)) return botResultLink(db, token, chatId, env, payload);
     if (payload === "register") return botRegister(db, token, chatId, env);
     if (payload === "results") return botResults(db, token, chatId, env);
@@ -1866,6 +1877,8 @@ async function handleBotMessage(db, token, env, message, chatId) {
     }
     return botWelcome(db, token, chatId, env);
   }
+
+  if (low === "/login") return botSignin(db, token, chatId, env, message.from, "");
 
   // Buttons are matched by their words, so keyboards sent earlier keep working.
   if (low === "/register" || /\bregister\b/.test(low) && text.length < 30) return botRegister(db, token, chatId, env);
@@ -2462,7 +2475,7 @@ async function botResultLink(db, token, chatId, env, linkToken) {
 // ============================================================
 // BOT SETUP, ADMINS, REGISTRATION BUTTONS
 // ============================================================
-const SETUP_VERSION = 2;
+const SETUP_VERSION = 3;
 const BOT_USERNAME = "ajmockbot";
 
 // Telegram repeats this value in a header on every update, so nobody else can
@@ -2502,6 +2515,7 @@ async function setupBot(env, origin) {
     { command: "register", description: "Register for the mock test" },
     { command: "status", description: "My registration" },
     { command: "results", description: "My results" },
+    { command: "login", description: "Sign in to the website" },
     { command: "location", description: "Where the test takes place" },
     { command: "rules", description: "Test day rules" },
     { command: "help", description: "What this bot can do" },
@@ -3088,11 +3102,12 @@ async function botHealth(env) {
 
 // Private link code from the registration page (/start k…): confirms that one
 // registration and links this chat to it.
-async function botDeepLinkToken(db, token, chatId, env, linkToken) {
+async function botDeepLinkToken(db, token, chatId, env, linkToken, from) {
   await purgeExpiredPending(db);
   var reg = (await readRegistrations(db)).find(function (r) { return r && r.LinkToken === linkToken; });
   var done = reg && (await confirmFromChat(db, token, chatId, env, cnOf(reg)));
-  if (!done) {
+  if (done) await botWayBack(token, chatId, env, from);
+  else {
     await sendTelegram(token, "sendMessage", {
       chat_id: chatId,
       text: "❌ This registration link has expired. Press Register below to book your seat here.",
@@ -4952,4 +4967,273 @@ async function handleTgApi(request, env, subPath, body, ctx) {
     return jsonResp({ ok: true }, 200);
   }
   return jsonResp({ ok: false, error: "UNKNOWN" }, 404);
+}
+
+// ============================================================
+// ACCOUNTS — /api/account/*
+// An account is a Telegram account: the bot is the only way in, so there are no
+// passwords to keep. The website asks for a sign-in id, the bot answers "Start w<id>"
+// with a button that carries a one-time key, and the browser that opens the button is
+// signed in. On another device a one-time code from the bot does the same.
+// People, sessions and the marks of every question live in one SQLite Durable Object.
+// Only SHA-256 hashes of keys, codes and session tokens are stored.
+// ============================================================
+const SIGNIN_MS = 10 * 60 * 1000, SESSION_MS = 90 * 24 * 3600 * 1000, SESSION_COOKIE = "mf_s";
+const SIGNIN_RE = /^w[A-Za-z0-9]{20}$/;
+const NEXT_PAGES = ["/me", "/register", "/results"];
+
+function randomText(n, abc) {
+  const set = abc || "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+  let out = "";
+  // Bytes past the last full round are thrown away, so every character is as likely as any other.
+  while (out.length < n) for (const b of crypto.getRandomValues(new Uint8Array(n * 2))) if (b < 256 - (256 % set.length) && out.length < n) out += set[b % set.length];
+  return out;
+}
+async function sha256Text(v) { return toHex(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(String(v))))); }
+
+export class Accounts {
+  constructor(state) {
+    this.state = state; this.sql = state.storage.sql;
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, name TEXT, username TEXT, created INTEGER, seen INTEGER)`);
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS sessions (h TEXT PRIMARY KEY, uid INTEGER, created INTEGER, seen INTEGER, device TEXT)`);
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS signins (id TEXT PRIMARY KEY, created INTEGER, next TEXT, stage TEXT)`);
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS keys (h TEXT PRIMARY KEY, uid INTEGER, until INTEGER, next TEXT, signin TEXT, twin TEXT)`);
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS misses (who TEXT, at INTEGER)`);
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS answers (attempt TEXT, module TEXT, cn TEXT, test TEXT, at INTEGER, marks TEXT, PRIMARY KEY (attempt, module))`);
+    this.sql.exec(`CREATE INDEX IF NOT EXISTS answers_cn ON answers (cn)`);
+  }
+  all(q, ...a) { return this.sql.exec(q, ...a).toArray(); }
+  async fetch(request) {
+    try {
+      const b = await request.json(), op = "do_" + b.op;
+      if (typeof this[op] !== "function") return new Response("{}", { status: 400 });
+      return new Response(JSON.stringify({ value: this[op](b, Date.now()) }));
+    } catch (e) { console.error("Accounts failed", String(e)); return new Response(JSON.stringify({ error: String(e) }), { status: 500 }); }
+  }
+  tidy(now) {
+    this.sql.exec("DELETE FROM signins WHERE created < ?", now - SIGNIN_MS);
+    this.sql.exec("DELETE FROM keys WHERE until < ?", now);
+    this.sql.exec("DELETE FROM misses WHERE at < ?", now - 15 * 60 * 1000);
+    this.sql.exec("DELETE FROM sessions WHERE seen < ?", now - SESSION_MS);
+  }
+  do_start(b, now) {
+    this.tidy(now);
+    if (this.all("SELECT COUNT(*) AS n FROM signins")[0].n > 3000) return { error: "BUSY" };
+    this.sql.exec("INSERT INTO signins VALUES (?, ?, ?, 'open')", b.id, now, b.next);
+    return { ok: true };
+  }
+  do_wait(b, now) {
+    const s = this.all("SELECT stage FROM signins WHERE id = ? AND created > ?", b.id, now - SIGNIN_MS)[0];
+    return { stage: s ? s.stage : "gone" };
+  }
+  // The bot vouches for this person: remember them and issue the key and the code.
+  do_issue(b, now) {
+    this.tidy(now);
+    let next = b.next || "/me";
+    if (b.signin) {
+      const s = this.all("SELECT next, stage FROM signins WHERE id = ?", b.signin)[0];
+      if (!s || s.stage === "done") return { error: "GONE" };
+      next = s.next;
+      this.sql.exec("UPDATE signins SET stage = 'asked' WHERE id = ?", b.signin);
+    }
+    this.sql.exec("INSERT INTO users VALUES (?1, ?2, ?3, ?4, ?4) ON CONFLICT(id) DO UPDATE SET name = ?2, username = ?3", b.user.id, b.user.name, b.user.username, now);
+    // The key and the code are one ticket: using either ends both.
+    for (const [h, twin] of [[b.key, b.code], [b.code, b.key]]) if (h) this.sql.exec("INSERT OR REPLACE INTO keys VALUES (?, ?, ?, ?, ?, ?)", h, b.user.id, now + SIGNIN_MS, next, b.signin || "", twin || "");
+    return { ok: true, next };
+  }
+  do_enter(b, now) {
+    this.tidy(now);
+    const n = (q, ...a) => this.all("SELECT COUNT(*) AS n FROM misses" + q, ...a)[0].n;
+    if (b.typed && (n(" WHERE who = ?", b.who) >= 8 || n("") >= 300)) return { error: "TOO_MANY" };
+    const k = this.all("SELECT * FROM keys WHERE h = ?", b.h)[0];
+    if (!k) { if (b.typed) this.sql.exec("INSERT INTO misses VALUES (?, ?)", b.who, now); return { error: "WRONG" }; }
+    this.sql.exec("DELETE FROM keys WHERE h = ? OR h = ?", k.h, k.twin);
+    if (k.signin) this.sql.exec("UPDATE signins SET stage = 'done' WHERE id = ?", k.signin);
+    this.sql.exec("INSERT INTO sessions VALUES (?, ?, ?, ?, ?)", b.session, k.uid, now, now, b.device);
+    this.sql.exec("DELETE FROM sessions WHERE uid = ?1 AND h NOT IN (SELECT h FROM sessions WHERE uid = ?1 ORDER BY seen DESC LIMIT 20)", k.uid);
+    return { ok: true, next: k.next };
+  }
+  do_who(b, now) {
+    const u = this.all("SELECT u.*, s.seen AS last FROM sessions s JOIN users u ON u.id = s.uid WHERE s.h = ?", b.h)[0];
+    if (!u || now - u.last > SESSION_MS) return null;
+    if (now - u.last > 3600 * 1000) { this.sql.exec("UPDATE sessions SET seen = ? WHERE h = ?", now, b.h); this.sql.exec("UPDATE users SET seen = ? WHERE id = ?", now, u.id); }
+    return { id: u.id, name: u.name, username: u.username, created: u.created };
+  }
+  do_devices(b) { return this.all("SELECT h, created, seen, device FROM sessions WHERE uid = ? ORDER BY seen DESC", b.uid).map((s) => ({ created: s.created, seen: s.seen, device: s.device, here: s.h === b.h })); }
+  do_out(b) {
+    if (b.uid) this.sql.exec("DELETE FROM sessions WHERE uid = ?", b.uid); else this.sql.exec("DELETE FROM sessions WHERE h = ?", b.h);
+    return { ok: true };
+  }
+  do_remove(b) {
+    for (const t of ["sessions", "keys"]) this.sql.exec("DELETE FROM " + t + " WHERE uid = ?", b.uid);
+    this.sql.exec("DELETE FROM users WHERE id = ?", b.uid);
+    return { ok: true };
+  }
+  do_mark(b, now) {
+    for (const m in b.marks) {
+      this.sql.exec("INSERT INTO answers VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(attempt, module) DO UPDATE SET marks = ?6 WHERE cn = ?3 AND test = ?4", b.attempt, m, b.cn, b.test, now, JSON.stringify(b.marks[m]));
+    }
+    return { ok: true };
+  }
+  do_marks(b) {
+    const out = [];
+    for (const cn of (b.cns || []).slice(0, 60)) for (const r of this.all("SELECT * FROM answers WHERE cn = ? ORDER BY at", cn)) out.push({ attempt: r.attempt, module: r.module, cn: r.cn, test: r.test, at: r.at, marks: JSON.parse(r.marks) });
+    return out;
+  }
+}
+
+async function askAccounts(env, body) {
+  if (!env.ACCOUNTS) throw new Error("ACCOUNTS is not bound");
+  const res = await env.ACCOUNTS.get(env.ACCOUNTS.idFromName("main")).fetch("https://accounts/", { method: "POST", body: JSON.stringify(body) });
+  if (!res.ok) throw new Error("Accounts answered " + res.status);
+  return (await res.json()).value;
+}
+
+// What a test page says about each question: [number, question type, 1 right, 0 wrong, 2 left empty].
+function cleanMarks(v) {
+  const out = {};
+  for (const m of ["listening", "reading"]) {
+    const list = v && Array.isArray(v[m]) ? v[m] : [], seen = new Set();
+    const ok = list.filter((x) => Array.isArray(x) && Number.isInteger(x[0]) && x[0] >= 1 && x[0] <= 40 && /^[a-z-]{2,24}$/.test(String(x[1])) && [0, 1, 2].includes(x[2]) && !seen.has(x[0]) && seen.add(x[0]));
+    if (ok.length) out[m] = ok.map((x) => [x[0], x[1], x[2]]).sort((a, b) => a[0] - b[0]);
+  }
+  return Object.keys(out).length ? out : null;
+}
+
+const accountUser = (from) => ({ id: from.id, name: [from.first_name, from.last_name].filter(Boolean).join(" ").slice(0, 80), username: String(from.username || "").slice(0, 40) });
+
+async function issueSignin(env, from, opts) {
+  const key = randomText(32), digits = randomText(8, "0123456789");
+  const r = await askAccounts(env, Object.assign({ op: "issue", user: accountUser(from), key: await sha256Text(key), code: await sha256Text("code:" + digits) }, opts));
+  return r.error ? r : { key, code: digits.slice(0, 4) + " " + digits.slice(4), next: r.next };
+}
+
+async function botSignin(db, token, chatId, env, from, signin) {
+  const s = await issueSignin(env, from, signin ? { signin } : {});
+  if (s.error) {
+    await sendTelegram(token, "sendMessage", { chat_id: chatId, text: "This sign-in link is too old or was used already. Press Sign in on the website again, or send /login for a code.", reply_markup: getReplyKeyboard() });
+    return;
+  }
+  const origin = await appOrigin(env);
+  await sendTelegram(token, "sendMessage", {
+    chat_id: chatId, parse_mode: "HTML", disable_web_page_preview: true,
+    text: "👋 <b>" + (signin ? "Almost there" : "Sign in to the website") + "</b>\n\nPress the button to go back to the website. You will be signed in there.\n\n" +
+      "Is the website open on another device? Type this code there:\n<code>" + s.code + "</code>\n\n" +
+      "Both work once, for 10 minutes. Nobody from the test centre will ask you for the code.",
+    reply_markup: { inline_keyboard: [[{ text: "↩️ Back to the website", url: origin + "/in#k=" + s.key }]] },
+  });
+}
+
+// After a registration was confirmed from the website: the way back to it.
+async function botWayBack(token, chatId, env, from) {
+  let s = null;
+  try { s = await issueSignin(env, from, { next: "/register" }); } catch (e) { console.error("No sign-in with the registration", String(e)); }
+  const origin = await appOrigin(env);
+  if (!origin) return;
+  await sendTelegram(token, "sendMessage", {
+    chat_id: chatId, text: "Your seat is waiting on the website too, together with your account.",
+    reply_markup: { inline_keyboard: [[{ text: "↩️ Back to the website", url: origin + (s && s.key ? "/in#k=" + s.key : "/register") }]] },
+  });
+}
+
+function sessionToken(request) {
+  const m = new RegExp("(?:^|;\\s*)" + SESSION_COOKIE + "=([A-Za-z0-9]{40})(?:;|$)").exec(request.headers.get("Cookie") || "");
+  return m ? m[1] : "";
+}
+async function sessionUser(request, env) {
+  const t = sessionToken(request);
+  return t ? askAccounts(env, { op: "who", h: await sha256Text(t) }) : null;
+}
+function deviceName(ua) {
+  const os = /iPhone|iPad/.test(ua) ? "iPhone or iPad" : /Android/.test(ua) ? "Android phone" : /Windows/.test(ua) ? "Windows computer" : /Mac OS/.test(ua) ? "Mac" : /Linux/.test(ua) ? "Linux computer" : "Another device";
+  const app = /Telegram/i.test(ua) ? "Telegram" : /Edg\//.test(ua) ? "Edge" : /OPR\//.test(ua) ? "Opera" : /YaBrowser/.test(ua) ? "Yandex" : /Firefox/.test(ua) ? "Firefox" : /Chrome/.test(ua) ? "Chrome" : /Safari/.test(ua) ? "Safari" : "";
+  return os + (app ? ", " + app : "");
+}
+
+// The next test, for anybody: date and free seats, no names.
+async function publicTest(db) {
+  const settings = await readSettings(db), regs = await readRegistrations(db), regular = String(settings.registration_mode || "").trim() === "regular";
+  const held = (label) => regs.filter((r) => String(r.Session || r.session || "").replace(/ \(est\.\)$/, "").trim() === label).length;
+  const days = daysUntilTest(settings);
+  return {
+    date: testDateLabel(settings), weekday: testWeekday(settings), days, closed: registrationClosed(settings) || (days !== null && days < 0),
+    sessions: regular ? [] : parseSessions(settings).map((s) => ({ label: s.label, end: formatMinutesToHHMM(getSessionMinutes(s.label) + s.dur), seats: s.seats, left: Math.max(0, s.seats - held(s.label)), speaking: s.speaking })),
+  };
+}
+
+// Everything the personal page needs, asked for at once instead of one after another.
+function readTogether(db, keys) {
+  const asked = new Map(), get = (k, t) => { const id = k + "|" + (t || ""); if (!asked.has(id)) asked.set(id, db.get(k, t)); return asked.get(id); };
+  for (const k of keys) get(k, "json").catch(() => {});
+  return { get };
+}
+
+async function accountPage(env, user) {
+  const db = readTogether(env.MOCK_DB, ["tg:" + user.id, "CandidateLedger", "Registrations", "TestHistory", "Results", "TelegramUsers", "TestCatalog", "LiveResults", "TestAssignments", "Settings"]);
+  const access = await chatAccess(db, user.id), cns = new Set(access.cns);
+  const regs = await readRegistrations(db);
+  const mine = regsOfChat(regs, user.id, access.rec, (await db.get("TelegramUsers", "json")) || {});
+  const marks = {};
+  if (access.cns.length) for (const m of await askAccounts(env, { op: "marks", cns: access.cns })) (marks[m.cn + "|" + m.test] = marks[m.cn + "|" + m.test] || []).push(m);
+  const nameOf = (e) => (access.dir[e.cn] && access.dir[e.cn].name) || e.name || "";
+  const tests = (await resultEntries(db)).filter((e) => cns.has(e.cn)).slice(0, 60).map((e) => {
+    const out = Object.assign(forPage(e), { name: nameOf(e) });
+    for (const m of ["listening", "reading"]) {
+      const list = (marks[e.cn + "|" + e.testId] || []).filter((x) => x.module === m), hit = list.find((x) => x.attempt === e.attempt) || list[list.length - 1];
+      if (hit) (out.marks = out.marks || {})[m] = hit.marks;
+    }
+    return out;
+  });
+  return { ok: true, user: { name: user.name, username: user.username, since: user.created }, phone: access.rec.p ? formatPhoneForSheet(access.rec.p) : "", test: await publicTest(db), seats: mine.map(ticketOf), tests };
+}
+
+async function handleAccountApi(request, env, url, subPath, body, ctx) {
+  const db = env.MOCK_DB, op = subPath.slice("/account/".length), b = body || {};
+  const out = (o, status, headers) => new Response(JSON.stringify(o), { status: status || 200, headers: Object.assign({ "Content-Type": "application/json", "Cache-Control": "no-store" }, headers) });
+  if (!db || !env.ACCOUNTS) return out({ ok: false, error: "NOT_READY" }, 503);
+  const cookie = (v, age) => ({ "Set-Cookie": SESSION_COOKIE + "=" + v + "; Path=/; HttpOnly; SameSite=Lax; Max-Age=" + age + (url.protocol === "https:" ? "; Secure" : "") });
+
+  if (request.method === "GET") {
+    if (op === "wait") {
+      const id = url.searchParams.get("id") || "";
+      return out(SIGNIN_RE.test(id) ? await askAccounts(env, { op: "wait", id }) : { stage: "gone" });
+    }
+    const user = await sessionUser(request, env);
+    if (op === "info") return out({ ok: true, user: user ? { name: user.name } : null, test: await publicTest(db) });
+    if (!user) return out({ ok: false, error: "SIGN_IN" }, 401);
+    if (op === "me") return out(await accountPage(env, user));
+    if (op === "devices") return out({ ok: true, devices: await askAccounts(env, { op: "devices", uid: user.id, h: await sha256Text(sessionToken(request)) }) });
+    return out({ ok: false, error: "UNKNOWN" }, 404);
+  }
+  // Only this site's own pages may act for somebody.
+  if (request.method !== "POST" || request.headers.get("Origin") !== url.origin || !/^application\/json/i.test(request.headers.get("Content-Type") || "")) return out({ ok: false, error: "NOT_ALLOWED" }, 403);
+
+  if (op === "start") {
+    const id = "w" + randomText(20), r = await askAccounts(env, { op: "start", id, next: NEXT_PAGES.includes(b.next) ? b.next : "/me" });
+    return r.error ? out({ ok: false, error: r.error }, 503) : out({ ok: true, id, link: "https://t.me/" + BOT_USERNAME + "?start=" + id });
+  }
+  if (op === "enter") {
+    const key = String(b.key || ""), code = String(b.code || "").replace(/\D/g, "");
+    if (!/^[A-Za-z0-9]{32}$/.test(key) && code.length !== 8) return out({ ok: false, error: "WRONG" }, 400);
+    const session = randomText(40), typed = !key;
+    const r = await askAccounts(env, { op: "enter", h: await sha256Text(typed ? "code:" + code : key), typed, who: (await sha256Text(request.headers.get("CF-Connecting-IP") || "-")).slice(0, 16), session: await sha256Text(session), device: deviceName(request.headers.get("User-Agent") || "") });
+    if (r.error) return out({ ok: false, error: r.error }, r.error === "TOO_MANY" ? 429 : 404);
+    return out({ ok: true, next: r.next }, 200, cookie(session, SESSION_MS / 1000));
+  }
+  const user = await sessionUser(request, env);
+  if (op === "out") {
+    if (user) await askAccounts(env, b.all ? { op: "out", uid: user.id } : { op: "out", h: await sha256Text(sessionToken(request)) });
+    return out({ ok: true }, 200, cookie("", 0));
+  }
+  if (!user) return out({ ok: false, error: "SIGN_IN" }, 401);
+  // A signed-in person who registers on the website needs no second trip to the bot.
+  if (op === "claim") {
+    if (!LINK_TOKEN_RE.test(String(b.token || ""))) return out({ ok: false, error: "NOT_FOUND" }, 404);
+    await purgeExpiredPending(db);
+    const reg = (await readRegistrations(db)).find((r) => r && r.LinkToken === b.token);
+    const done = reg && (await confirmFromChat(db, env.BOT_TOKEN, user.id, env, cnOf(reg)));
+    return done ? out({ ok: true, cn: cnOf(done) }) : out({ ok: false, error: "NOT_FOUND" }, 404);
+  }
+  if (op === "remove") { await askAccounts(env, { op: "remove", uid: user.id }); return out({ ok: true }, 200, cookie("", 0)); }
+  return out({ ok: false, error: "UNKNOWN" }, 404);
 }

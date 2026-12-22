@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; font-src 'self'; connect-src 'self'; img-src 'self' data:;">
+  <meta name="robots" content="noindex">
+  <meta name="referrer" content="no-referrer">
+  <meta name="theme-color" content="#0a1428">
+  <title>Signing in</title>
+  <link rel="preload" href="/fonts/geist-variable.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/account.css">
+  <style>
+    @font-face { font-family: Geist; src: url(/fonts/geist-variable.woff2) format("woff2"); font-weight: 100 900; }
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #0a1428; color: #f2f5fa; font: 17px/1.5 Geist, system-ui, sans-serif; }
+    main { width: min(420px, 88vw); } h1 { margin: 26px 0 6px; font-size: 30px; font-weight: 640; letter-spacing: -.02em; } p { margin: 0 0 20px; color: #a9b8d0; }
+    .row { display: grid; grid-template-columns: repeat(8, 1fr); gap: 8px; } .row i { height: 14px; border: 1.5px solid #4a6189; border-radius: 3px; animation: f 1.6s calc(var(--i) * 70ms) infinite; } .on .row i { animation: none; background: #6fa4ee; border-color: #6fa4ee; transition: background .25s calc(var(--i) * 35ms), border-color .25s calc(var(--i) * 35ms); } .no .row i { animation: none; }
+    @keyframes f { 0%, 60%, 100% { background: none; } 25% { background: #6fa4ee; } }
+    a, button { display: inline-block; padding: 12px 20px; border: 0; border-radius: 4px; background: #6fa4ee; color: #0a1222; font: inherit; font-weight: 600; text-decoration: none; cursor: pointer; margin: 0 8px 8px 0; } .quiet { background: none; color: #f2f5fa; box-shadow: inset 0 0 0 1px #4a6189; }
+    @media (prefers-reduced-motion: reduce) { .row i { animation: none; } }
+  </style>
+</head>
+<body>
+  <main id="m"><div class="row" aria-hidden="true" id="row"></div><h1 id="h">Signing you in</h1><p id="p" role="status">One moment.</p><div id="a"></div></main>
+  <noscript><p>This page needs JavaScript.</p></noscript>
+  <script src="/account.js"></script>
+  <script>
+    (function () {
+      var $ = function (i) { return document.getElementById(i); }, m = /^[#?]k=([A-Za-z0-9]{32})/.exec(location.hash || location.search), key = m && m[1];
+      for (var i = 0; i < 24; i++) { var b = document.createElement("i"); b.style.setProperty("--i", i); $("row").appendChild(b); }
+      history.replaceState(null, "", "/in"); // the key is not left in the address bar
+      function say(h, p) { $("h").textContent = h; $("p").textContent = p; }
+      function enter() {
+        $("a").textContent = ""; $("m").className = "";
+        Account.ask("enter", { key: key }).then(function (r) {
+          if (r.ok) { $("m").className = "on"; say("You are signed in", "Opening your page."); Account.tell(); return setTimeout(function () { location.replace(r.next); }, 700); }
+          $("m").className = "no";
+          if (r.error === "OFFLINE") { say("No internet connection", "Your link still works. Try again when you are connected."); var t = document.createElement("button"); t.textContent = "Try again"; t.onclick = enter; return $("a").appendChild(t); }
+          Account.info.then(function (x) {
+            if (x.user) return location.replace("/me"); // the button was pressed twice
+            say("This link does not work any more", "It works once, for 10 minutes. Sign in again and the bot will send a new one.");
+            $("a").innerHTML = '<a href="/me" data-signin="/me">Sign in again</a>';
+          });
+        });
+      }
+      if (!key) return location.replace("/me");
+      // Telegram's own browser on Android forgets sign-ins, so the page moves to Chrome first.
+      var ua = navigator.userAgent;
+      if (/Telegram/i.test(ua) && /Android/i.test(ua)) {
+        say("Continue in Chrome", "You stay signed in there. Telegram's own browser forgets it.");
+        $("m").className = "no";
+        $("a").innerHTML = '<a href="intent://' + location.host + "/in?k=" + key + '#Intent;scheme=https;package=com.android.chrome;end">Open in Chrome</a><button class="quiet" type="button">Stay here</button>';
+        $("a").lastChild.onclick = enter;
+        return;
+      }
+      enter();
+    })();
+  </script>
+</body>
+</html>

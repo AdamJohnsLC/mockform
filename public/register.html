@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; font-src 'self'; connect-src 'self'; img-src 'self' data:;">
+  <meta name="description" content="Register for the mock test, choose your session and speaking time, and keep your place across test cycles." />
+  <meta name="theme-color" content="#F7F5F0" />
+  <title>Register, Mock Test</title>
+  <link rel="preload" href="fonts/geist-variable.woff2" as="font" type="font/woff2" crossorigin>
+  <script>
+    (function() {
+      try {
+        var saved = localStorage.getItem('theme');
+        var prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+        if (saved === 'dark' || (!saved && prefersDark)) {
+          document.documentElement.setAttribute('data-theme', 'dark');
+        } else {
+          document.documentElement.setAttribute('data-theme', 'light');
+        }
+      } catch (e) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="site.css">
+  <link rel="stylesheet" href="account.css">
+  <script>
+    // Telegram's in-app browser is slow and drops sessions. Hand the page to
+    // Chrome once per tab session on Android, and offer a manual button.
+    (function () {
+      try {
+        var ua = navigator.userAgent || "";
+        if (!/Telegram/i.test(ua) || !/Android/i.test(ua)) return;
+        var u = new URL(location.href);
+        var intentUrl =
+          "intent://" + u.host + u.pathname + u.search +
+          "#Intent;scheme=" + u.protocol.replace(":", "") +
+          ";package=com.android.chrome" +
+          ";S.browser_fallback_url=" + encodeURIComponent(location.href) + ";end";
+
+        function showBar() {
+          if (document.getElementById("open-in-chrome-bar")) return;
+          var bar = document.createElement("div");
+          bar.id = "open-in-chrome-bar";
+          bar.setAttribute("role", "region");
+          bar.setAttribute("aria-label", "Open in a full browser");
+          bar.style.cssText =
+            "position:fixed;left:12px;right:12px;bottom:12px;z-index:9999;display:flex;" +
+            "align-items:center;gap:10px;padding:10px 12px;border-radius:12px;" +
+            "background:#1b1b1b;color:#fff;font:13px/1.35 system-ui,sans-serif;" +
+            "box-shadow:0 6px 24px rgba(0,0,0,.35)";
+          var msg = document.createElement("span");
+          msg.style.flex = "1";
+          msg.textContent = "Open this page in Chrome for a faster, more reliable experience.";
+          var link = document.createElement("a");
+          link.href = intentUrl;
+          link.textContent = "Open in Chrome";
+          link.style.cssText =
+            "flex:0 0 auto;padding:8px 12px;border-radius:8px;background:#fff;" +
+            "color:#111;text-decoration:none;font-weight:600;white-space:nowrap";
+          bar.appendChild(msg);
+          bar.appendChild(link);
+          document.body.appendChild(bar);
+        }
+
+        if (!sessionStorage.getItem("chromeHandoff")) {
+          sessionStorage.setItem("chromeHandoff", "1");
+          location.replace(intentUrl);
+        }
+        window.addEventListener("load", showBar);
+        setTimeout(showBar, 1500);
+      } catch (e) {}
+    })();
+  </script>
+</head>
+<body>
+  <div id="app">
+    <header class="side" id="side">
+      <div class="side-top">
+        <a class="mark" href="/">Mock Test</a>
+        <nav><a href="/me" data-signin="/me">My page</a><button id="theme-toggle-btn" type="button" aria-label="Toggle theme"></button></nav>
+      </div>
+      <div class="side-head">
+        <h1 id="app-title" tabindex="-1" onclick="onHeaderClick()">Choose your test time</h1>
+        <p id="header-subtitle"></p>
+      </div>
+      <p id="day-date" class="day-date"></p>
+      <div id="day" class="day" aria-hidden="true" hidden></div>
+      <div id="cycle-status" class="cycle-status" role="status" aria-live="polite"></div>
+    </header>
+    <div class="col">
+      <ol id="steps" class="steps" aria-label="Steps" hidden></ol>
+      <main id="main">
+        <div class="loading-screen" aria-busy="true">
+          <div class="skeleton-row"><div class="skeleton-bar sk-name" style="width:56%"></div></div>
+          <div class="skeleton-row"><div class="skeleton-bar sk-name" style="width:46%"></div></div>
+          <p class="loading-text">Checking which seats are free…</p>
+        </div>
+      </main>
+      <footer class="site-footer">
+        <a href="https://maps.app.goo.gl/TTibuZHDg4HzDf4E8" target="_blank" rel="noopener">24th School Branch, open the map</a>
+        <a href="https://t.me/ajmockbot?start=register" target="_blank" rel="noopener">Register in Telegram</a>
+        <a id="adminFab" href="#/admin">Admin</a>
+      </footer>
+    </div>
+  </div>
+  <script src="account.js"></script>
+  <script src="day.js"></script>
+  <script src="nav.js"></script>
+  <script src="overview.js"></script>
+  <script src="admin.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

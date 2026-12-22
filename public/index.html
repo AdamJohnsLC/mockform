@@ -1,112 +1,145 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; font-src 'self'; connect-src 'self'; img-src 'self' data:;">
-  <meta name="description" content="Register for the mock test, choose your session and speaking time, and keep your place across test cycles." />
-  <meta name="theme-color" content="#F7F5F0" />
-  <title>Mock Test Registration</title>
-  <link rel="preload" href="fonts/geist-variable.woff2" as="font" type="font/woff2" crossorigin>
+  <meta name="description" content="Sit a full IELTS mock test on a computer: Listening, Reading, Writing and Speaking. See your bands, and the kinds of questions you get wrong.">
+  <meta name="theme-color" content="#0a1428">
+  <title>Mock Test: the whole IELTS on a computer</title>
   <script>
-    (function() {
-      try {
-        var saved = localStorage.getItem('theme');
-        var prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
-        if (saved === 'dark' || (!saved && prefersDark)) {
-          document.documentElement.setAttribute('data-theme', 'dark');
-        } else {
-          document.documentElement.setAttribute('data-theme', 'light');
-        }
-      } catch (e) {}
-    })();
+    // Links from before this page existed led here for registration and for the staff.
+    if (/^#(\/admin|\/history|step\d)/.test(location.hash)) location.replace("/register" + location.hash);
+    document.documentElement.className = "js";
   </script>
-  <link rel="stylesheet" href="style.css">
-  <link rel="stylesheet" href="site.css">
-  <script>
-    // Telegram's in-app browser is slow and drops sessions. Hand the page to
-    // Chrome once per tab session on Android, and offer a manual button.
-    (function () {
-      try {
-        var ua = navigator.userAgent || "";
-        if (!/Telegram/i.test(ua) || !/Android/i.test(ua)) return;
-        var u = new URL(location.href);
-        var intentUrl =
-          "intent://" + u.host + u.pathname + u.search +
-          "#Intent;scheme=" + u.protocol.replace(":", "") +
-          ";package=com.android.chrome" +
-          ";S.browser_fallback_url=" + encodeURIComponent(location.href) + ";end";
-
-        function showBar() {
-          if (document.getElementById("open-in-chrome-bar")) return;
-          var bar = document.createElement("div");
-          bar.id = "open-in-chrome-bar";
-          bar.setAttribute("role", "region");
-          bar.setAttribute("aria-label", "Open in a full browser");
-          bar.style.cssText =
-            "position:fixed;left:12px;right:12px;bottom:12px;z-index:9999;display:flex;" +
-            "align-items:center;gap:10px;padding:10px 12px;border-radius:12px;" +
-            "background:#1b1b1b;color:#fff;font:13px/1.35 system-ui,sans-serif;" +
-            "box-shadow:0 6px 24px rgba(0,0,0,.35)";
-          var msg = document.createElement("span");
-          msg.style.flex = "1";
-          msg.textContent = "Open this page in Chrome for a faster, more reliable experience.";
-          var link = document.createElement("a");
-          link.href = intentUrl;
-          link.textContent = "Open in Chrome";
-          link.style.cssText =
-            "flex:0 0 auto;padding:8px 12px;border-radius:8px;background:#fff;" +
-            "color:#111;text-decoration:none;font-weight:600;white-space:nowrap";
-          bar.appendChild(msg);
-          bar.appendChild(link);
-          document.body.appendChild(bar);
-        }
-
-        if (!sessionStorage.getItem("chromeHandoff")) {
-          sessionStorage.setItem("chromeHandoff", "1");
-          location.replace(intentUrl);
-        }
-        window.addEventListener("load", showBar);
-        setTimeout(showBar, 1500);
-      } catch (e) {}
-    })();
-  </script>
+  <link rel="preload" href="/fonts/geist-variable.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/account.css">
+  <link rel="stylesheet" href="/home.css">
 </head>
-<body>
-  <div id="app">
-    <header class="side" id="side">
-      <div class="side-top">
-        <a class="mark" href="/">Mock Test</a>
-        <nav><a href="/results">My results</a><button id="theme-toggle-btn" type="button" aria-label="Toggle theme"></button></nav>
+<body data-tone="dark">
+  <canvas id="world" aria-hidden="true"></canvas>
+  <a class="skip" href="#book">Skip to the next test</a>
+  <header class="bar">
+    <a class="mark" href="/">Mock Test</a>
+    <nav><a href="/me" data-signin="/me" id="mine">Sign in</a><a class="solid" href="/register">Register</a></nav>
+  </header>
+
+  <main>
+    <section class="place" id="start" data-tone="dark">
+      <div class="hold"><div class="open">
+        <h1>Sit the whole IELTS before the day it counts</h1>
+        <p>A full mock test on a computer, with a real Speaking examiner. Then see exactly which questions cost you the band.</p>
+        <p class="acts"><a class="btn" href="/register">Register for the next test</a><a class="btn line" href="/me" data-signin="/me">Create your account</a></p>
+        <p class="when" data-when hidden></p>
+      </div><p class="down" aria-hidden="true">Scroll<i></i></p></div>
+    </section>
+
+    <section class="place" id="listening" data-tone="dark">
+      <div class="hold"><div class="copy">
+        <h2>Listening</h2>
+        <p>One recording, four parts, 40 questions. You hear it once, through headphones, just as on the day.</p>
+        <ul><li>Type straight into the gaps</li><li>2 minutes to check at the end</li></ul>
       </div>
-      <div class="side-head">
-        <h1 id="app-title" tabindex="-1" onclick="onHeaderClick()">Choose your test time</h1>
-        <p id="header-subtitle"></p>
-      </div>
-      <p id="day-date" class="day-date"></p>
-      <div id="day" class="day" aria-hidden="true" hidden></div>
-      <div id="cycle-status" class="cycle-status" role="status" aria-live="polite"></div>
-    </header>
-    <div class="col">
-      <ol id="steps" class="steps" aria-label="Steps" hidden></ol>
-      <main id="main">
-        <div class="loading-screen" aria-busy="true">
-          <div class="skeleton-row"><div class="skeleton-bar sk-name" style="width:56%"></div></div>
-          <div class="skeleton-row"><div class="skeleton-bar sk-name" style="width:46%"></div></div>
-          <p class="loading-text">Checking which seats are free…</p>
+      <div class="demo" aria-hidden="true"><div class="pc">
+        <div class="pc-top"><b>IELTS Listening</b><span class="clock" data-count="1712,1688">28:32</span><span class="vol"><i></i></span><em>Submit Test</em></div>
+        <div class="pc-body lis"><div class="head"><b>Part 1</b>Listen and answer questions 1–10.</div>
+          <h4>Questions 1–4</h4><p>Complete the notes. Write <b>ONE WORD AND/OR A NUMBER</b> for each answer.</p>
+          <h5>Harbour Cycling Club</h5>
+          <p>– New riders meet on <span class="gap" data-n="1" data-type="Saturday" data-at=".1,.22"></span> mornings</p>
+          <p>– Meet outside the <span class="gap" data-n="2" data-type="library" data-at=".32,.42"></span></p>
+          <p>– The ride is about <span class="gap" data-n="3" data-type="18" data-at=".54,.6"></span> kilometres</p>
+          <p>– Bring water and a spare <span class="gap" data-n="4" data-type="tyre" data-at=".74,.82"></span></p>
+          <div class="heard"><canvas id="voice" width="600" height="60"></canvas><p><span data-say="0,.27">“…so we ride every Saturday morning, whatever the weather.”</span><span data-say=".27,.49">“Not at the station any more, outside the library.”</span><span data-say=".49,.68">“It’s 15, no, sorry, 18 kilometres now.”</span><span data-say=".68,1.1">“And do bring a spare tyre, just in case.”</span></p></div>
         </div>
-      </main>
-      <footer class="site-footer">
-        <a href="https://maps.app.goo.gl/TTibuZHDg4HzDf4E8" target="_blank" rel="noopener">24th School Branch, open the map</a>
-        <a href="https://t.me/ajmockbot?start=register" target="_blank" rel="noopener">Register in Telegram</a>
-        <a id="adminFab" href="#/admin">Admin</a>
-      </footer>
-    </div>
-  </div>
-  <script src="day.js"></script>
-  <script src="nav.js"></script>
-  <script src="overview.js"></script>
-  <script src="admin.js"></script>
-  <script src="app.js"></script>
+        <div class="pc-foot" data-fill="4,.2,.42,.6,.82"></div>
+      </div></div></div>
+    </section>
+
+    <section class="place" id="reading" data-tone="light">
+      <div class="hold"><div class="copy">
+        <h2>Reading</h2>
+        <p>Three texts in 60 minutes. The text stays on the left, the questions on the right.</p>
+        <ul><li>Mark words as you read</li><li>Leave a note exactly where you need it</li><li>Pull the line to make either side wider</li></ul>
+      </div>
+      <div class="demo" aria-hidden="true"><div class="pc" data-cursor=".0:.split:.5:.5 .1:.split:.5:.5 .24:.split:.5:.5 .32:.hl:0:.6 .5:.hl:1:.6 .56:.tip-note:.5:.5 .6:.tip-note:.5:.5 .74:.tip-note:.8:2.2 .86:.pick:.06:.5 1:.pick:.06:.5">
+        <div class="pc-top"><b>IELTS Reading</b><span class="clock" data-count="3180,3126">53:00</span><span class="notes">Notes<i></i></span><em>Submit Test</em></div>
+        <div class="pc-body rea"><div class="text"><h4>Why Old Bridges Sing</h4>
+          <p>On windy nights the people of the valley used to say that the bridge was singing. <span class="hl">The sound came from its cables</span><span class="pin"></span>, which trembled as the air passed between them.</p>
+          <p>Engineers first took the noise for a warning. Only after a long winter of measurements did they agree that it was harmless, and that it even told them something useful.</p>
+          <p>A cable that has lost its tension sings a lower note than its neighbours. Today the bridge is checked by listening.</p>
+          <span class="tips"><i>Highlight</i><i class="tip-note">Note</i></span>
+          <div class="pop"><b>Note</b><p data-type="cables = question 2" data-at=".62,.74"></p></div></div>
+          <div class="split"><i></i></div>
+          <div class="ask"><h4>Questions 1–2</h4><p>Choose <b>TRUE</b>, <b>FALSE</b> or <b>NOT GIVEN</b>.</p>
+          <p><b class="no">1</b> Engineers liked the sound at once.</p><p class="o"><i></i>TRUE</p><p class="o on"><i></i>FALSE</p><p class="o"><i></i>NOT GIVEN</p>
+          <p><b class="no">2</b> The wind made the cables move.</p><p class="o pick" data-on=".88"><i></i>TRUE</p><p class="o"><i></i>FALSE</p><p class="o"><i></i>NOT GIVEN</p></div>
+        </div>
+        <div class="pc-foot" data-fill="2,-1,.88"></div>
+        <svg class="cur" viewBox="0 0 20 24"><path d="M2 1v18l5-4.500 3 7 3.500-1.500-3-7H17z" fill="#0f1c33" stroke="#fff" stroke-width="1.500"/></svg>
+      </div></div></div>
+    </section>
+
+    <section class="place" id="writing" data-tone="light">
+      <div class="hold"><div class="copy">
+        <h2>Writing</h2>
+        <p>A report and an essay in 60 minutes, typed. The word count grows as you write.</p>
+        <ul><li>New questions every time you sit the test</li><li>Marked by a teacher, not by a machine</li></ul>
+      </div>
+      <div class="demo" aria-hidden="true"><div class="pc">
+        <div class="pc-top"><b>IELTS Writing</b><span class="clock" data-count="2140,1560">35:40</span><em>Submit Test</em></div>
+        <div class="pc-body wri"><div class="head"><b>Part 2</b>You should spend about 40 minutes on this task. Write at least 250 words.</div>
+          <div class="cols"><p>Some people think that children should learn to cook at school. Others say that this is the job of the family.<br><br>Discuss both views and give your own opinion.</p>
+          <div class="paper"><p data-type="Cooking looks like a skill for the kitchen at home, yet the reasons to teach it at school are stronger than they first appear. A child who can prepare a simple meal understands money, health and time. Families can teach this too, but not every family has the hours or the habit, and a school reaches everyone. For this reason I believe that a short course, with real food and real knives, belongs in every timetable." data-at=".04,.94"></p><small>Words: <b id="wc">0</b></small></div></div>
+        </div>
+      </div></div></div>
+    </section>
+
+    <section class="place" id="speaking" data-tone="dark">
+      <div class="hold"><div class="copy">
+        <h2>Speaking</h2>
+        <p>Face to face with an examiner, 11 to 14 minutes, at a time you choose yourself.</p>
+        <ul><li>One minute to prepare, up to two to speak</li><li>Before or after the main test, as you like</li></ul>
+      </div>
+      <div class="demo talk" aria-hidden="true"><div class="cue"><b>Describe a skill you would like to learn.</b><p>You should say:</p><ul><li data-lit=".18">what the skill is</li><li data-lit=".36">why it interests you</li><li data-lit=".54">how you would learn it</li></ul><p data-lit=".72">and explain how it would change your life.</p></div>
+        <div class="two"><div><span>Examiner</span><b data-count="60,0">1:00</b><small>to prepare</small></div><div><span>You</span><b data-count="0,120" data-from=".4">0:00</b><small>speaking</small></div></div></div></div>
+    </section>
+
+    <section class="place" id="results" data-tone="light">
+      <div class="hold"><div class="copy">
+        <h2>Then see what went wrong</h2>
+        <p>Your Listening and Reading bands are ready when you finish. Your own page keeps every question of every test, sorted by type, with the hardest first.</p>
+        <p class="acts"><a class="btn" href="/me" data-signin="/me">Create your account</a></p>
+      </div>
+      <div class="demo sheetdemo" aria-hidden="true"><div class="sample"><p class="tag">An example, not a real candidate</p>
+        <div class="row" data-row=".04" data-m="nynenynynn"><b>30%</b><span>Matching headings<small>Reading</small></span></div>
+        <div class="row" data-row=".2" data-m="ynyynnyeyn"><b>50%</b><span>Map and plan<small>Listening</small></span></div>
+        <div class="row" data-row=".36" data-m="yynyynyyny"><b>70%</b><span>True, False, Not Given<small>Reading</small></span></div>
+        <div class="row" data-row=".52" data-m="yyyyynyyyy"><b>90%</b><span>Form and note completion<small>Listening</small></span></div>
+        <p class="tell" data-lit=".72"><b>Work on Matching headings first.</b> Read the first and last sentence of a paragraph, then say its main idea in five words.</p></div></div></div>
+    </section>
+
+    <section class="try" data-tone="light" id="try">
+      <div class="in"><h2>Try one question</h2>
+        <blockquote>A cable that has lost its tension sings a lower note than its neighbours. Today the bridge is checked by listening.</blockquote>
+        <form id="q"><fieldset><legend>Every cable of the bridge sings the same note.</legend>
+          <label><input type="radio" name="a" value="t"> TRUE</label><label><input type="radio" name="a" value="f"> FALSE</label><label><input type="radio" name="a" value="n"> NOT GIVEN</label></fieldset></form>
+        <p id="q-say" role="status"></p></div>
+    </section>
+
+    <section class="place last" id="book" data-tone="dark">
+      <div class="hold"><div class="copy wide">
+        <h2 id="book-h">Take a seat</h2>
+        <p id="book-p">Choose a session and a speaking time. Our Telegram bot confirms the seat, reminds you the evening before, and brings your results.</p>
+        <div class="sessions" id="sessions"></div>
+        <p class="acts"><a class="btn" href="/register">Choose your seat</a><a class="btn line" data-telegram href="https://t.me/ajmockbot?start=register" target="_blank" rel="noopener">Register in Telegram</a></p>
+        <p class="foot"><a href="https://maps.app.goo.gl/TTibuZHDg4HzDf4E8" target="_blank" rel="noopener">24th School Branch, open the map</a><a href="/results">Find a result</a><a href="/register#/admin">Staff</a></p>
+      </div></div>
+    </section>
+  </main>
+
+  <nav class="rail" id="rail" aria-label="Parts of this page"></nav>
+  <script src="/account.js"></script>
+  <script src="/world.js"></script>
+  <script src="/home.js"></script>
 </body>
 </html>

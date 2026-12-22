@@ -17,9 +17,18 @@ id = "b50116de23d643fb81b0e1ba27de8923"
 name = "ROSTER"
 class_name = "Roster"
 
+# People who signed in through the bot, and which questions each test got right.
+[[durable_objects.bindings]]
+name = "ACCOUNTS"
+class_name = "Accounts"
+
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["Roster"]
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["Accounts"]
 
 [triggers]
 # Hourly cron — the schedule list in Settings (`bot_schedules`) decides

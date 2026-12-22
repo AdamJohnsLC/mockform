@@ -1374,6 +1374,16 @@ function stopTgStatusPolling() {
   tgStatusTries = 0;
 }
 
+// Signed in already: the bot knows this person, so the seat is confirmed without another trip.
+var tgStatusNow = null, claimed = {};
+function claimWithAccount(reg) {
+  if (!window.Account || !reg.linkToken || claimed[reg.linkToken]) return Promise.resolve();
+  claimed[reg.linkToken] = true;
+  return Account.info.then(function (i) { return i.user ? Account.ask("claim", { token: reg.linkToken }) : null; }).catch(function () {});
+}
+// The button in the bot opened the site in another tab: this one follows at once.
+document.addEventListener("account-in", function () { if (tgStatusTimer && tgStatusNow) tgStatusNow(); });
+
 // Poll the Worker while the candidate confirms in Telegram. The server's
 // Confirmed flag is the only proof that registration finished.
 function startTgStatusPolling(reg) {
@@ -1409,12 +1419,13 @@ function startTgStatusPolling(reg) {
       if (nowConfirmed === (cur.confirmed === true)) return;
       cur.confirmed = nowConfirmed;
       saveRegistration(cur);
-      if (nowConfirmed) stopTgStatusPolling();
+      if (nowConfirmed) { stopTgStatusPolling(); if (window.Account) Account.closeTelegram(); }
       render();
     } catch (e) {}
   };
   tgStatusTimer = setInterval(tick, 4000);
-  tick();
+  tgStatusNow = tick;
+  claimWithAccount(reg).then(tick);
 }
 
 function renderManage() {
@@ -1467,8 +1478,8 @@ function renderManage() {
       "</dl>" +
     "</section>" +
     (pending
-      ? '<div class="actions"><a class="btn-primary tg-required-btn" href="' + tgLink + '" target="_blank" rel="noopener">Confirm in Telegram</a></div>' +
-        '<p class="tg-pending" role="status"><span class="tg-pending-dot" aria-hidden="true"></span>Press <strong>Start</strong> in the bot, then come back. This page notices by itself.</p>'
+      ? '<div class="actions"><a class="btn-primary tg-required-btn" data-telegram href="' + tgLink + '" target="_blank" rel="noopener">Confirm in Telegram</a></div>' +
+        '<p class="tg-pending" role="status"><span class="tg-pending-dot" aria-hidden="true"></span>Press <strong>Start</strong> in the bot, then <strong>Back to the website</strong>. The Telegram tab closes by itself.</p>'
       : "") +
     (pending
       ? ""

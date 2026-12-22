@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; font-src 'self'; connect-src 'self'; img-src 'self' data:;">
+  <meta name="robots" content="noindex">
+  <meta name="theme-color" content="#12213a">
+  <title>My page, Mock Test</title>
+  <link rel="preload" href="/fonts/geist-variable.woff2" as="font" type="font/woff2" crossorigin>
+  <script>try{var t=localStorage.getItem('theme');document.documentElement.dataset.theme=t||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light')}catch(e){}</script>
+  <link rel="stylesheet" href="/account.css">
+  <link rel="stylesheet" href="/me.css">
+</head>
+<body>
+  <header class="top">
+    <a class="mark" href="/">Mock Test</a>
+    <nav><a href="/register">Register</a><button type="button" id="theme">Dark</button><button type="button" id="out" hidden>Sign out</button></nav>
+  </header>
+  <main id="page" tabindex="-1"><div class="me-load" aria-label="Loading"><i></i><i></i><i></i></div></main>
+  <div id="tip" role="tooltip" hidden></div>
+  <p id="say" class="sr" role="status"></p>
+  <noscript><p style="padding:40px">This page needs JavaScript.</p></noscript>
+  <script src="/stats.js"></script>
+  <script src="/account.js"></script>
+  <script src="/me.js"></script>
+</body>
+</html>

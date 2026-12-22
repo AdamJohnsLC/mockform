@@ -1,0 +1,19 @@
+/* The sign-in window, the same on every page. */
+.acc { width: min(440px, calc(100vw - 24px)); max-width: none; margin: auto; padding: 0; border: 0; border-radius: 6px; background: #fff; color: #0f1c33; font: 16px/1.5 Geist, system-ui, sans-serif; box-shadow: 0 30px 80px rgba(5, 12, 26, .5); }
+.acc::backdrop { background: rgba(6, 13, 27, .66); }
+.acc[open] { animation: acc-in .32s cubic-bezier(.2, .8, .2, 1); } @keyframes acc-in { from { opacity: 0; transform: translateY(18px) scale(.98); } }
+.acc-card { padding: 26px 28px 24px; } .acc h2 { margin: 0 0 16px; font-size: 24px; font-weight: 640; letter-spacing: -.015em; }
+.acc-x { float: right; padding: 5px 10px; border: 1px solid #cdd6e4; border-radius: 4px; background: none; color: inherit; font: inherit; font-size: 14px; cursor: pointer; }
+.acc-steps { margin: 0 0 20px; padding: 0; list-style: none; counter-reset: s; }
+.acc-steps li { position: relative; padding: 0 0 14px 40px; counter-increment: s; }
+.acc-steps li::before { content: counter(s); position: absolute; left: 0; top: 0; width: 25px; height: 25px; border: 1.5px solid #1f5fbf; border-radius: 4px; color: #1f5fbf; font-size: 14px; font-weight: 600; line-height: 22px; text-align: center; transition: background .3s, color .3s; }
+.acc-steps li:not(:last-child)::after { content: ""; position: absolute; left: 12px; top: 27px; bottom: 2px; width: 1.5px; background: #cdd6e4; }
+.acc[data-at=open] li:nth-child(1)::before, .acc[data-at=asked] li:nth-child(-n+2)::before, .acc.in li::before { background: #1f5fbf; color: #fff; }
+.acc-go { display: block; padding: 13px; border-radius: 4px; background: #1f5fbf; color: #fff; font-weight: 600; text-align: center; text-decoration: none; transition: background .2s; } .acc-go:hover { background: #184f9f; } .acc-go.off { opacity: .55; pointer-events: none; }
+.acc-say { min-height: 24px; margin: 10px 0 0; color: #45536c; font-size: 14.5px; }
+.acc-code { display: grid; grid-template-columns: 1fr auto; gap: 8px; margin-top: 12px; padding-top: 16px; border-top: 1px solid #dbe1eb; } .acc-code label { grid-column: 1 / -1; color: #45536c; font-size: 14.5px; }
+.acc-code input { min-width: 0; padding: 10px 12px; border: 1px solid #aebbd0; border-radius: 4px; background: #fff; color: inherit; font: 600 18px/1.2 Geist, system-ui, sans-serif; letter-spacing: .1em; font-variant-numeric: tabular-nums; }
+.acc-code button { padding: 0 18px; border: 0; border-radius: 4px; background: #12213a; color: #fff; font: inherit; font-weight: 600; cursor: pointer; }
+.acc :focus-visible { outline: 3px solid #8db7f2; outline-offset: 2px; }
+[data-theme=dark] .acc { background: #111c32; color: #edf1f8; } [data-theme=dark] .acc :is(.acc-say, .acc-code label) { color: #9dabc4; } [data-theme=dark] .acc-code { border-color: #22304b; } [data-theme=dark] .acc-code input { background: #0a1222; border-color: #41567d; } [data-theme=dark] .acc-code button { background: #6fa4ee; color: #0a1222; } [data-theme=dark] .acc-steps li:not(:last-child)::after { background: #2c3c5b; } [data-theme=dark] .acc-steps li::before { color: #8db7f2; border-color: #6fa4ee; }
+@media (prefers-reduced-motion: reduce) { .acc[open] { animation: none; } }

@@ -86,7 +86,7 @@
   };
   function find(text) {
     show("find", 400);
-    links(el("a", { href: "/" }, "Registration"), el("a", { href: "/#/admin" }, "Staff"));
+    links(el("a", { href: "/me" }, "My page"), el("a", { href: "/register" }, "Register"), el("a", { href: "/register#/admin" }, "Staff"));
     var cn = el("input", { name: "cn", inputMode: "numeric", autocomplete: "off", maxLength: 6 });
     var phone = el("input", { name: "phone", type: "tel", autocomplete: "tel", maxLength: 20, placeholder: "90 123 45 67" });
     var err = el("p", { class: "err", role: "alert" }, text || ""), go = el("button", { class: "btn" }, "Show my results");
@@ -216,7 +216,7 @@
   }
   function board() {
     var me = show("board", 290), all = null, prev = {}, when = "", q = "", sort = "at", down = true, sig = "", opened = "", heads = {};
-    links(el("a", { href: "/#/admin" }, "Admin"));
+    links(el("a", { href: "/register#/admin" }, "Admin"));
     var facts = el("header", { class: "facts" }, el("h1", {}, "Results")), body = el("tbody"), empty = el("p", { class: "empty" }, "Loading…");
     var box = el("div", { class: "when", role: "group", "aria-label": "Period" });
     var search = el("input", { type: "search", placeholder: "Name, number or test", "aria-label": "Search", oninput: function () { q = search.value.trim().toLowerCase(); rows(); } });
