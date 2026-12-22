@@ -181,3 +181,29 @@ test("a full room handing in at once: every result is kept", async () => {
   await Promise.all(Array.from({ length: 20 }, (_, i) => submit(i % 2 ? w.pc : w.phone, { CandidateNumber: String(200000 + i), AttemptID: "attempt-" + (1000 + i), Listening: "6,0", Reading: "-", Stage: "listening" })));
   assert.equal((await adminGet(w.pc, "/api/admin/live")).json.live.length, 20);
 });
+
+test("the backup copy never misses a change made while it is being written", async () => {
+  const m = new Map(), kv = new Map();
+  let during = null, fail = false;
+  const storage = {
+    async get(k) { return Array.isArray(k) ? new Map(k.filter((x) => m.has(x)).map((x) => [x, m.get(x)])) : m.get(k); },
+    async put(k, v) { if (typeof k === "object") for (const x in k) m.set(x, k[x]); else m.set(k, v); },
+    async delete(k) { for (const x of [].concat(k)) m.delete(x); },
+    async list({ prefix = "" } = {}) { return new Map([...m].filter(([k]) => k.startsWith(prefix))); },
+    async getAlarm() { return null; }, async setAlarm() {},
+  };
+  const MOCK_DB = {
+    async get(k) { return kv.get(k) ?? null; },
+    async put(k, v) { if (fail) throw new Error("busy"); kv.set(k, v); if (during) { const f = during; during = null; await f(); } },
+  };
+  const r = new mod.Roster({ storage, blockConcurrencyWhile: (f) => f() }, { MOCK_DB });
+  const save = (v) => r.fetch(new Request("https://roster/", { method: "POST", body: JSON.stringify({ op: "put", key: "LiveResults", value: v }) }));
+  await save('{"a":1}');
+  during = () => save('{"a":2}');
+  await r.alarm(); await r.alarm();
+  assert.equal(kv.get("LiveResults"), '{"a":2}');
+  await save('{"a":3}'); fail = true;
+  await assert.rejects(() => r.alarm());
+  fail = false; await r.alarm();
+  assert.equal(kv.get("LiveResults"), '{"a":3}', "a failed copy is made again");
+});

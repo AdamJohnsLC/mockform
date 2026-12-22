@@ -220,11 +220,12 @@ export class Roster {
     }
     return (this.mem[key] = raw);
   }
-  async write(key, raw) {
+  async write(key, raw, changed) {
     const st = this.state.storage, was = (await st.get("n:" + key)) || 0, all = {};
     let n = 0;
     if (raw !== null) for (let i = 0; i === 0 || i < raw.length; i += PART) all["v:" + key + ":" + n++] = raw.slice(i, i + PART);
     all["n:" + key] = n;
+    if (changed) all["dirty:" + key] = 1; // the KV copy is behind
     await st.put(all);
     if (was > n) await st.delete(Array.from({ length: was - n }, (_, i) => "v:" + key + ":" + (n + i)));
     this.mem[key] = raw;
@@ -240,9 +241,8 @@ export class Roster {
           let next = op === "delete" ? null : value;
           if (op === "put" && now !== null && seen && seen.length && !(seen.length === 1 && seen[0] === now)) next = mergeLists(key, seen, wrote, value, now);
           if (next !== now) {
-            await this.write(key, next);
+            await this.write(key, next, true);
             now = next;
-            await this.state.storage.put("dirty:" + key, 1);
             if (!(await this.state.storage.getAlarm())) await this.state.storage.setAlarm(Date.now() + 5000);
           }
         }
@@ -257,8 +257,10 @@ export class Roster {
   async alarm() {
     for (const k of (await this.state.storage.list({ prefix: "dirty:" })).keys()) {
       const key = k.slice(6), raw = await this.read(key);
-      if (raw === null) await this.env.MOCK_DB.delete(key); else await this.env.MOCK_DB.put(key, raw);
+      // Cleared first: a change that arrives during the copy marks the list again.
       await this.state.storage.delete(k);
+      try { if (raw === null) await this.env.MOCK_DB.delete(key); else await this.env.MOCK_DB.put(key, raw); }
+      catch (e) { await this.state.storage.put(k, 1); throw e; } // the alarm is run again
     }
   }
 }
@@ -617,6 +619,11 @@ async function handleTestKey(env, body) {
   // A page built from other content than the key was made for must not be marked with it.
   const want = keys.contentHashes && keys.contentHashes[module];
   if (want && b.contentHash && String(b.contentHash) !== want) {
+    // A test that was opened before it was updated, or a PC that still has the old copy
+    // saved, is marked with the key of that older version.
+    const hash = String(b.contentHash);
+    const older = /^\w{8,64}$/.test(hash) ? await env.MOCK_DB.get("testkey:" + testId + "@" + module + "@" + hash, "json") : null;
+    if (older && older.key) return jsonResp({ ok: true, key: older.key }, 200);
     return jsonResp({ ok: false, error: "CONTENT_MISMATCH" }, 409);
   }
   return jsonResp({ ok: true, key: keys[module] }, 200);

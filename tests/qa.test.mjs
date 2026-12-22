@@ -824,6 +824,10 @@ test("test keys are served only for a known test and module, and only for matchi
   assert.equal(ok.status, 200, ok.text);
   assert.deepEqual(ok.json.key, { 1: "TRUE" });
   assert.equal((await call(env, { method: "POST", path: "/api/tests/key", body: { testId: "test-1", module: "reading", contentHash: "other" } })).status, 409);
+  // The version from before an update still has its own key.
+  await env.MOCK_DB.put("testkey:test-1@reading@0ld0ld0ld0", JSON.stringify({ key: { 1: "FALSE" } }));
+  assert.deepEqual((await call(env, { method: "POST", path: "/api/tests/key", body: { testId: "test-1", module: "reading", contentHash: "0ld0ld0ld0" } })).json.key, { 1: "FALSE" });
+  assert.equal((await call(env, { method: "POST", path: "/api/tests/key", body: { testId: "test-1", module: "reading", contentHash: "../../x@y" } })).status, 409);
   assert.equal((await call(env, { method: "POST", path: "/api/tests/key", body: { testId: "test-1", module: "listening" } })).status, 404);
   assert.equal((await call(env, { method: "POST", path: "/api/tests/key", body: { testId: "../Registrations", module: "reading" } })).status, 400);
   assert.equal((await call(env, { method: "POST", path: "/api/tests/key", body: { testId: "test-1", module: "Registrations" } })).status, 400);
