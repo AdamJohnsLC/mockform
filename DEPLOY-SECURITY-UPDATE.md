@@ -123,3 +123,10 @@ node --test tests/qa.test.mjs
 ```
 
 50 tests (31 original + 19 new).
+
+## Registrations and results: one store (December 2026)
+
+Registrations, results, test history, assignments and Telegram links are kept in
+the Durable Object `Roster`. It copies itself into KV about 5 seconds after a
+change. KV is only a backup now: **an edit made directly in KV is overwritten.**
+Use the admin console. The first request after the update fills the object from KV.
