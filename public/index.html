@@ -22,6 +22,7 @@
     })();
   </script>
   <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="site.css">
   <script>
     // Telegram's in-app browser is slow and drops sessions. Hand the page to
     // Chrome once per tab session on Android, and offer a manual button.
@@ -72,30 +73,38 @@
   </script>
 </head>
 <body>
-  <button id="theme-toggle-btn" class="theme-toggle-fab" type="button" aria-label="Toggle theme"></button>
   <div id="app">
-    <header class="header">
-      <div class="header-eyebrow">Candidate registration</div>
-      <h1 class="header-title" id="app-title" onclick="onHeaderClick()">Register once. Stay informed for every test.</h1>
-      <p id="header-subtitle" class="header-subtitle">Your registration follows the current test cycle — when a new test opens, your profile carries over and you pick a seat for the new date.</p>
-    </header>
-    <div id="cycle-status" class="cycle-status" role="status" aria-live="polite"></div>
-    <main id="main">
-      <div class="loading-screen" aria-busy="true">
-        <div class="skeleton-row"><div><div class="skeleton-bar sk-name" style="width:56%"></div><div class="skeleton-bar sk-meta" style="width:34%"></div></div><div class="skeleton-bar sk-btn"></div></div>
-        <div class="skeleton-row"><div><div class="skeleton-bar sk-name" style="width:46%"></div><div class="skeleton-bar sk-meta" style="width:28%"></div></div><div class="skeleton-bar sk-btn"></div></div>
-        <div class="loading-text">Checking seat availability…</div>
+    <header class="side" id="side">
+      <div class="side-top">
+        <a class="mark" href="/">Mock Test</a>
+        <nav><a href="/results">My results</a><button id="theme-toggle-btn" type="button" aria-label="Toggle theme"></button></nav>
       </div>
-    </main>
-    <footer class="site-footer">
-      <span class="venue">Venue — 24th School Branch ·
-        <a href="https://maps.app.goo.gl/TTibuZHDg4HzDf4E8" target="_blank" rel="noopener">Open map</a>
-      </span>
-      <a class="admin-link" href="/results">My results</a>
-      <a class="admin-link" href="https://t.me/ajmockbot?start=register" target="_blank" rel="noopener">Register in Telegram</a>
-      <a class="admin-link admin-fab" id="adminFab" href="#/admin">Admin console</a>
-    </footer>
+      <div class="side-head">
+        <h1 id="app-title" tabindex="-1" onclick="onHeaderClick()">Choose your test time</h1>
+        <p id="header-subtitle"></p>
+      </div>
+      <p id="day-date" class="day-date"></p>
+      <div id="day" class="day" aria-hidden="true" hidden></div>
+      <div id="cycle-status" class="cycle-status" role="status" aria-live="polite"></div>
+    </header>
+    <div class="col">
+      <ol id="steps" class="steps" aria-label="Steps" hidden></ol>
+      <main id="main">
+        <div class="loading-screen" aria-busy="true">
+          <div class="skeleton-row"><div class="skeleton-bar sk-name" style="width:56%"></div></div>
+          <div class="skeleton-row"><div class="skeleton-bar sk-name" style="width:46%"></div></div>
+          <p class="loading-text">Checking which seats are free…</p>
+        </div>
+      </main>
+      <footer class="site-footer">
+        <a href="https://maps.app.goo.gl/TTibuZHDg4HzDf4E8" target="_blank" rel="noopener">24th School Branch, open the map</a>
+        <a href="https://t.me/ajmockbot?start=register" target="_blank" rel="noopener">Register in Telegram</a>
+        <a id="adminFab" href="#/admin">Admin</a>
+      </footer>
+    </div>
   </div>
+  <script src="day.js"></script>
+  <script src="overview.js"></script>
   <script src="admin.js"></script>
   <script src="app.js"></script>
 </body>

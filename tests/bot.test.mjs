@@ -223,7 +223,7 @@ test("sending results: only new ones, only to proven chats, others are asked to 
   reset();
   assert.equal((await admin(env, "send-results-notifications", {})).json.sentCount, 0, "nothing twice");
   assert.equal(textsTo(11).length + textsTo(22).length, 0);
-  assert.equal((await admin(env, "send-results-notifications", { all: true, since: Date.now() })).json.sentCount, 1, "unless asked for");
+  assert.equal((await admin(env, "send-results-notifications", { all: true, since: Date.now() + 1 })).json.sentCount, 1, "unless asked for");
 });
 
 test("a blocked chat does not hold up the sending of results", async () => {

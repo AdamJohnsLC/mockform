@@ -130,6 +130,35 @@ function buildRegistrationsTable(rows) {
   return { headers, rows: values };
 }
 
+// The Results sheet shows each candidate's phone for the staff. It exists only there: rows
+// read back lose it at once, so no list of results kept here ever carries a phone number.
+const RESULT_TEXT_COLUMNS = ["CandidateNumber", "Phone"];
+function resultForSheet(record, phone) {
+  const shown = formatPhoneForSheet(normPhone9(phone) || "");
+  return shown ? Object.assign({}, record, { Phone: shown }) : record;
+}
+async function readResultsSheet(env, db, ctx, path) {
+  const gas = await gasCall(env, { method: "GET", sheet: "Results", path: path || "" });
+  if (!gas.ok || !Array.isArray(gas.body)) return gas;
+  const bare = gas.body.filter((r) => r && r.CandidateNumber && r.TestID && !String(r.Phone || "").trim());
+  const body = gas.body.map((r) => { const { Phone, phone, ...rest } = r || {}; return rest; });
+  // Rows from before the column existed get their phone too, a few at a time.
+  if (bare.length && ctx && typeof ctx.waitUntil === "function") {
+    ctx.waitUntil((async () => {
+      const dir = await candidateDirectory(db);
+      const todo = bare.filter((r) => (dir[String(r.CandidateNumber).trim()] || {}).phone).slice(-8);
+      for (const r of todo) {
+        const cn = String(r.CandidateNumber).trim();
+        await gasCall(env, {
+          method: "UPSERT", sheet: "Results",
+          body: { match: ["CandidateNumber", "TestID"], textColumns: RESULT_TEXT_COLUMNS, data: resultForSheet({ CandidateNumber: cn, TestID: r.TestID }, dir[cn].phone) },
+        });
+      }
+    })().catch((e) => console.error("Phones not added to the Results sheet", String(e))));
+  }
+  return Object.assign({}, gas, { body });
+}
+
 async function syncRegistrationsMirror(env, rows, version) {
   const table = buildRegistrationsTable(rows);
   return gasCallWithRetry(env, {
@@ -1067,7 +1096,7 @@ async function handleResultSubmit(env, body, ctx) {
   const sync = gasCallWithRetry(env, {
     method: "UPSERT",
     sheet: "Results",
-    body: { match: ["CandidateNumber", "TestID"], textColumns: ["CandidateNumber"], data: record },
+    body: { match: ["CandidateNumber", "TestID"], textColumns: RESULT_TEXT_COLUMNS, data: resultForSheet(record, reg ? reg.Phone || reg.phone : ledger[cn] && ledger[cn].p) },
   });
   // The page uploads the result document at the same moment; fetch our copy so
   // the bot can send it instantly.
@@ -1277,6 +1306,7 @@ async function handleKV(request, env, subPath, qsParams, parsedBody, ctx) {
           updated: updated ? 1 : 0,
           candidateNumber: candidateNumber,
           linkToken: (existingRow ? existingRow.LinkToken : payload.LinkToken) || "",
+          holdMinutes: await pendingHoldMinutes(db),
           confirmed: false,
           requiresTelegram: true,
         }),
@@ -1480,7 +1510,7 @@ async function handleKV(request, env, subPath, qsParams, parsedBody, ctx) {
       // Pull latest teacher edits directly from Google Sheets "Results" tab if configured
       if (targetUrl && !targetUrl.includes("PASTE_YOUR_WEB")) {
         try {
-          const gas = await gasCall(env, { method: "GET", sheet: "Results", path: subPath });
+          const gas = await readResultsSheet(env, db, ctx, subPath);
           if (gas.ok) {
             const freshData = gas.body;
             if (Array.isArray(freshData) && freshData.length > 0) {
@@ -1572,7 +1602,7 @@ async function handleKV(request, env, subPath, qsParams, parsedBody, ctx) {
               await gasCallWithRetry(env, {
                 method: "UPSERT",
                 sheet: "Results",
-                body: { match: ["CandidateNumber", "TestID"], textColumns: ["CandidateNumber"], data: record },
+                body: { match: ["CandidateNumber", "TestID"], textColumns: RESULT_TEXT_COLUMNS, data: resultForSheet(record, candReg && (candReg.Phone || candReg.phone)) },
               });
             } catch (e) {
               console.error("Results sheet GAS sync error:", e);
@@ -2230,7 +2260,7 @@ function resultMessage(row, title) {
 // One candidate's fresh marks from the teacher's sheet; writes only on a change.
 async function refreshScores(env, db, cn) {
   if (!gasUrl(env)) return null;
-  const gas = await gasCall(env, { method: "GET", sheet: "Results" });
+  const gas = await readResultsSheet(env, db);
   if (!gas.ok || !Array.isArray(gas.body)) return null;
   const mine = gas.body.map((r) => normResultRow(r)).filter((r) => r.CandidateNumber === cn);
   if (!mine.length) return null;
@@ -2982,7 +3012,7 @@ async function pushResults(env, opts) {
   let rows = (await db.get("Results", "json")) || [];
   if (!Array.isArray(rows)) rows = [];
   if (o.refresh && gasUrl(env)) {
-    const gas = await gasCall(env, { method: "GET", sheet: "Results", path: "" });
+    const gas = await readResultsSheet(env, db);
     if (gas.ok && Array.isArray(gas.body) && gas.body.length) {
       rows = await withLiveResults(db, gas.body.map((r) => Object.assign({}, r, normResultRow(r))));
       await db.put("Results", JSON.stringify(rows));

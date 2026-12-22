@@ -44,7 +44,6 @@ var submitting = false;
 var loadError = false;
 var loadErrorMsg = "";
 var newSlotChoice = null;
-var hasAnimatedCards = false; // only animate cards on first appearance
 // --- Admin & deadline ---
 // The admin password is checked by the Worker (ADMIN_PASSWORD_HASH secret).
 // No hash ships with this file any more: it used to, so anyone could read it.
@@ -62,7 +61,8 @@ var adminStatus = "";
 var deadline = null; // Date object or null
 var testDate = null; // Date object for actual test day (Bot Reminders)
 var cleanupDelayDays = 2; // Auto-cleanup delay in days
-var adminActiveTab = "deadline"; // 'deadline' or 'sessions'
+var adminActiveTab = "home"; // see ADMIN_NAV in overview.js
+try { adminActiveTab = sessionStorage.getItem("adminTab") || "home"; } catch (e) {}
 var adminSessionDraft = null; // working copy while editing sessions
 var adminFailedAttempts = 0;
 var adminSaveTimer = null;
@@ -447,7 +447,8 @@ function isMSSession(slotId) {
 // --- Input handlers ---
 function attachNameHandler() {
   var el = document.getElementById("inp-name");
-  if (!el) return;
+  if (!el || el.watched) return;
+  el.watched = true;
   el.addEventListener("input", function () {
     var hasCyrillic = /[\u0400-\u04FF]/.test(el.value);
     var clean = el.value.replace(/[^a-zA-Z '\-]/g, "");
@@ -476,7 +477,8 @@ function attachNameHandler() {
 
 function attachPhoneHandler() {
   var el = document.getElementById("inp-phone");
-  if (!el) return;
+  if (!el || el.watched) return;
+  el.watched = true;
   el.addEventListener("keydown", function (e) {
     if ([8, 9, 37, 38, 39, 40, 46, 35, 36].indexOf(e.keyCode) !== -1) return;
     if (e.ctrlKey || e.metaKey) return;
@@ -514,15 +516,15 @@ async function fetchWithRetry(url, opts) {
 }
 
 // Other people book too, on the website and in the bot: the numbers on screen follow.
-async function followSeats() {
-  if (registrationMode === "regular" || document.hidden || (step !== 1 && step !== 6)) return;
+async function followSeats(admin) {
+  if (registrationMode === "regular" || document.hidden || (admin !== true && step !== 1 && step !== 6)) return;
   try {
     var res = await fetch(API + "?sheet=Seats", { cache: "no-store" });
     var rows = res.ok ? await res.json() : null;
     if (!Array.isArray(rows)) return;
     var before = JSON.stringify(seats);
     applySeatRows(rows);
-    if (JSON.stringify(seats) === before || (step !== 1 && step !== 6)) return;
+    if (JSON.stringify(seats) === before || (step !== 1 && step !== 6)) return; // the admin page draws itself
     if (form.speak && speakPoolRemaining(speakPoolId(form.speak)) <= 0) form.speak = null;
     render();
   } catch (e) {}
@@ -632,14 +634,14 @@ async function loadSeats() {
             var matchedSlot = SLOTS.find(function (s) {
               return s.label === serverReg.Session || sheetTime(s.label) === serverReg.Session;
             });
-            var updatedRegData = {
+            var updatedRegData = Object.assign({}, existing, {
               name: serverReg.Name || serverReg.name || existing.name,
               phone: existing.phone,
               slotId: matchedSlot ? matchedSlot.id : existing.slotId,
               slotLabel: serverReg.Session || existing.slotLabel,
               school: serverReg.School || serverReg.school || existing.school,
               candidateNumber: serverReg.CandidateNumber || serverReg.candidatenumber || existing.candidateNumber,
-            };
+            });
             var serverEt = serverReg.ExamType || serverReg.examtype;
             if (serverEt) {
               updatedRegData.examType = String(serverEt).toLowerCase() === "speaking" ? "speaking" : "main";
@@ -674,6 +676,7 @@ async function loadSeats() {
     adminStatus = "";
   }
   render();
+  adminStart();
 }
 
 async function addRegistration(payload) {
@@ -955,58 +958,13 @@ function getDoorsOpenTime(label) {
   return "";
 }
 
-function renderProgressBar(activeStep) {
-  // Confirming in the Telegram bot is mandatory, so it is always the last
-  // step: the bar must never look complete before that is done.
-  var names;
-  var current;
-  if (registrationMode === "regular") {
-    names = ["Your details", "Telegram"];
-    current = 0;
-  } else {
-    // Show the speaking step whenever at least one session has speaking
-    // enabled. Before the student picks a session we don't know which they'll
-    // choose, so we optimistically show it if any speaking session exists.
-    var anyMS = SLOTS.some(function (s) {
-      return s.speakingEnabled !== false && Number(s.teachers) > 0;
-    });
-    var hasSpeakStep = form.slot ? isMSSession(form.slot) : anyMS;
-    names = hasSpeakStep
-      ? ["Session", "Speaking", "Details", "Telegram"]
-      : ["Session", "Details", "Telegram"];
-    current = activeStep === 1 ? 0 : activeStep === 6 ? 1 : names.length - 2;
-  }
-  var labels = "";
-  for (var i = 0; i < names.length; i++) {
-    labels +=
-      "<span" + (i === current ? ' class="current"' : "") + ">" +
-      (i + 1) + " \u00b7 " + names[i] +
-      "</span>";
-  }
-  var widthPct = Math.round(((current + 1) / names.length) * 100);
 
-  return (
-    '<div class="dl-progress-wrap">' +
-    '<div class="dl-progress-labels">' + labels + '</div>' +
-    '<div class="dl-progress">' +
-    '<div class="dl-progress-fill" style="width:' + widthPct + '%"></div>' +
-    '</div>' +
-    '</div>'
-  );
-}
 
 // Shown just above the reserve button: this form does not finish a
 // registration, so the mandatory bot step is announced before the student
 // commits instead of surprising them on the next screen.
 function tgNextStepNote() {
-  return (
-    '<div class="next-step-note">' +
-    '<span class="next-step-badge" aria-hidden="true">Next step</span>' +
-    '<span class="next-step-text">' +
-    '<strong>One more step after this.</strong> Reserving holds your seat; it is only confirmed once you open our <strong>Telegram bot</strong> and press <strong>Start</strong>. It takes a few seconds.' +
-    '</span>' +
-    '</div>'
-  );
+  return '<p class="next-step-note">This holds your seat. To keep it, press <strong>Start</strong> in our Telegram bot on the next screen.</p>';
 }
 
 // --- Render functions ---
@@ -1055,8 +1013,6 @@ function renderCycleNotice() {
   }
   return (
     '<div class="cycle-panel">' +
-      '<div class="cycle-panel-eyebrow">New test cycle</div>' +
-      '<h2 class="cycle-panel-title">A new test has opened.</h2>' +
       '<p class="cycle-panel-body">' +
         (oldDate
           ? "Your registration was for the " + esc(oldDate) + " test. "
@@ -1121,99 +1077,62 @@ function renderStep1() {
     }
   }
   
-  var progressHtml = renderProgressBar(1);
   
   var cards = SLOTS.map(function (s) {
-    var mainRem = seats[s.id] !== undefined ? Number(seats[s.id]) : getMaxSeats(s.id);
-    var rem = mainRem;
-    var slotMax = getMaxSeats(s.id);
-    var urgentThreshold = Math.max(1, Math.ceil(slotMax * 0.2));
-    var isFull = rem <= 0;
-    var isSel = form.slot === s.id;
-    var isUrgent = rem <= urgentThreshold && !isFull;
-    var cls = ["time-card", isFull ? "full" : "", isSel ? "selected" : "", !hasAnimatedCards ? "animate-in" : "", isUrgent ? "urgent" : ""]
-      .filter(Boolean)
-      .join(" ");
-      
-    // Doors open time (15 mins before label)
-    var doorsTimeStr = getDoorsOpenTime(s.label);
-    
-    // Session exam type badge
-    var hasSpeaking = s.speakingEnabled !== false && Number(s.teachers) > 0;
-    var typeBadgeClass = hasSpeaking ? "session-type-badge speaking" : "session-type-badge lr-only";
-    var typeBadgeText = hasSpeaking ? "🗣️ Main + Speaking" : "🎧 Listening & Reading Only";
-    var typeDescText = hasSpeaking ? "Includes 15-min Speaking Interview" : "Listening & Reading Modules (No Speaking)";
-
-    // Badge styling and text
-    var badgeClass = "time-card-badge";
-    var badgeText = s.period;
-    if (isFull) {
-      badgeClass += " full";
-      badgeText = "Full";
-    } else if (isUrgent) {
-      badgeClass += " urgent";
-      badgeText = "Almost full";
-    }
-    
-    var badgeHtml = badgeText ? '<span class="' + badgeClass + '">' + badgeText + '</span>' : "";
-    var typeBadgeHtml = '<span class="' + typeBadgeClass + '">' + typeBadgeText + '</span>';
-    
-    // Count html text
-    var countHtml = isFull 
-      ? '<strong>0</strong> / ' + slotMax + ' seats'
-      : '<strong>' + rem + '</strong> / ' + slotMax + ' seats';
-      
-    // Capsule segments dots (taken dots are filled/taken, avail are empty/avail)
-    var dotHtml = Array.from({ length: slotMax }, function (_, i) {
-      return (
-        '<div class="seat-dot ' +
-        (i < slotMax - rem ? "taken" : "avail") +
-        '"></div>'
-      );
-    }).join("");
-    
-    var onclick = isFull ? "" : "onclick=\"selectSlot('" + s.id + "')\"";
-    
-    return (
-      '<div class="' + cls + '" ' + onclick + '>' +
-      '<span class="time-card-radio"></span>' +
-      '<div class="time-card-content">' +
-      '<div class="time-card-title-row" style="gap:6px;flex-wrap:wrap;align-items:center">' +
-      '<div class="time-label">' + s.label + '</div>' +
-      typeBadgeHtml +
-      badgeHtml +
-      '</div>' +
-      '<div class="time-card-period">' + doorsTimeStr + ' &bull; ' + typeDescText + '</div>' +
-      '</div>' +
-      '<div class="time-card-meter">' +
-      '<div class="time-card-count">' + countHtml + '</div>' +
-      '<div class="seat-dots">' + dotHtml + '</div>' +
-      '</div>' +
-      '</div>'
-    );
+    return sessionCard(s, form.slot === s.id, false, "selectSlot");
   }).join("");
-  
+
   var canNext = form.slot && (seats[form.slot] === undefined || seats[form.slot] > 0);
   return (
     countdownHtml +
     errBanner +
-    progressHtml +
-    '<div class="section-label">Select test session</div>' +
     '<div class="time-grid">' +
     cards +
     "</div>" +
-    '<button class="btn-primary" onclick="goNext()" ' +
-    (canNext ? "" : "disabled") +
-    ">" +
-    "Continue" +
-    '<svg width="14" height="14" viewBox="0 0 14 14" fill="none" style="margin-left: 8px; vertical-align: middle;"><path d="M1 7h12m0 0L8 2m5 5l-5 5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>' +
-    "</button>" +
+    '<div class="actions"><button class="btn-primary" onclick="goNext()" ' + (canNext ? "" : "disabled") + ">" +
+    (form.slot ? "Continue" : "Choose a time") + "</button></div>" +
     (errors.slot
       ? '<div class="error-msg" style="text-align:center;margin-top:8px">' +
         errors.slot +
         "</div>"
       : "")
   );
+}
+
+// A session to choose: when, what, and its seats, each one drawn.
+function sessionCard(s, selected, mine, action) {
+  var max = getMaxSeats(s.id), rem = seats[s.id] !== undefined ? Number(seats[s.id]) : max;
+  var full = rem <= 0 && !mine, few = !full && rem <= Math.max(1, Math.ceil(max * 0.2));
+  var end = toHHMM(toMin(s.label) + (Number(s.mainDuration) || MAIN_DURATION_DEFAULT));
+  var dots = "";
+  for (var i = 0; i < Math.min(max, 60); i++) dots += '<i class="' + (i < max - rem ? "taken" : "") + '"></i>';
+  return (
+    '<div class="time-card' + (full ? " full" : "") + (selected ? " selected" : "") + (mine ? " mine" : "") + (few ? " few" : "") +
+    '" data-key="' + esc(s.id) + '" data-slot="' + esc(s.id) + '"' + (full || mine ? "" : " onclick=\"" + action + "('" + esc(s.id) + "')\"") + ">" +
+    '<div class="tc-time">' + esc(s.label) + "<small>to " + end + "</small></div>" +
+    '<div class="tc-what"><strong>' + (isMSSession(s.id) ? "Full test with speaking" : "Listening and Reading only") + "</strong>" +
+    "<span>" + getDoorsOpenTime(s.label) + "</span></div>" +
+    '<div class="tc-seats"><span>' + (mine ? "Your session" : full ? "Full" : "<b>" + rem + "</b> " + (few ? "left" : "free")) + '</span><div class="seats" aria-hidden="true">' + dots + "</div></div>" +
+    "</div>"
+  );
+}
+
+// Speaking times, before and after the test, with a dot for every free place.
+function speakTimes(si, chosen, current, action) {
+  var mainStart = toMin(si.label), before = "", after = "", open = false;
+  buildSpeakingGrid(SLOTS, dayConfig).forEach(function (g) {
+    if (g.blockedByMain.indexOf(si.id) !== -1) return; // it would overlap this candidate's test
+    var rem = seats[g.poolId] !== undefined ? Number(seats[g.poolId]) : g.capacity, mine = g.label === current;
+    var off = mine || rem <= 0 || g.capacity <= 0, dots = "";
+    if (!off) open = true;
+    for (var i = 0; i < Math.min(g.capacity, 8); i++) dots += '<i class="' + (i < g.capacity - rem ? "taken" : "") + '"></i>';
+    var cell = '<div class="speak-cell' + (off ? " disabled" : "") + (mine ? " mine" : rem <= 0 ? " full" : "") + (chosen === g.label ? " selected" : "") +
+      '" data-key="' + g.label + '" data-speak="' + g.label + '"' + (off ? "" : " onclick=\"" + action + "('" + g.label + "')\"") + ' aria-label="' + g.label + ", " + (mine ? "your time" : off ? "full" : rem + " free") + '">' +
+      '<span class="speak-time">' + g.label + '</span><span class="seats" aria-hidden="true">' + (mine ? "Yours" : off ? "Full" : dots) + "</span></div>";
+    if (toMin(g.label) < mainStart) before += cell; else after += cell;
+  });
+  var group = function (title, cells) { return cells ? '<h2 class="speak-head">' + title + '</h2><div class="speak-grid">' + cells + "</div>" : ""; };
+  return { open: open, html: group("Before your test", before) + group("After your test", after) };
 }
 
 // --- Render step 6: speaking-time grid ---
@@ -1225,75 +1144,15 @@ function renderSpeakingGrid() {
     step = 1;
     return renderStep1();
   }
-  var grid = buildSpeakingGrid(SLOTS, dayConfig);
-  var teachers = Math.max(0, Number(si.teachers) || 0);
-  var mDur = Number(si.mainDuration) || MAIN_DURATION_DEFAULT;
-  var mainStart = toMin(si.label);
-  var mainEnd = mainStart + mDur;
-
-  // Filter OUT unchoosable cells that overlap the candidate's main exam time
-  var choosableGrid = grid.filter(function (g) {
-    return g.blockedByMain.indexOf(si.id) === -1;
-  });
-
-  var cells = choosableGrid.map(function (g) {
-    var rem = seats[g.poolId] !== undefined ? Number(seats[g.poolId]) : g.capacity;
-    var isFull = rem <= 0;
-    var isSelected = form.speak === g.label;
-    var disabled = isFull || g.capacity <= 0;
-    var reason = "";
-    if (isFull) reason = "Full";
-    else if (g.capacity <= 0) reason = "No teachers";
-
-    var cls = ["speak-cell"];
-    if (disabled) cls.push("disabled");
-    if (isSelected) cls.push("selected");
-    if (isFull) cls.push("full");
-
-    var onclick = disabled ? "" : "onclick=\"selectSpeak('" + g.label + "')\"";
-    var title = disabled ? ' title="' + esc(reason) + '"' : "";
-    return (
-      '<div class="' + cls.join(" ") + '"' + onclick + title + '>' +
-      '<div class="speak-time">' + g.label + '</div>' +
-      '<div class="speak-seats">' +
-      (disabled
-        ? esc(reason)
-        : '<strong>' + rem + '</strong>/' + g.capacity + ' seat' + (g.capacity === 1 ? '' : 's')) +
-      '</div>' +
-      '</div>'
-    );
-  }).join("");
-
-  var canNext = !!form.speak;
-  var anyOpen = choosableGrid.some(function (g) {
-    var rem = seats[g.poolId] !== undefined ? Number(seats[g.poolId]) : g.capacity;
-    return rem > 0 && g.capacity > 0;
-  });
-  var progressHtml = renderProgressBar(6);
-  var summary =
-    '<div class="selected-slot-recap"><div>' +
-    '<div style="font-size:11px;font-weight:600;letter-spacing:.08em;text-transform:uppercase;color:var(--muted);margin-bottom:3px">Main exam</div>' +
-    '<div class="recap-time">' + esc(si.label) + ' &mdash; ends ' + toHHMM(mainEnd) + '</div></div>' +
-    '<span class="recap-change" onclick="goBackToStep1()">Change</span></div>';
-
-  var hint =
-    '<div class="speak-hint">Pick a 15-min speaking slot. Greyed cells overlap your main exam, are full, or fall outside the day window. ' +
-    (teachers > 0
-      ? teachers + ' teacher' + (teachers === 1 ? '' : 's') + ' assess in parallel.'
-      : 'Speaking is currently disabled (0 teachers).') +
-    '</div>';
-
+  var times = speakTimes(si, form.speak, null, "selectSpeak");
   return (
-    progressHtml +
-    summary +
-    '<div class="section-label">Choose your speaking time</div>' +
-    hint +
-    '<div class="speak-grid">' + cells + '</div>' +
-    (anyOpen
+    '<div class="selected-slot-recap"><div class="recap-time">Test at ' + esc(si.label) + '</div><span class="recap-change" onclick="goBackToStep1()">Change</span></div>' +
+    times.html +
+    (times.open
       ? ""
-      : '<div class="err-banner" role="status" style="margin-top:12px">No speaking times are left for this session. Go back and choose another session, or ask the desk to add an assessor.</div>') +
-    '<button class="btn-primary" onclick="goSpeakNext()" ' + (canNext ? "" : "disabled") + '>Continue</button>' +
-    '<button class="btn-secondary" onclick="goBackToStep1()">Back</button>'
+      : '<div class="err-banner" role="status">No speaking times are left for this session. Go back and choose another session, or ask the desk to add an assessor.</div>') +
+    '<div class="actions"><button class="btn-primary" onclick="goSpeakNext()" ' + (form.speak ? "" : "disabled") + '>' + (form.speak ? "Continue with " + esc(form.speak) : "Choose a time") + '</button>' +
+    '<button class="btn-secondary" onclick="goBackToStep1()">Back</button></div>'
   );
 }
 
@@ -1355,9 +1214,7 @@ function renderExamType() {
     sLabel(sr, sm2, sut, "ss") +
     "</div>";
   var canCont = examType && (examType === "main" ? mr > 0 : sr > 0);
-  var progressHtml = renderProgressBar(5);
   return (
-    progressHtml +
     '<div class="section-label">Choose exam type — ' +
     esc(si.label) +
     "</div>" +
@@ -1404,30 +1261,25 @@ function renderStep2() {
         "</div>"
       );
     }
-    var progressHtml = renderProgressBar(2);
     var ajSel = form.school === "adam_johns";
     var otSel = form.school === "other";
-    var recapHtml = '<div class="selected-slot-recap"><div>' +
-      '<div style="font-size:11px;font-weight:600;letter-spacing:.08em;text-transform:uppercase;color:var(--muted);margin-bottom:3px">Arrival time</div>' +
-      '<div class="recap-time">' + (arrivalDisp ? esc(arrivalDisp) : 'Not set — ask admin') + '</div></div></div>';
+    var recapHtml = '<div class="selected-slot-recap"><div class="recap-time">' + (arrivalDisp ? "Come at " + esc(arrivalDisp) : "The time will be announced") + "</div></div>";
     var instructionsHtml = instr
       ? '<div class="sched-box"><div class="sched-title">Instructions</div><div style="font-size:13px;line-height:1.5;white-space:pre-wrap">' + esc(instr) + '</div></div>'
       : '';
     return (
-      progressHtml +
       recapHtml +
       instructionsHtml +
-      '<div class="section-label">Your details</div>' +
-      '<div class="field-group"><label class="field-label">Full name</label>' +
+      '<div class="field-group"><label class="field-label" for="inp-name">Full name <small>in Latin letters, as in your passport</small></label>' +
       '<input id="inp-name" class="field-input ' + (errors.name ? "error error-shake" : "") + '" type="text" value="' + esc(form.name) + '" placeholder="e.g. Amir Karimov" maxlength="80" autocomplete="name" />' +
       (errors.name ? '<div class="error-msg" id="err-name">' + errors.name + "</div>" : "") +
       "</div>" +
-      '<div class="field-group"><label class="field-label">Phone number</label>' +
+      '<div class="field-group"><label class="field-label" for="inp-phone">Phone number</label>' +
       '<div class="phone-wrap"><div class="phone-prefix">+998</div>' +
       '<input id="inp-phone" class="field-input ' + (errors.phone ? "error error-shake" : "") + '" type="tel" value="' + esc(form.phone) + '" placeholder="90-999-99-99" maxlength="12" style="flex:1" autocomplete="tel" /></div>' +
       (errors.phone ? '<div class="error-msg" id="err-phone">' + errors.phone + "</div>" : "") +
       "</div>" +
-      '<div class="field-group" style="margin-top:1.25rem"><div class="section-label">Where do you study?</div>' +
+      '<div class="field-group"><div class="field-label">Where do you study?</div>' +
       '<div class="radio-group">' +
       '<div class="radio-card ' + (ajSel ? "selected" : "") + '" data-val="adam_johns" onclick="setSchool(\'adam_johns\')"><div class="radio-circle ' + (ajSel ? "on" : "") + '"></div><span class="radio-text">Adam &amp; John\'s</span></div>' +
       '<div class="radio-card ' + (otSel ? "selected" : "") + '" data-val="other" onclick="setSchool(\'other\')"><div class="radio-circle ' + (otSel ? "on" : "") + '"></div><span class="radio-text">Other school</span></div>' +
@@ -1435,9 +1287,9 @@ function renderStep2() {
       (errors.school ? '<div class="error-msg" id="err-school">' + errors.school + "</div>" : "") +
       "</div>" +
       tgNextStepNote() +
-      '<button class="btn-primary" onclick="submitForm()" ' + (submitting ? "disabled" : "") + ">" +
+      '<div class="actions"><button class="btn-primary" onclick="submitForm()" ' + (submitting ? "disabled" : "") + ">" +
       (submitting ? "Reserving…" : "Reserve my seat") +
-      "</button>"
+      "</button></div>"
     );
   }
 
@@ -1450,42 +1302,13 @@ function renderStep2() {
     errors = {};
     return renderStep1();
   }
-  // Schedule recap for Main+Speaking mode — shows the picked main + speaking times.
-  var schedPill = "";
-  var schedBoxHtml = "";
-  if (isMSSession(form.slot) && form.speak) {
-    var mainStart = toMin(slotInfo.label);
-    var mDur = Number(slotInfo.mainDuration) || MAIN_DURATION_DEFAULT;
-    var spkStart = toMin(form.speak);
-    var ordering = spkStart < mainStart ? "Speaking first" : "Main first";
-    schedPill = '<span class="recap-pill ' + (spkStart < mainStart ? "ps" : "pm") + '">' + ordering + '</span>';
-    schedBoxHtml =
-      '<div class="sched-box"><div class="sched-title">Your schedule</div>' +
-      '<div class="sched-row"><span class="sched-label">Main exam</span><span class="sched-val mv">' +
-      slotInfo.label + ' &ndash; ' + toHHMM(mainStart + mDur) +
-      "</span></div>" +
-      '<div class="sched-row"><span class="sched-label">Speaking slot</span><span class="sched-val sv">' +
-      form.speak + ' &ndash; ' + toHHMM(spkStart + (Number(slotInfo.speakingDuration) || SPEAK_DURATION_DEFAULT)) +
-      "</span></div>" +
-      '<div class="sched-note">All seats are guaranteed — no overlap with your main exam.</div>' +
-      "</div>";
-  }
-  var progressHtml = renderProgressBar(2);
   var ajSel = form.school === "adam_johns";
   var otSel = form.school === "other";
   return (
-    progressHtml +
-    '<div class="selected-slot-recap"><div>' +
-    '<div style="font-size:11px;font-weight:600;letter-spacing:.08em;text-transform:uppercase;color:var(--muted);margin-bottom:3px">Selected session</div>' +
-    '<div class="recap-time">' +
-    slotInfo.label +
-    (slotInfo.period ? " \u2014 " + slotInfo.period : "") +
-    schedPill +
-    "</div></div>" +
-    '<span class="recap-change" onclick="goBack()">Change</span></div>' +
-    schedBoxHtml +
-    '<div class="section-label">Your details</div>' +
-    '<div class="field-group"><label class="field-label">Full name</label>' +
+    '<div class="selected-slot-recap"><div class="recap-time">Test at ' + esc(slotInfo.label) +
+    (isMSSession(form.slot) && form.speak ? ", speaking at " + esc(form.speak) : "") +
+    '</div><span class="recap-change" onclick="goBack()">Change</span></div>' +
+    '<div class="field-group"><label class="field-label" for="inp-name">Full name <small>in Latin letters, as in your passport</small></label>' +
     '<input id="inp-name" class="field-input ' +
     (errors.name ? "error error-shake" : "") +
     '" type="text" value="' +
@@ -1495,7 +1318,7 @@ function renderStep2() {
       ? '<div class="error-msg" id="err-name">' + errors.name + "</div>"
       : "") +
     "</div>" +
-    '<div class="field-group"><label class="field-label">Phone number</label>' +
+    '<div class="field-group"><label class="field-label" for="inp-phone">Phone number</label>' +
     '<div class="phone-wrap"><div class="phone-prefix">+998</div>' +
     '<input id="inp-phone" class="field-input ' +
     (errors.phone ? "error error-shake" : "") +
@@ -1506,7 +1329,7 @@ function renderStep2() {
       ? '<div class="error-msg" id="err-phone">' + errors.phone + "</div>"
       : "") +
     "</div>" +
-    '<div class="field-group" style="margin-top:1.25rem"><div class="section-label">Where do you study?</div>' +
+    '<div class="field-group"><div class="field-label">Where do you study?</div>' +
     '<div class="radio-group">' +
     '<div class="radio-card ' +
     (ajSel ? "selected" : "") +
@@ -1524,12 +1347,12 @@ function renderStep2() {
       : "") +
     "</div>" +
     tgNextStepNote() +
-    '<button class="btn-primary" onclick="submitForm()" ' +
+    '<div class="actions"><button class="btn-primary" onclick="submitForm()" ' +
     (submitting ? "disabled" : "") +
     ">" +
     (submitting ? "Reserving\u2026" : "Reserve my seat") +
     "</button>" +
-    '<button class="btn-secondary" onclick="goBack()">Back</button>'
+    '<button class="btn-secondary" onclick="goBack()">Back</button></div>'
   );
 }
 
@@ -1619,104 +1442,44 @@ function renderManage() {
   }
   if (pending) startTgStatusPolling(reg);
   else stopTgStatusPolling();
+  var cnText = String(reg.candidateNumber || reg.CandidateNumber || reg.candidatenumber || "");
+  var held = pending && reg.heldUntil > Date.now() ? new Date(reg.heldUntil).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" }) : "";
+  var row = function (label, value) { return value ? "<div><dt>" + label + "</dt><dd>" + value + "</dd></div>" : ""; };
   return (
     '<div class="success-screen">' +
+    '<section class="ticket' + (pending ? " held" : " sure") + '" aria-label="Your seat">' +
+      '<div class="ticket-main"><p>Candidate number</p><div class="ticket-no" aria-label="' + esc(cnText) + '">' +
+      cnText.split("").map(function (d, i) { return '<span style="--n:' + i + '">' + esc(d) + "</span>"; }).join("") + "</div>" +
+      "<strong>" + esc(reg.name) + "</strong></div>" +
+      '<div class="ticket-stamp" role="status">' + (pending
+        ? "<span>Held" + (held ? " <br>until " + held : "") + "</span>"
+        : '<svg viewBox="0 0 48 48" fill="none" aria-hidden="true"><circle cx="24" cy="24" r="21"/><path d="M14 25l7 7 14-16"/></svg><span>Confirmed</span>') + "</div>" +
+      "<dl>" +
+        row(reg.regular ? "Arrival" : "Test", esc(slotLabel)) + row("Speaking", esc(speakTime)) + row("Phone", "+998 " + esc(reg.phone)) + row("School", esc(reg.school)) +
+        (reg.regular && (reg.instructions || regularConfig.instructions) ? '<div class="wide"><dt>Instructions</dt><dd>' + esc(reg.instructions || regularConfig.instructions) + "</dd></div>" : "") +
+      "</dl>" +
+    "</section>" +
     (pending
-      ? ""
-      : '<div class="confetti-wrap"><div class="confetti-dot"></div><div class="confetti-dot"></div><div class="confetti-dot"></div><div class="confetti-dot"></div><div class="confetti-dot"></div><div class="confetti-dot"></div><div class="confetti-dot"></div><div class="confetti-dot"></div></div>') +
-    // A pending registration is not a success yet: show the pending clock,
-    // never the green tick, so the screen cannot read as "done".
-    '<div class="success-icon' + (pending ? ' is-pending"' : '"') + '>' +
-    (pending
-      ? '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><polyline points="12 7.5 12 12 15.5 14"/></svg>'
-      : '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>') +
-    '</div>' +
-    '<div class="manage-title">' + (pending ? 'Confirm your seat in Telegram' : 'You&#39;re registered!') + '</div>' +
-    '<div class="manage-sub">' + (pending
-      ? 'Registration is not finished yet. Your seat is held for 45 minutes and only becomes yours once you press <strong>Start</strong> in our Telegram bot.'
-      : 'Your spot is confirmed. Arrive 10 minutes early with your student ID.') + '</div>' +
-    (pending
-      ? '<div class="tg-required" role="region" aria-label="Required: confirm in Telegram">' +
-        '<div class="tg-required-head">' +
-        '<span class="tg-required-badge">Required &middot; final step</span>' +
-        '<span class="tg-required-title">Finish in the Telegram bot</span>' +
-        '</div>' +
-        '<ol class="tg-required-steps">' +
-        '<li><span class="tg-step-num" aria-hidden="true">1</span><span>Tap <strong>Open Telegram bot</strong> below.</span></li>' +
-        '<li><span class="tg-step-num" aria-hidden="true">2</span><span>Press <strong>Start</strong> in the chat so we can match your phone number.</span></li>' +
-        '<li><span class="tg-step-num" aria-hidden="true">3</span><span>Come back to this page &mdash; it confirms by itself.</span></li>' +
-        '</ol>' +
-        '<a class="tg-required-btn" href="' +
-        tgLink +
-        '" target="_blank" rel="noopener"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg>Open Telegram bot</a>' +
-        '<div class="tg-pending" role="status"><span class="tg-pending-dot" aria-hidden="true"></span>Waiting for confirmation&hellip; the page updates by itself</div>' +
-        '</div>'
-      : '') +
-    '<div class="booking-card">' +
-    (pending
-      ? '<div class="booking-status"><span class="booking-status-pill">Not confirmed yet</span><span class="booking-status-note">The seat we are holding for you</span></div>'
-      : '') +
-    '<div class="booking-row"><span class="booking-row-label">Candidate No.</span><span class="booking-row-val" style="font-weight:700;color:var(--primary)">' +
-    esc(reg.candidateNumber || reg.CandidateNumber || reg.candidatenumber || 'N/A') +
-    '</span></div>' +
-    '<div class="booking-row"><span class="booking-row-label">Name</span><span class="booking-row-val">' +
-    esc(reg.name) +
-    "</span></div>" +
-    '<div class="booking-row"><span class="booking-row-label">Session</span><span class="booking-row-val">' +
-    esc(slotLabel) +
-    "</span></div>" +
-    (reg.examType
-      ? '<div class="booking-row"><span class="booking-row-label">Exam type</span><span class="booking-row-val" style="color:' +
-        (reg.examType === "speaking" ? "var(--speak)" : "var(--main)") +
-        '">' +
-        (reg.examType === "speaking" ? "Speaking First" : "Main") +
-        "</span></div>"
+      ? '<div class="actions"><a class="btn-primary tg-required-btn" href="' + tgLink + '" target="_blank" rel="noopener">Confirm in Telegram</a></div>' +
+        '<p class="tg-pending" role="status"><span class="tg-pending-dot" aria-hidden="true"></span>Press <strong>Start</strong> in the bot, then come back. This page notices by itself.</p>'
       : "") +
-    (reg.speakTime
-      ? '<div class="booking-row"><span class="booking-row-label">Speaking time</span><span class="booking-row-val" style="color:var(--speak)">' +
-        esc(speakTime) +
-        ' <span style="font-weight:400;font-size:12px;color:var(--muted)">(est.)</span></span></div>'
-      : "") +
-    (reg.mainTime
-      ? '<div class="booking-row"><span class="booking-row-label">' +
-        (reg.examType === "speaking" ? "Main exam" : "Main exam") +
-        ' time</span><span class="booking-row-val" style="color:var(--main)">' +
-        esc(mainTime) +
-        ' <span style="font-weight:400;font-size:12px;color:var(--muted)">(est.)</span></span></div>'
-      : "") +
-    '<div class="booking-row"><span class="booking-row-label">Phone</span><span class="booking-row-val">+998 ' +
-    esc(reg.phone) +
-    "</span></div>" +
-    '<div class="booking-row"><span class="booking-row-label">School</span><span class="booking-row-val">' +
-    esc(reg.school) +
-    "</span></div>" +
-    // Instructions row appears for Regular registrations (mode-agnostic check)
-    (reg.regular && (reg.instructions || regularConfig.instructions)
-      ? '<div class="booking-row" style="flex-direction:column;align-items:flex-start;gap:6px">' +
-        '<span class="booking-row-label">Instructions</span>' +
-        '<span class="booking-row-val" style="white-space:pre-wrap;font-weight:400;text-align:left">' +
-        esc(reg.instructions || regularConfig.instructions) +
-        '</span></div>'
-      : "") +
-    "</div>" +
     (pending
       ? ""
       : '<div class="tg-card">' +
-        '<div class="tg-card-icon" aria-hidden="true">&#128172;</div>' +
         '<div class="tg-card-copy">' +
-        '<div class="tg-card-title">Get Telegram reminders</div>' +
-        '<div class="tg-card-sub">We&#39;ll message you the evening before your test</div>' +
+        '<div class="tg-card-title">Reminders and results come in Telegram</div>' +
+        '<div class="tg-card-sub">We write the evening before your test</div>' +
         '</div>' +
         '<a class="tg-card-link" href="' + tgLink + '" target="_blank" rel="noopener">Open bot</a>' +
         '</div>') +
-    '<div class="manage-divider" aria-hidden="true"></div>' +
+    '<div class="manage-acts">' +
     (reg.regular || !reg.speakTime
       ? ""
       : isRegistrationClosed()
         ? ""
-        : '<button class="btn-primary" onclick="goChangeSpeakSlot()" style="margin-bottom:8px" ' +
+        : '<button class="btn-secondary" onclick="goChangeSpeakSlot()" ' +
           (submitting ? "disabled" : "") +
-          ">Change my speaking time</button>") +
+          ">Change speaking time</button>") +
     (reg.regular
       ? "" // Regular mode has no session-picking → no Change button
       : isRegistrationClosed()
@@ -1724,18 +1487,18 @@ function renderManage() {
           '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>' +
           '<span>Registration deadline has passed &mdash; session changes are no longer available.</span>' +
           '</div>' +
-          '<button class="btn-green" disabled style="opacity:0.45;cursor:not-allowed">Change my session</button>' +
+          '' +
           ''
-        : '<button class="btn-green" onclick="goChangeSlot()" ' +
+        : '<button class="btn-secondary" onclick="goChangeSlot()" ' +
           (submitting ? "disabled" : "") +
-          ">Change my session</button>") +
+          ">Change session</button>") +
     "" +
     (isRegistrationClosed()
-      ? '<button class="btn-danger" disabled style="opacity:0.45;cursor:not-allowed">Cancel my registration</button>'
+      ? ''
       : '<button class="btn-danger" onclick="cancelRegistration()" ' +
         (submitting ? "disabled" : "") +
-        ">Cancel my registration</button>") +
-    "</div>"
+        ">Cancel my seat</button>") +
+    "</div></div>"
   );
 }
 
@@ -1769,65 +1532,22 @@ function renderChangeSpeak() {
     return renderManage();
   }
 
-  var grid = buildSpeakingGrid(SLOTS, dayConfig);
-  var choosableGrid = grid.filter(function (g) {
-    return g.blockedByMain.indexOf(si.id) === -1;
-  });
-
   var currentSpeak = String(reg.speakTime || "").replace(/ \(est\.\)$/, "").trim();
 
-  var cells = choosableGrid.map(function (g) {
-    var rem = seats[g.poolId] !== undefined ? Number(seats[g.poolId]) : g.capacity;
-    var isMine = g.label === currentSpeak;
-    var isFull = rem <= 0 && !isMine;
-    var isSelected = newSpeakChoice === g.label;
-    var disabled = isFull || g.capacity <= 0 || isMine;
-
-    var reason = "";
-    if (isMine) reason = "Current slot";
-    else if (isFull) reason = "Full";
-    else if (g.capacity <= 0) reason = "No teachers";
-
-    var cls = ["speak-cell"];
-    if (disabled) cls.push("disabled");
-    if (isSelected) cls.push("selected");
-    if (isMine) cls.push("mine");
-    if (isFull) cls.push("full");
-
-    var onclick = disabled ? "" : "onclick=\"selectNewSpeak('" + g.label + "')\"";
-    var title = disabled ? ' title="' + esc(reason) + '"' : "";
-
-    return (
-      '<div class="' + cls.join(" ") + '"' + onclick + title + '>' +
-      '<div class="speak-time">' + g.label + '</div>' +
-      '<div class="speak-seats">' +
-      (isMine
-        ? '<strong style="color:var(--green)">Your slot</strong>'
-        : disabled
-          ? esc(reason)
-          : '<strong>' + rem + '</strong>/' + g.capacity + ' seat' + (g.capacity === 1 ? '' : 's')) +
-      '</div>' +
-      '</div>'
-    );
-  }).join("");
-
+  var times = speakTimes(si, newSpeakChoice, currentSpeak, "selectNewSpeak");
   var canConfirm = !!newSpeakChoice && newSpeakChoice !== currentSpeak;
   var errCard = changeSpeakError
     ? '<div class="err-banner" style="margin-bottom:14px"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg><span>' + esc(changeSpeakError) + '</span></div>'
     : "";
 
   return (
-    '<div class="section-label">Change Speaking Time</div>' +
     errCard +
-    '<div class="selected-slot-recap" style="margin-bottom:16px"><div>' +
-    '<div style="font-size:11px;font-weight:600;letter-spacing:.08em;text-transform:uppercase;color:var(--muted);margin-bottom:3px">Current registration</div>' +
-    '<div class="recap-time">Candidate #' + esc(reg.candidateNumber || reg.CandidateNumber) + ' &bull; ' + esc(reg.slotLabel) + ' &bull; Current Speaking: ' + esc(currentSpeak) + '</div></div></div>' +
-    '<div class="speak-hint">Select a new 15-minute speaking slot for your test day.</div>' +
-    '<div class="speak-grid" style="margin-bottom:20px">' + cells + '</div>' +
-    '<button class="btn-primary" onclick="confirmChangeSpeakSlot()" ' + (canConfirm && !submitting ? "" : "disabled") + '>' +
+    '<div class="selected-slot-recap"><div class="recap-time">Test at ' + esc(plainTime(reg.slotLabel)) + ", speaking now at " + esc(currentSpeak) + "</div></div>" +
+    times.html +
+    '<div class="actions"><button class="btn-primary" onclick="confirmChangeSpeakSlot()" ' + (canConfirm && !submitting ? "" : "disabled") + '>' +
     (submitting ? "Updating speaking time…" : "Confirm new speaking time") +
     '</button>' +
-    '<button class="btn-secondary" onclick="step=3;render()">Cancel</button>'
+    '<button class="btn-secondary" onclick="step=3;render()">Keep my time</button></div>'
   );
 }
 
@@ -1890,95 +1610,22 @@ function renderChangeSlot() {
     ? '<div class="err-banner">Could not load live seat data — please refresh.</div>'
     : "";
   var cards = SLOTS.map(function (s) {
-    var rem = seats[s.id] !== undefined ? Number(seats[s.id]) : getMaxSeats(s.id);
-    var slotMax = getMaxSeats(s.id);
-    var urgentThreshold = Math.max(1, Math.ceil(slotMax * 0.2));
-    var isMine = s.id === reg.slotId;
-    var isFull = rem === 0 && !isMine;
-    var isSel = newSlotChoice === s.id;
-    var isUrgent = rem <= urgentThreshold && !isFull && !isMine;
-    var cls = [
-      "time-card",
-      isFull ? "full" : "",
-      isSel ? "selected" : "",
-      isMine ? "mine" : "",
-      isUrgent ? "urgent" : "",
-    ]
-      .filter(Boolean)
-      .join(" ");
-
-    // Doors open time (15 mins before label)
-    var doorsTimeStr = getDoorsOpenTime(s.label);
-
-    // Badge styling and text
-    var badgeClass = "time-card-badge";
-    var badgeText = s.period;
-    if (isMine) {
-      badgeClass += " mine";
-      badgeText = "Your current slot";
-    } else if (isFull) {
-      badgeClass += " full";
-      badgeText = "Full";
-    } else if (isUrgent) {
-      badgeClass += " urgent";
-      badgeText = "Almost full";
-    }
-    
-    var badgeHtml = badgeText ? '<span class="' + badgeClass + '">' + badgeText + '</span>' : "";
-
-    // Count html text
-    var countHtml = isMine
-      ? '<strong>' + rem + '</strong> / ' + slotMax + ' seats'
-      : isFull
-        ? '<strong>0</strong> / ' + slotMax + ' seats'
-        : '<strong>' + rem + '</strong> / ' + slotMax + ' seats';
-
-    // Capsule segments dots (taken dots are filled/taken, avail are empty/avail)
-    var dotHtml = Array.from({ length: slotMax }, function (_, i) {
-      return (
-        '<div class="seat-dot ' +
-        (i < slotMax - rem ? "taken" : "avail") +
-        '"></div>'
-      );
-    }).join("");
-
-    var onclick =
-      isFull || isMine ? "" : "onclick=\"selectNewSlot('" + s.id + "')\"";
-
-    return (
-      '<div class="' + cls + '" ' + onclick + '>' +
-      '<span class="time-card-radio"></span>' +
-      '<div class="time-card-content">' +
-      '<div class="time-card-title-row">' +
-      '<div class="time-label">' + s.label + '</div>' +
-      badgeHtml +
-      '</div>' +
-      '<div class="time-card-period">' + doorsTimeStr + '</div>' +
-      '</div>' +
-      '<div class="time-card-meter">' +
-      '<div class="time-card-count">' + countHtml + '</div>' +
-      '<div class="seat-dots">' + dotHtml + '</div>' +
-      '</div>' +
-      '</div>'
-    );
+    return sessionCard(s, newSlotChoice === s.id, s.id === reg.slotId, "selectNewSlot");
   }).join("");
   var canConfirm =
     newSlotChoice && newSlotChoice !== reg.slotId &&
     (seats[newSlotChoice] === undefined || seats[newSlotChoice] > 0);
   return (
     errBanner +
-    '<div class="change-slot-title">Change your session</div>' +
-    '<div class="change-slot-sub">Your current slot is highlighted in green. Pick a new one below.</div>' +
-    '<div class="section-label">Available sessions</div>' +
     '<div class="time-grid">' +
     cards +
     "</div>" +
-    '<button class="btn-green" onclick="confirmChangeSlot()" ' +
+    '<div class="actions"><button class="btn-primary" onclick="confirmChangeSlot()" ' +
     (canConfirm && !submitting ? "" : "disabled") +
     ">" +
     (submitting ? "Saving\u2026" : "Confirm new session") +
     "</button>" +
-    '<button class="btn-secondary" onclick="step=3;newSlotChoice=null;render()">Cancel</button>'
+    '<button class="btn-secondary" onclick="step=3;newSlotChoice=null;render()">Keep my session</button></div>'
   );
 }
 
@@ -2001,25 +1648,10 @@ function render() {
     }
   }
 
-  // Subtitle adapts to mode — Regular has no session-picker.
-  var subEl = document.getElementById("header-subtitle");
-  if (subEl) {
-    subEl.textContent = registrationMode === "regular"
-      ? "Enter your details below and we will confirm your seat by phone."
-      : "Pick a session, choose your speaking time, and confirm your details. It takes about two minutes.";
-  }
-
   var el = document.getElementById("main");
-  var eyebrowEl = document.querySelector(".header-eyebrow");
-  if (eyebrowEl) {
-    eyebrowEl.textContent = step === 99 ? "Operations" : "Candidate registration";
-  }
   var html = "";
   if (step === 1) {
     html = renderStep1();
-    if (!hasAnimatedCards) {
-      hasAnimatedCards = true;
-    }
   }
   else if (step === 5) html = renderExamType();
   else if (step === 6) html = renderSpeakingGrid();
@@ -2039,22 +1671,13 @@ function render() {
     html = renderStep1();
   }
 
-  // Wrap in step-view-container for premium view transitions!
-  var stepChanged = (prevStep !== step);
   prevStep = step;
-  var containerClass = "step-view-container" + (stepChanged ? " animate-step" : "");
-  var typing = step === 99 && document.activeElement && document.activeElement.id && el.contains(document.activeElement) ? document.activeElement : null;
-  var kept = typing && { id: typing.id, value: typing.value, from: typing.selectionStart, to: typing.selectionEnd };
-  el.innerHTML = '<div class="' + containerClass + '">' + html + '</div>';
+  var fresh = showScreen(el, html, step === 99 ? "admin " + adminAuthenticated + " " + adminActiveTab + " " + adminBotSubtab : String(step));
   makeCardsAccessible();
-  if (kept && kept.value !== undefined) {
-    var again = document.getElementById(kept.id);
-    if (again) {
-      again.value = kept.value;
-      again.focus({ preventScroll: true });
-      try { again.setSelectionRange(kept.from, kept.to); } catch (e) { /* number and date fields have no cursor */ }
-    }
-  }
+  var here = fresh && document.querySelector(".admin-nav [aria-current]");
+  if (here) here.closest(".admin-nav").scrollLeft = here.offsetLeft - 24; // on a phone the menu is a row
+  updateSide();
+  updateSteps();
 
   if (step === 2) {
     attachNameHandler();
@@ -2082,7 +1705,7 @@ function render() {
 function updateCycleStatus() {
   var el = document.getElementById("cycle-status");
   if (!el) return;
-  if (step === 99) {
+  if (step === 99 || step === 3 || step === 20) { // the ticket says it already
     el.innerHTML = "";
     return;
   }
@@ -2100,11 +1723,11 @@ function updateCycleStatus() {
       // The seat is not the student's yet, so the header must not claim it is.
       cls += " cs-warn";
       text =
-        "Seat held, <strong>not confirmed</strong> — finish in the Telegram bot" +
+        "Your seat is held, <strong>not confirmed yet</strong>" +
         ' · <a href="#step3" onclick="return goManage(event)">Open</a>';
     } else {
       text =
-        "Seat reserved for <strong>" + esc(formatTestDate(testDate)) + "</strong>" +
+        "Your seat is confirmed" + (testDate ? " for <strong>" + esc(formatTestDate(testDate)) + "</strong>" : "") +
         (reg.slotLabel ? " · " + esc(plainTime(reg.slotLabel)) : "") +
         ' · <a href="#step3" onclick="return goManage(event)">Manage booking</a>';
     }
@@ -2114,19 +1737,15 @@ function updateCycleStatus() {
   } else {
     var closeIn = deadline ? deadline.getTime() - Date.now() : null;
     text = deadline
-      ? "Registration open · closes <strong>" + esc(formatDeadline(deadline)) + "</strong>"
-      : "Registration open · test date <strong>" + esc(formatTestDate(testDate)) + "</strong>";
+      ? "Registration is open until <strong>" + esc(formatDeadline(deadline)) + "</strong>"
+      : "Registration is open" + (testDate ? "" : ". The date will be announced");
     if (closeIn !== null && closeIn > 0 && closeIn < 48 * 60 * 60 * 1000) {
       cls += " cs-warn";
-    }
-    if (reg === null && step !== 10) {
-      text += " · takes about two minutes";
     }
   }
   el.className = cls;
   el.innerHTML =
     '<span class="cs-dot" aria-hidden="true"></span>' +
-    '<span class="cs-label">Test cycle</span>' +
     '<span class="cs-text">' + text + "</span>";
 }
 function goManage(ev) {
@@ -2200,16 +1819,8 @@ function showToast(message, type) {
   setTimeout(function () {
     toast.classList.add("toast-out");
     setTimeout(function () { toast.remove(); }, 300);
-  }, 3000);
+  }, type === "error" ? 7000 : 3000);
 }
-
-// --- Escape key handler ---
-document.addEventListener("keydown", function (e) {
-  if (e.key === "Escape" && step === 99) {
-    step = 1;
-    render();
-  }
-});
 
 // --- Actions ---
 function selectSlot(id) {
@@ -2250,7 +1861,7 @@ function goSpeakNext() {
   var pid = speakPoolId(form.speak);
   var rem = seats[pid] !== undefined ? Number(seats[pid]) : null;
   if (rem !== null && rem <= 0) {
-    alert("Sorry, that speaking slot just filled up. Please choose another.");
+    showToast("Sorry, that speaking slot just filled up. Please choose another.", "error");
     form.speak = null;
     render();
     return;
@@ -2280,7 +1891,7 @@ async function goToDetails() {
   }
   var pid = poolId(form.slot, examType);
   if (!(seats[pid] > 0)) {
-    alert("Sorry, that pool just filled up. Please choose again.");
+    showToast("Sorry, that pool just filled up. Please choose again.", "error");
     step = 5;
     render();
     return;
@@ -2295,7 +1906,7 @@ function goChangeExamType() {
   var reg = getRegistration();
   if (!reg || !reg.examType) return;
   if (isRegistrationClosed()) {
-    alert("Registration is closed — you can no longer change your exam type.");
+    showToast("Registration is closed — you can no longer change your exam type.", "error");
     return;
   }
   form.slot = reg.slotId;
@@ -2311,7 +1922,7 @@ async function doExamTypeSwitch(reg, newET) {
     return s.id === reg.slotId;
   });
   if (!slotInfo || !isMSSession(reg.slotId)) {
-    alert("Exam type switching is not available for this session.");
+    showToast("Exam type switching is not available for this session.", "error");
     step = 3;
     render();
     return;
@@ -2474,10 +2085,12 @@ async function submitForm() {
   errors = validate();
   if (Object.keys(errors).length > 0) {
     render();
+    var wrong = document.getElementById(errors.name ? "inp-name" : errors.phone ? "inp-phone" : "");
+    if (wrong) wrong.focus();
     return;
   }
   if (isRegistrationClosed()) {
-    alert("Registration is now closed.");
+    showToast("Registration is now closed.", "error");
     render();
     return;
   }
@@ -2515,6 +2128,7 @@ async function submitForm() {
         instructions: regularConfig.instructions,
         candidateNumber: (rResp && rResp.candidateNumber) || rPayload.CandidateNumber,
         linkToken: (rResp && rResp.linkToken) || "",
+        heldUntil: Date.now() + (Number(rResp && rResp.holdMinutes) || 45) * MS_PER_MINUTE,
       };
       saveRegistration(rReg);
       renewalAttempted = false;
@@ -2531,7 +2145,7 @@ async function submitForm() {
         render();
         offerRenewal();
       } else {
-        alert("Submission failed: " + err.message);
+        showToast("Your seat is not reserved yet: " + err.message, "error");
       }
     }
     return;
@@ -2553,13 +2167,13 @@ async function submitForm() {
   var mainPool = form.slot;
   var spkPool = isMS ? speakPoolId(form.speak) : null;
   if (seats[mainPool] !== undefined && seats[mainPool] <= 0) {
-    alert("Sorry, this session just filled up. Please choose another time.");
+    showToast("Sorry, this session just filled up. Please choose another time.", "error");
     step = 1;
     render();
     return;
   }
   if (spkPool && seats[spkPool] !== undefined && seats[spkPool] <= 0) {
-    alert("Sorry, that speaking slot just filled up. Please choose another.");
+    showToast("Sorry, that speaking slot just filled up. Please choose another.", "error");
     form.speak = null;
     step = 6;
     render();
@@ -2600,6 +2214,7 @@ async function submitForm() {
       school: schoolLabel,
       candidateNumber: (respData && respData.candidateNumber) || payload.CandidateNumber,
       linkToken: (respData && respData.linkToken) || "",
+        heldUntil: Date.now() + (Number(respData && respData.holdMinutes) || 45) * MS_PER_MINUTE,
     };
     if (examTypeStr) regData.examType = examTypeStr.toLowerCase();
     if (isMS) {
@@ -2627,12 +2242,12 @@ async function submitForm() {
       render();
       offerRenewal();
     } else if (err.message === "SESSION_FULL") {
-      alert("Sorry, this main session just filled up. Please choose another session.");
+      showToast("Sorry, this main session just filled up. Please choose another session.", "error");
       await loadSessionConfig();
       step = 1;
       render();
     } else if (err.message === "SPEAKING_SLOT_FULL") {
-      alert("Sorry, that speaking slot just filled up. Please choose another speaking slot.");
+      showToast("Sorry, that speaking slot just filled up. Please choose another speaking slot.", "error");
       await loadSessionConfig();
       form.speak = null;
       step = 6;
@@ -2641,11 +2256,12 @@ async function submitForm() {
       var banner = document.createElement("div");
       banner.className = "err-banner";
       banner.style.marginTop = "1rem";
-      banner.textContent = "Submission failed: " + err.message;
+      banner.textContent = "Your seat is not reserved yet: " + err.message;
       var existing = document.querySelector(".err-banner");
       if (existing) existing.remove();
       var pb = document.querySelector(".btn-primary");
-      if (pb) pb.parentNode.insertBefore(banner, pb);
+      var before = pb && (pb.closest(".actions") || pb);
+      if (before) before.parentNode.insertBefore(banner, before);
     }
   }
 }
@@ -2740,7 +2356,7 @@ async function confirmChangeSlot() {
   // Main pool capacity check (new model: main pool only at this stage).
   var newMainPool = newSlotChoice;
   if (seats[newMainPool] !== undefined && seats[newMainPool] <= 0) {
-    alert("Sorry, that session just filled up. Please choose another.");
+    showToast("Sorry, that session just filled up. Please choose another.", "error");
     render();
     return;
   }
@@ -3294,6 +2910,12 @@ function enterAdmin() {
   adminStatus = "";
   step = 99;
   render();
+  adminStart();
+}
+function adminStart() {
+  if (step !== 99 || !adminAuthenticated) return;
+  adminSwitchTab(adminActiveTab);
+  if (!botHealth) adminLoadBotHealth();
 }
 function routeFromHash() {
   var hash = location.hash || "";
@@ -3303,9 +2925,7 @@ function routeFromHash() {
   }
   if (hash === "#/admin") {
     if (step !== 99) {
-      step = 99;
-      adminStatus = "";
-      render();
+      enterAdmin();
     }
     return;
   }
@@ -3328,73 +2948,6 @@ try {
   window.addEventListener("hashchange", routeFromHash);
   window.addEventListener("popstate", routeFromHash);
 } catch (e) {}
-
-// --- Admin console chrome ---
-var ADMIN_TABS = [
-  ["deadline", "Deadline"],
-  ["sessions", "Sessions"],
-  ["mode", "Mode"],
-  ["students", "Students"],
-  ["results", "Results"],
-  ["candidates", "Candidates"],
-  ["bot", "Bot"],
-];
-function renderAdminChrome(panelHtml) {
-  var remaining = 0;
-  var configured = 0;
-  for (var i = 0; i < SLOTS.length; i++) {
-    var sid = SLOTS[i].id;
-    if (seats[sid] !== undefined) {
-      remaining += Number(seats[sid]) || 0;
-      configured++;
-    }
-  }
-  var totalReg = adminStudents ? adminStudents.length : null;
-  var nav = '<nav class="admin-nav" aria-label="Admin sections">';
-  for (var t = 0; t < ADMIN_TABS.length; t++) {
-    var key = ADMIN_TABS[t][0];
-    var isCurrent = adminActiveTab === key;
-    nav +=
-      '<button type="button" onclick="adminSwitchTab(\'' + key + '\')"' +
-      (isCurrent ? ' aria-current="page"' : "") +
-      ' aria-label="' + ADMIN_TABS[t][1] + '"' +
-      ">" + ADMIN_TABS[t][1] +
-      (key === "students" && totalReg !== null
-        ? ' <span class="admin-tab-badge" aria-hidden="true">' + totalReg + "</span>"
-        : "") +
-      "</button>";
-  }
-  nav += "</nav>";
-
-  return (
-    '<div class="admin-page">' +
-      '<div class="admin-head">' +
-        '<div>' +
-          '<div class="admin-eyebrow">Operations</div>' +
-          '<h1 class="admin-page-title">Admin console</h1>' +
-          '<div class="admin-page-sub">Deadline, sessions, roster, results and the reminder bot in one place.</div>' +
-        "</div>" +
-        '<div class="admin-head-actions">' +
-          '<button type="button" class="btn-secondary" onclick="closeAdmin()">Back to registration</button>' +
-          '<button type="button" class="btn-danger" onclick="adminLogout()">Log out</button>' +
-        "</div>" +
-      "</div>" +
-      '<div class="admin-stats">' +
-        '<div class="admin-stat"><div class="admin-stat-label">Registrations</div><div class="admin-stat-value">' +
-          (totalReg !== null ? totalReg : "—") + "</div></div>" +
-        '<div class="admin-stat"><div class="admin-stat-label">Seats left</div><div class="admin-stat-value">' +
-          (configured ? remaining : "—") + "</div></div>" +
-        '<div class="admin-stat"><div class="admin-stat-label">Registration closes</div><div class="admin-stat-value small">' +
-          esc(formatDeadline(deadline)) + "</div></div>" +
-        '<div class="admin-stat"><div class="admin-stat-label">Test date</div><div class="admin-stat-value small">' +
-          esc(formatTestDate(testDate)) + "</div></div>" +
-      "</div>" +
-      '<div class="admin-body">' + nav +
-        '<div class="admin-content">' + panelHtml + "</div>" +
-      "</div>" +
-    "</div>"
-  );
-}
 
 // --- Admin panel ---
 function onHeaderClick() {
@@ -3460,6 +3013,7 @@ async function adminLogin() {
       sessionStorage.setItem("adminAuthHash", hash);
     } catch (e) {}
     render();
+    adminStart();
   } else {
     adminFailedAttempts++;
     if (adminFailedAttempts >= ADMIN_MAX_ATTEMPTS) {
@@ -3521,49 +3075,22 @@ function adminLogout() {
 function renderAdminLoginHTML() {
   return (
     '<div class="admin-panel">' +
-    '<div class="admin-eyebrow">Operations</div>' +
-    '<div class="admin-title">Admin console</div>' +
-    '<div class="admin-sub">Sign in to manage the deadline, sessions, roster and reminder bot.</div>' +
+    '<h1 class="admin-title">Admin</h1>' +
+    '<p class="admin-sub">Dates, sessions, candidates, results and the bot.</p>' +
     '<input id="admin-pw-input" class="admin-input" type="password" placeholder="Password" aria-label="Admin password" autocomplete="current-password" />' +
-    '<button class="btn-primary" style="margin-top:0" onclick="adminLogin()">Unlock</button>' +
+    '<button class="btn-primary" onclick="adminLogin()">Sign in</button>' +
     '<div id="admin-status" class="admin-status err" role="alert">' +
     (adminStatus || "") +
     "</div>" +
-    '<button class="btn-secondary" onclick="closeAdmin()">Cancel</button>' +
-    '<button class="btn-secondary" style="margin-top:4px;color:var(--red);border-color:var(--red-border)" onclick="adminLogout()">Log out</button>' +
+    '<button class="btn-secondary" onclick="closeAdmin()">Back</button>' +
     "</div>"
   );
 }
 
 function renderAdminPanelHTML() {
-  var studentsBadge = (adminStudents && adminStudents.length > 0)
-    ? ' <span class="admin-tab-badge">' + adminStudents.length + '</span>'
-    : '';
-  var tabs =
-    '<div class="admin-tabs">' +
-    '<button class="admin-tab' +
-    (adminActiveTab === "deadline" ? " active" : "") +
-    '" onclick="adminSwitchTab(\'deadline\')">Deadline</button>' +
-    '<button class="admin-tab' +
-    (adminActiveTab === "sessions" ? " active" : "") +
-    '" onclick="adminSwitchTab(\'sessions\')">' + (registrationMode === "regular" ? "Event" : "Sessions") + '</button>' +
-    '<button class="admin-tab' +
-    (adminActiveTab === "mode" ? " active" : "") +
-    '" onclick="adminSwitchTab(\'mode\')">Mode</button>' +
-    '<button class="admin-tab' +
-    (adminActiveTab === "students" ? " active" : "") +
-    '" onclick="adminSwitchTab(\'students\')">Students' + studentsBadge + '</button>' +
-    '<button class="admin-tab' +
-    (adminActiveTab === "results" ? " active" : "") +
-    '" onclick="adminSwitchTab(\'results\')">Results</button>' +
-    '<button class="admin-tab' +
-    (adminActiveTab === "candidates" ? " active" : "") +
-    '" onclick="adminSwitchTab(\'candidates\')">Candidates</button>' +
-    '<button class="admin-tab' +
-    (adminActiveTab === "bot" ? " active" : "") +
-    '" onclick="adminSwitchTab(\'bot\')">Bot</button>' +
-    "</div>";
-
+  var tabs = "";
+  if (adminActiveTab === "home") return renderHomeHTML();
+  if (adminActiveTab === "deadline") return renderDatesHTML();
   if (adminActiveTab === "bot") {
     return renderBotTabHTML(tabs);
   }
@@ -3580,60 +3107,19 @@ function renderAdminPanelHTML() {
     return renderRosterTabHTML(tabs);
   }
 
-  if (adminActiveTab === "deadline") {
-    var deadlineStr = deadline ? toLocalDatetimeString(deadline) : "";
-    var currentDisplay = deadline
-      ? '<div class="deadline-display">Current deadline: <strong>' + formatDeadline(deadline) + "</strong></div>"
-      : '<div class="deadline-display" style="color:#888">No deadline set — registration is open.</div>';
-
-    var testDateStr = testDate ? toLocalDateString(testDate) : "";
-    var testDateDisplay = testDate
-      ? '<div class="deadline-display" style="margin-top:4px">Test Date (Bot Reminders): <strong>' + formatTestDate(testDate) + '</strong> &bull; Auto-clear: <strong>' + cleanupDelayDays + ' days after</strong></div>'
-      : '<div class="deadline-display" style="color:#888;margin-top:4px">No test date set for bot reminders.</div>';
-
-    var allErrors = [deadlineLoadError, sessionConfigError].filter(Boolean).join(" | ");
-    var errorHtml = allErrors ? '<div style="background:#FCEBEB;border:1px solid #F09595;border-radius:8px;padding:10px 14px;font-size:12px;color:#791F1F;margin-bottom:12px">⚠ ' + esc(allErrors) + "</div>" : "";
-    
-    return (
-      '<div class="admin-panel">' +
-      '<div class="admin-title">Settings</div>' +
-      tabs +
-      errorHtml +
-      currentDisplay +
-      testDateDisplay +
-      
-      '<div style="margin-top:16px"><label style="font-size:13px;font-weight:500;color:#555;display:block;margin-bottom:6px">Registration Close Deadline (Time)</label>' +
-      '<input id="admin-deadline-input" class="admin-input" type="datetime-local" value="' + deadlineStr + '" min="' + toLocalDatetimeString(new Date()) + '" /></div>' +
-      
-      '<div style="margin-top:12px"><label style="font-size:13px;font-weight:500;color:#555;display:block;margin-bottom:6px">Actual Test Date (For Bot Reminders & Cleanup)</label>' +
-      '<input id="admin-testdate-input" class="admin-input" type="date" value="' + testDateStr + '" /></div>' +
-
-      '<div style="margin-top:12px"><label style="font-size:13px;font-weight:500;color:#555;display:block;margin-bottom:6px">Auto-Cleanup Delay (Days after test date)</label>' +
-      '<input id="admin-cleanup-days-input" class="admin-input" type="number" min="0" value="' + cleanupDelayDays + '" /></div>' +
-      
-      '<div id="admin-save-status" class="admin-status"></div>' +
-      '<button class="btn-primary" style="margin-top:12px" onclick="adminSaveDates()">Save Settings</button>' +
-      '<button class="btn-danger" style="margin-top:8px;width:100%" onclick="adminClearDates()">Clear Both Dates</button>' +
-      '<button class="btn-secondary" onclick="closeAdmin()">Close</button>' +
-      '<button class="btn-secondary" style="margin-top:4px;color:var(--red);border-color:var(--red-border)" onclick="adminLogout()">Log out</button>' +
-      "</div>"
-    );
-  }
-
   // Mode tab — Regular vs CDI.
   if (adminActiveTab === "mode") {
     var isRegular = registrationMode === "regular";
     return (
-      '<div class="admin-panel"><div class="admin-title">Settings</div>' +
-      tabs +
-      '<div style="font-size:13px;color:var(--muted);margin-bottom:14px">Choose how students register for this event.</div>' +
+      '<div class="admin-panel"><div class="admin-title">Registration type</div>' +
+      '<p class="ro-note">Choose how candidates register.</p>' +
       '<div class="mode-card' +
       (!isRegular ? " mode-on" : "") +
       '" onclick="adminSetMode(\'cdi\')">' +
       '<div class="mode-card-title">CDI (sessions)' +
       (!isRegular ? ' <span class="mode-badge">ACTIVE</span>' : "") +
       "</div>" +
-      '<div class="mode-card-desc">Students choose from multiple session times you configure in the Sessions tab. Each session can be Main only or Main + Speaking via its own toggle.</div>' +
+      '<div class="mode-card-desc">Candidates choose a session and, if it has speaking, a speaking time. You set both under Sessions.</div>' +
       "</div>" +
       '<div class="mode-card' +
       (isRegular ? " mode-on" : "") +
@@ -3641,11 +3127,10 @@ function renderAdminPanelHTML() {
       '<div class="mode-card-title">Regular' +
       (isRegular ? ' <span class="mode-badge">ACTIVE</span>' : "") +
       "</div>" +
-      '<div class="mode-card-desc">Single arrival time for every student. Students skip session-picking and go straight to the details form. No seat caps — deadline gates registration.</div>' +
+      '<div class="mode-card-desc">Everybody comes at one time, so candidates only fill in their details. There is no limit on seats; registration ends on its closing date.</div>' +
       "</div>" +
       '<div id="admin-mode-status" class="admin-status"></div>' +
-      '<button class="btn-secondary" onclick="closeAdmin()">Close</button>' +
-      '<button class="btn-secondary" style="margin-top:4px;color:var(--red);border-color:var(--red-border)" onclick="adminLogout()">Log out</button></div>'
+      '</div>'
     );
   }
 
@@ -3666,7 +3151,7 @@ function renderAdminPanelHTML() {
     return (
       '<div class="admin-panel"><div class="admin-title">Event details</div>' +
       tabs +
-      '<div style="font-size:12px;color:var(--muted);margin-bottom:12px">Regular mode is active. Set one universal arrival time and any extra instructions students should see. The registration deadline lives in the Deadline tab.</div>' +
+      '<div style="font-size:12px;color:var(--muted);margin-bottom:12px">Regular mode is active. Set one universal arrival time and any extra instructions students should see. The date registration closes is under Dates.</div>' +
       '<div style="margin-top:12px"><label style="font-size:13px;font-weight:500;color:var(--text);display:block;margin-bottom:6px">Arrival datetime</label>' +
       '<input id="admin-regular-arrival" class="admin-input" type="datetime-local" value="' + esc(arrivalStr) + '" oninput="adminRegularDraft.arrivalAt = (function(v){ if(!v) return ""; var p = v.split(/[\\-T:]/); var d = new Date(+p[0], +p[1]-1, +p[2], +p[3], +p[4]); return isNaN(d.getTime()) ? "" : d.toISOString(); })(this.value)" />' +
       '</div>' +
@@ -3676,8 +3161,6 @@ function renderAdminPanelHTML() {
       '<div id="admin-sessions-status" class="admin-status"></div>' +
       '<button class="btn-primary" style="margin-top:12px" onclick="adminSaveRegular()">Save event details</button>' +
       '<button class="btn-secondary" onclick="adminRegularDraft=null;render()">Discard changes</button>' +
-      '<button class="btn-secondary" onclick="closeAdmin()">Close</button>' +
-      '<button class="btn-secondary" style="margin-top:4px;color:var(--red);border-color:var(--red-border)" onclick="adminLogout()">Log out</button>' +
       '</div>'
     );
   }
@@ -3715,78 +3198,54 @@ function renderAdminPanelHTML() {
   // Capacity preview — uses the live draft so admin sees feasibility immediately.
   var feasibilityHtml = renderAdminFeasibility(draft, adminDayDraft);
 
+  // One setting: what it is, its box, and the unit.
+  var field = function (label, input, unit) {
+    return "<label>" + label + "<span>" + input + (unit ? "<i>" + unit + "</i>" : "") + "</span></label>";
+  };
+  var number = function (i, name, value, min, max) {
+    return '<input class="session-input" type="number" min="' + min + '" max="' + max + '" value="' + esc(value) + '" oninput="adminUpdateSession(' + i + ",'" + name + "',this.value)\" />";
+  };
+  var auto = !adminDayDraft.dayCloseOverride;
   var dayRow =
-    '<div class="session-row" style="flex-direction:column;align-items:stretch;background:rgba(255,255,255,0.02)">' +
-    '<div style="display:flex;align-items:center;gap:8px;width:100%;flex-wrap:wrap">' +
-    '<span style="font-size:11px;color:var(--muted);font-weight:600;letter-spacing:.05em;text-transform:uppercase">Day window</span>' +
-    '<span style="font-size:11px;color:var(--muted)">start</span>' +
-    '<input class="session-input" type="text" maxlength="5" placeholder="HH:MM" value="' + esc(adminDayDraft.dayStart) + '" oninput="adminUpdateDay(\'dayStart\',this.value)" style="width:64px;flex:none" />' +
-    '<span style="font-size:11px;color:var(--muted)">close</span>' +
-    '<input class="session-input" type="text" maxlength="5" placeholder="HH:MM" value="' + esc(adminDayDraft.dayClose) + '" oninput="adminUpdateDay(\'dayClose\',this.value)" ' + (adminDayDraft.dayCloseOverride ? "" : "disabled") + ' style="width:64px;flex:none;opacity:' + (adminDayDraft.dayCloseOverride ? "1" : ".55") + '" />' +
-    '<label style="display:flex;align-items:center;gap:6px;font-size:11px;color:var(--muted);cursor:pointer">' +
-    '<input type="checkbox" ' + (adminDayDraft.dayCloseOverride ? "" : "checked") + ' onchange="adminToggleDerivedClose()" /> derive close from last main</label>' +
-    '</div></div>';
-
+    '<section class="session-row"><h2>The day</h2><div class="session-fields">' +
+    field("Speaking can start from", '<input class="session-input" type="time" value="' + esc(adminDayDraft.dayStart) + '" oninput="adminUpdateDay(\'dayStart\',this.value)" />') +
+    field("Speaking ends at", '<input class="session-input" type="time" value="' + esc(adminDayDraft.dayClose) + '" oninput="adminUpdateDay(\'dayClose\',this.value)"' + (auto ? " disabled" : "") + " />") +
+    '<label class="session-check"><input type="checkbox" ' + (auto ? "checked" : "") + ' onchange="adminToggleDerivedClose()" /> Work out the end from the last session</label>' +
+    "</div></section>";
   var rows = draft
     .map(function (s, i) {
-      var canDelete = draft.length > 1;
-      var topRow =
-        '<div style="display:flex;align-items:center;gap:8px;width:100%;flex-wrap:wrap">' +
-        '<span class="session-row-num">' + (i + 1) + "</span>" +
-        '<input class="session-input" type="text" maxlength="8" placeholder="HH:MM" value="' + esc(s.label) + '" oninput="adminUpdateSession(' + i + ",'label',this.value)\" />" +
-        '<input class="session-input" type="text" maxlength="12" placeholder="Period" value="' + esc(s.period || "") + '" oninput="adminUpdateSession(' + i + ',\'period\',this.value)" style="width:72px;flex:none" />' +
-        '<input class="session-input seats-input" type="number" min="1" max="200" value="' + s.mainSeats + '" oninput="adminUpdateSession(' + i + ",'mainSeats',this.value)\" />" +
-        '<span style="font-size:11px;color:var(--muted);white-space:nowrap">main seats</span>' +
-        '<button class="session-del" onclick="adminDeleteSession(' + i + ')" ' + (canDelete ? "" : "disabled") + ">&#215;</button>" +
-        "</div>";
-      var detailRow =
-        '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding-top:8px;margin-top:8px;border-top:1px solid var(--border)">' +
-        '<span style="font-size:11px;color:var(--muted)">Main duration</span>' +
-        '<input class="session-input" type="number" min="15" max="600" value="' + s.mainDuration + '" oninput="adminUpdateSession(' + i + ",'mainDuration',this.value)\" style=\"width:72px\" />" +
-        '<span style="font-size:11px;color:var(--muted)">min · buffer</span>' +
-        '<input class="session-input" type="number" min="0" max="120" value="' + s.bufferMinutes + '" oninput="adminUpdateSession(' + i + ",'bufferMinutes',this.value)\" style=\"width:60px\" />" +
-        '<span style="font-size:11px;color:var(--muted)">min</span>' +
-        '</div>' +
-        // Per-session "Speaking enabled" toggle. When off this session runs
-        // L+R only — students skip the speaking grid step.
-        '<div style="display:flex;align-items:center;gap:8px;padding-top:8px;margin-top:8px;border-top:1px dashed var(--border)">' +
-        '<label style="display:flex;align-items:center;gap:6px;font-size:12px;font-weight:600;color:var(--speak);cursor:pointer">' +
-        '<input type="checkbox" ' + (s.speakingEnabled !== false ? "checked" : "") + ' onchange="adminToggleSessionSpeaking(' + i + ')" /> &#127908; Speaking enabled' +
-        '</label>' +
-        '<span style="font-size:11px;color:var(--muted)">(off = L+R only for this session)</span>' +
-        '</div>' +
-        (s.speakingEnabled !== false
-          ? '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding-top:8px;margin-top:8px">' +
-            '<span style="font-size:11px;color:var(--muted)">Slot length</span>' +
-            '<input class="session-input" type="number" min="5" max="60" value="' + s.speakingDuration + '" oninput="adminUpdateSession(' + i + ",'speakingDuration',this.value)\" style=\"width:60px\" />" +
-            '<span style="font-size:11px;color:var(--muted)">min · teachers</span>' +
-            '<input class="session-input teach-input" type="number" min="0" max="20" value="' + s.teachers + '" oninput="adminUpdateSession(' + i + ",'teachers',this.value)\" />" +
-            '<span style="font-size:11px;color:var(--muted)">in parallel</span>' +
-            '</div>'
-          : "");
-      return (
-        '<div class="session-row" id="srow-' + i + '" style="flex-direction:column;align-items:stretch">' +
-        topRow +
-        detailRow +
-        "</div>"
-      );
+      var speaks = s.speakingEnabled !== false, up = ' oninput="adminUpdateSession(' + i + ",'";
+      return '<section class="session-row"><h2>Session ' + (i + 1) +
+        '<button type="button" class="ro-btn danger" onclick="adminDeleteSession(' + i + ')"' + (draft.length > 1 ? "" : " disabled") + ">Remove</button></h2>" +
+        '<div class="session-fields">' +
+        field("Starts at", '<input class="session-input" type="time" value="' + esc(String(s.label).replace(/^(\d):/, "0$1:")) + '"' + up + "label',this.value)\" />") +
+        field("Name", '<input class="session-input" type="text" maxlength="12" placeholder="Morning" value="' + esc(s.period || "") + '"' + up + "period',this.value)\" />") +
+        field("Seats", number(i, "mainSeats", s.mainSeats, 1, 200)) +
+        field("Test lasts", number(i, "mainDuration", s.mainDuration, 15, 600), "min") +
+        "</div>" +
+        '<label class="session-check"><input type="checkbox" ' + (speaks ? "checked" : "") + ' onchange="adminToggleSessionSpeaking(' + i + ')" /> With speaking</label>' +
+        (speaks
+          ? '<div class="session-fields">' +
+            field("One talk takes", number(i, "speakingDuration", s.speakingDuration, 5, 60), "min") +
+            field("Teachers at once", number(i, "teachers", s.teachers, 0, 20)) +
+            field("Break around the test", number(i, "bufferMinutes", s.bufferMinutes, 0, 120), "min") +
+            "</div>"
+          : '<p class="ro-note">Listening and Reading only, without Writing and Speaking.</p>') +
+        "</section>";
     })
     .join("");
 
   return (
     '<div class="admin-panel">' +
-    '<div class="admin-title">Settings</div>' +
-    tabs +
-    '<div style="font-size:12px;color:var(--muted);margin-bottom:12px">Edit session times, capacity, and durations. The speaking grid is generated automatically from these settings.</div>' +
+    '<div class="admin-title">Sessions</div>' +
+    '<p class="ro-note">Speaking times are worked out from these settings. Nothing changes for candidates until you press Save.</p>' +
     dayRow +
     rows +
     '<button class="add-session-btn" onclick="adminAddSession()">+ Add session</button>' +
     feasibilityHtml +
     '<div id="admin-sessions-status" class="admin-status"></div>' +
-    '<button class="btn-primary" style="margin-top:12px" onclick="adminSaveSessions()">Save sessions</button>' +
-    '<button class="btn-secondary" onclick="adminSessionDraft=null;adminDayDraft=null;render()">Discard changes</button>' +
-    '<button class="btn-secondary" onclick="closeAdmin()">Close</button>' +
-    '<button class="btn-secondary" style="margin-top:4px;color:var(--red);border-color:var(--red-border)" onclick="adminLogout()">Log out</button>' +
+    '<div class="actions"><button class="btn-primary" onclick="adminSaveSessions()">Save sessions</button>' +
+    '<button class="btn-secondary" onclick="adminSessionDraft=null;adminDayDraft=null;render()">Discard changes</button></div>' +
     "</div>"
   );
 }
@@ -3912,6 +3371,8 @@ function renderAdminFeasibility(draft, dc) {
 
 function adminSwitchTab(tab) {
   adminActiveTab = tab;
+  try { sessionStorage.setItem("adminTab", tab); } catch (e) {}
+  if (tab === "home") adminHomeTick();
   if (tab === "sessions") {
     adminSessionDraft =
       adminSessionDraft ||
@@ -4334,7 +3795,7 @@ async function adminSaveDates() {
     }
     
     if (statusEl) {
-      statusEl.textContent = "Dates & settings saved successfully!";
+      statusEl.textContent = "Saved.";
       statusEl.className = "admin-status ok";
     }
     setTimeout(function() { render(); }, 1200);
@@ -4344,11 +3805,12 @@ async function adminSaveDates() {
       statusEl.className = "admin-status err";
     }
   } finally {
-    if (btn) { btn.disabled = false; btn.textContent = "Save Settings"; }
+    if (btn) { btn.disabled = false; btn.textContent = "Save"; }
   }
 }
 
 async function adminClearDates() {
+  if (!confirm("Clear the test date and the closing date? Registration stays open without an end, and no reminders are sent.")) return;
   var statusEl = document.getElementById("admin-save-status");
   var btn = document.querySelector(".admin-panel .btn-danger");
   if (btn) { btn.disabled = true; btn.textContent = "Clearing…"; }
@@ -4363,14 +3825,14 @@ async function adminClearDates() {
     deadline = null;
     testDate = null;
     if (statusEl) {
-      statusEl.textContent = "Both dates cleared!";
+      statusEl.textContent = "Both dates are cleared.";
       statusEl.className = "admin-status ok";
     }
     setTimeout(function() { render(); }, 1200);
   } catch (e) {
     if (statusEl) { statusEl.textContent = "Clear failed."; statusEl.className = "admin-status err"; }
   } finally {
-    if (btn) { btn.disabled = false; btn.textContent = "Clear Both Dates"; }
+    if (btn) { btn.disabled = false; btn.textContent = "Clear both dates"; }
   }
 }
 
@@ -4485,8 +3947,6 @@ function renderBotTabHTML(tabs) {
     '<div id="admin-bot-body" role="tabpanel" aria-label="' +
       esc((BOT_SUBTABS.filter(function (t) { return t.id === adminBotSubtab; })[0] || {}).label || "Bot") + '">' +
     body + '</div>' +
-    '<button class="btn-secondary" onclick="closeAdmin()">Close</button>' +
-    '<button class="btn-secondary" style="margin-top:4px;color:var(--red);border-color:var(--red-border)" onclick="adminLogout()">Log out</button>' +
     '</div>'
   );
 }
@@ -5074,7 +4534,7 @@ function renderBotSchedules() {
 
   return (
     '<div style="font-size:12px;color:var(--muted);margin-bottom:12px">' +
-    'Define when the daily reminder fires. The cron runs hourly and triggers each active entry once when (test date − hours) lands in the current hour.' +
+    'Each active line sends the reminder once, this many hours before the test day begins at midnight. For example, 9 hours means 15:00 the day before.' +
     '</div>' +
     rows +
     '<button class="add-session-btn" onclick="adminBotAddSched()">+ Add schedule</button>' +
@@ -5221,12 +4681,10 @@ function historyTableHTML(rows, showNumber) {
 }
 
 function renderHistory() {
-  return '<div class="admin-panel" style="max-width:560px;margin:0 auto">' +
-    '<div class="admin-title">My results</div>' +
-    '<p style="color:var(--muted);font-size:15px;margin:6px 0 18px">See your bands with your candidate number and phone. The result document is in our Telegram bot.</p>' +
-    '<a class="btn-primary" style="display:block;text-align:center;text-decoration:none" href="/results">Open the results page</a>' +
-    '<p style="margin-top:14px;text-align:center"><a href="https://t.me/ajmockbot?start=results" target="_blank" rel="noopener">Open Telegram instead</a></p>' +
-    '<div style="margin-top:18px"><a href="#step1" onclick="step=homeStep();render();return false">← Back to registration</a></div></div>';
+  return '<p class="lead">You see your bands with your candidate number and phone. The result document is in our Telegram bot.</p>' +
+    '<div class="actions"><a class="btn-primary" href="/results">Open the results page</a></div>' +
+    '<div class="manage-acts" style="margin-top:20px"><a class="btn-secondary" href="https://t.me/ajmockbot?start=results" target="_blank" rel="noopener">Open Telegram</a>' +
+    '<button class="btn-secondary" onclick="step=homeStep();render()">Back to registration</button></div>';
 }
 
 // ============================================================
@@ -5263,7 +4721,7 @@ function renderCandidatesTabHTML(tabs) {
   var html = '<div class="admin-panel" style="max-width:900px"><div class="admin-title">Candidates and tests taken</div>' + tabs;
   html += '<div style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:12px">' +
     '<input id="candidates-q" class="student-search" type="text" placeholder="Search by name, phone or candidate number..." value="' + esc(adminCandidatesFilter) + '" oninput="adminCandidatesFilter=this.value;render()" style="flex:1;min-width:220px" />' +
-    '<button class="btn-secondary" onclick="adminLoadCandidates()" style="padding:6px 12px;font-size:12px">🔄 Refresh</button></div>';
+    '<button class="btn-secondary" onclick="adminLoadCandidates()" style="padding:6px 12px;font-size:12px">Refresh</button></div>';
   if (adminCandidatesLoading && !adminCandidates) return html + '<div style="padding:24px;color:var(--muted)">Loading…</div></div>';
   if (adminCandidatesError) html += '<div class="err-banner">' + esc(adminCandidatesError) + "</div>";
   if (!adminCandidates) return html + "</div>";

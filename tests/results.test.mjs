@@ -33,11 +33,12 @@ function site(seed = {}) {
   };
   const roster = new mod.Roster({ storage, blockConcurrencyWhile: (f) => f() }, { MOCK_DB });
   const env = { ADMIN_PASSWORD_HASH: HASH, GAS_SECRET: "t", __docDelay: 0, MOCK_DB, ROSTER: { idFromName: (n) => n, get: () => ({ fetch: (u, i) => roster.fetch(new Request(u, i)) }) } };
+  const ctx = { waitUntil() {}, passThroughOnException() {} };
   const call = async (method, p, body, headers = {}) => {
-    const res = await mod.default.fetch(new Request("https://app.test" + p, { method, headers: { "Content-Type": "application/json", ...headers }, ...(body ? { body: JSON.stringify(body) } : {}) }), env, { waitUntil() {}, passThroughOnException() {} });
+    const res = await mod.default.fetch(new Request("https://app.test" + p, { method, headers: { "Content-Type": "application/json", ...headers }, ...(body ? { body: JSON.stringify(body) } : {}) }), env, ctx);
     return { status: res.status, json: await res.json() };
   };
-  return { call, view: (b) => call("POST", "/api/results/view", b), hand: (b) => call("POST", "/api/results/submit", { CandidateNumber: "100001", TestID: "test-1", AttemptID: ATTEMPT, Listening: "6,5", Reading: "-", ListeningRaw: 28, Stage: "listening", ...b }), staff: () => call("GET", "/api/admin/results", null, { "X-Admin-Hash": HASH }) };
+  return { env, ctx, call, view: (b) => call("POST", "/api/results/view", b), hand: (b) => call("POST", "/api/results/submit", { CandidateNumber: "100001", TestID: "test-1", AttemptID: ATTEMPT, Listening: "6,5", Reading: "-", ListeningRaw: 28, Stage: "listening", ...b }), staff: () => call("GET", "/api/admin/results", null, { "X-Admin-Hash": HASH }) };
 }
 
 test("a part is on the page as soon as it is handed in", async () => {
@@ -90,4 +91,39 @@ test("the staff see everybody, without phone numbers; nobody else does", async (
   const r = (await s.staff()).json;
   assert.deepEqual(r.results.map((x) => x.name).sort(), ["Ali Valiyev", "Olim Karimov"]);
   assert.ok(!/901111111|902222222|Phone/.test(JSON.stringify(r)));
+});
+
+test("the Google Sheet gets each candidate's phone; the lists kept here never do", async () => {
+  const was = globalThis.fetch, sent = [], later = [];
+  const sheet = [
+    { CandidateNumber: "100001", TestID: "test-1", Listening: "6,5", Reading: "7,0", Writing: "6,0" }, // from before the column
+    { CandidateNumber: "100003", TestID: "test-1", Listening: "5,0", Reading: "5,0", Phone: "+998 90 222 22 22" },
+    { CandidateNumber: "999999", TestID: "test-1", Listening: "5,0", Reading: "5,0" }, // nobody knows this one's phone
+  ];
+  globalThis.fetch = async (u, i) => {
+    const b = JSON.parse((i && i.body) || "{}");
+    sent.push(b);
+    return new Response(JSON.stringify(b.method === "GET" && b.sheet === "Results" ? sheet : { ok: true }), { status: 200, headers: { "Content-Type": "application/json" } });
+  };
+  try {
+    const s = site();
+    s.env.GAS_URL = "https://script.google.com/macros/s/x/exec";
+    s.ctx.waitUntil = (p) => later.push(p);
+    const res = await s.call("GET", "/api?sheet=Results", null, { "X-Admin-Hash": HASH });
+    await Promise.all(later);
+    assert.equal(res.status, 200);
+    assert.ok(!/90 ?222|90 ?111/.test(JSON.stringify(res.json)), "no phone in the answer");
+    assert.ok(!/90 ?222|90 ?111/.test(String(await s.env.MOCK_DB.get("Results"))), "no phone in the stored list");
+    const fills = sent.filter((b) => b.method === "UPSERT" && b.sheet === "Results");
+    assert.equal(fills.length, 1, "only the row that lacks a phone we know");
+    const body = fills[0].body && fills[0].body.data ? fills[0].body : fills[0];
+    assert.deepEqual(Object.keys(body.data).sort(), ["CandidateNumber", "Phone", "TestID"], "marks are not touched");
+    assert.match(body.data.Phone, /90 111 11 11/);
+    sent.length = 0;
+    await s.hand({ Reading: "7", ReadingRaw: 30, Stage: undefined });
+    await Promise.all(later);
+    const up = sent.filter((b) => b.method === "UPSERT" && b.sheet === "Results").pop();
+    assert.ok(up, "a finished test goes to the sheet");
+    assert.match((up.body && up.body.data ? up.body : up).data.Phone, /90 111 11 11/);
+  } finally { globalThis.fetch = was; }
 });

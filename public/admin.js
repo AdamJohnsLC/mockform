@@ -31,13 +31,16 @@ async function adminCopy(text, done) {
 // ============================================================
 // ROSTER
 // ============================================================
-async function adminLoadStudents(force) {
+async function adminLoadStudents(force, quiet) {
   if (!force && adminStudents !== null && Date.now() - adminStudentsLoadedAt < 30000) return;
-  adminStudentsLoading = true;
-  adminStudentsError = "";
-  render();
+  if (!quiet) {
+    adminStudentsLoading = true;
+    adminStudentsError = "";
+    render();
+  }
   try {
     var data = await adminApi("roster");
+    adminStudentsError = "";
     roster.holdMinutes = data.holdMinutes;
     roster.testDate = data.testDate;
     adminStudents = data.rows.map(function (r) {
@@ -45,7 +48,7 @@ async function adminLoadStudents(force) {
     }).reverse();
     adminStudentsLoadedAt = Date.now();
   } catch (e) {
-    adminStudentsError = "The roster could not be loaded: " + e.message;
+    if (!quiet) adminStudentsError = "The list could not be loaded: " + e.message;
   }
   adminStudentsLoading = false;
   render();
@@ -91,9 +94,9 @@ function rosterChips(r) {
 
 function rosterRowHTML(r) {
   var open = roster.open === r.cn;
-  var html = '<li class="ro' + (open ? " open" : "") + '"><div class="ro-top">' +
+  var html = '<li class="ro' + (open ? " open" : "") + '" data-key="' + esc(r.cn) + '"><div class="ro-top">' +
     '<div class="ro-who"><strong>' + esc(r.name || "(no name)") + '</strong><span class="ro-cn">' + esc(r.cn) + "</span></div>" +
-    '<div class="ro-phone"><a href="tel:+998' + esc(r.phone) + '">' + esc(r.phoneLabel) + "</a>" +
+    '<div class="ro-phone"><a href="tel:+998' + esc(r.phone) + '">' + esc(r.phoneLabel) + '</a><button type="button" class="ro-copy" aria-label="Copy the phone of ' + esc(r.name) + '" onclick="adminCopy(\'+998' + esc(r.phone) + "\','Phone copied')\">Copy</button>" +
     (r.phoneIssue ? '<span class="ro-issue">' + esc(r.phoneIssue) + "</span>" : "") + "</div>" +
     '<div class="ro-time">' + esc(r.session) + (r.speak ? "<span>speaking " + esc(r.speak) + "</span>" : "<span>no speaking</span>") + "</div>" +
     '<button class="ro-btn" aria-expanded="' + open + '" onclick="rosterToggle(\'' + esc(r.cn) + '\')">' + (open ? "Close" : "Manage") + "</button></div>" +
@@ -192,7 +195,7 @@ function rosterDownload() {
 }
 
 function renderRosterTabHTML(tabs) {
-  var html = '<div class="admin-panel" style="max-width:none"><div class="admin-title">Candidate roster</div>' + tabs;
+  var html = '<div class="admin-panel" style="max-width:none"><div class="admin-title">Registrations</div>' + tabs;
   if (adminStudentsError) html += '<div class="err-banner">' + esc(adminStudentsError) + "</div>";
   if (!adminStudents) {
     return html + (adminStudentsLoading ? '<div class="skeleton-row"><div class="skeleton-bar sk-name"></div></div><div class="skeleton-row"><div class="skeleton-bar sk-name"></div></div>' : "") + "</div>";
