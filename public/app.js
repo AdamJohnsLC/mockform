@@ -4606,7 +4606,7 @@ window.addEventListener("popstate", function(e) {
     // so Back doesn't show the CDI session list in Regular mode.
     if (step === 1 && registrationMode === "regular") step = homeStep();
     render();
-  } else if (location.hash === "#/admin" || /^#step\d+$/.test(location.hash)) {
+  } else if (location.hash === "#/admin" || location.hash === "#/history" || /^#step\d+$/.test(location.hash)) {
     // Entry without our history state (initial load of a deep link): honour the
     // hash instead of dropping the visitor on the home screen.
     routeFromHash();
