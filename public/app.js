@@ -109,6 +109,7 @@ var BOT_SUBTABS = [
   { id: "broadcast", label: "Broadcast" },
   { id: "schedules", label: "Schedules" },
   { id: "stats", label: "Stats" },
+  { id: "health", label: "Connection" },
 ];
 // Ordered list of editable text keys + admin-facing labels.
 var BOT_TEXT_FIELDS = [
@@ -120,7 +121,7 @@ var BOT_TEXT_FIELDS = [
   { key: "bot_text_registration_success_prefix", label: "Registration success prefix", rows: 4 },
   { key: "bot_text_registration_updated_prefix", label: "Registration updated prefix", rows: 4 },
   { key: "bot_text_cancellation", label: "Cancellation message", rows: 4 },
-  { key: "bot_text_reminder_header_template", label: "Reminder header (use {name})", rows: 4 },
+  { key: "bot_text_reminder_header_template", label: "Reminder header (use {name} and {when})", rows: 4 },
   { key: "bot_text_reminder_tips", label: "Reminder tips section (use {alarm})", rows: 6 },
 ];
 
@@ -592,7 +593,8 @@ async function loadSeats() {
         var cleanPhone = existing.phone.replace(/\D/g, "");
         var verifyPhone = "998" + cleanPhone;
         var verifyRes = await fetch(
-          API + "/search?sheet=Registrations&Phone=" + encodeURIComponent(verifyPhone)
+          API + "/search?sheet=Registrations&Phone=" + encodeURIComponent(verifyPhone),
+          { headers: registrationAuthHeaders() }
         );
         if (verifyRes.ok) {
           var verifyRows = await verifyRes.json();
@@ -1573,12 +1575,11 @@ function renderManage() {
   var slotLabel = plainTime(reg.slotLabel);
   var speakTime = plainTime(reg.speakTime);
   var mainTime = plainTime(reg.mainTime);
-  var tgPhone = (reg.phone || '').replace(/\D/g, '');
   // The private link code proves this chat belongs to this registration; a
   // phone-number link could be opened by anyone who knows the number.
   var tgLink = reg.linkToken
     ? 'https://t.me/ajmockbot?start=' + encodeURIComponent(reg.linkToken)
-    : 'https://t.me/ajmockbot?start=998' + tgPhone;
+    : 'https://t.me/ajmockbot?start=status';
   // A registration finishes only once the bot link is made (server keeps
   // Confirmed=false until then), so the screen says so and waits for it.
   var pending = reg.confirmed !== true && reg.expired !== true;
@@ -2021,8 +2022,18 @@ function render() {
   var stepChanged = (prevStep !== step);
   prevStep = step;
   var containerClass = "step-view-container" + (stepChanged ? " animate-step" : "");
+  var typing = step === 99 && document.activeElement && document.activeElement.id && el.contains(document.activeElement) ? document.activeElement : null;
+  var kept = typing && { id: typing.id, value: typing.value, from: typing.selectionStart, to: typing.selectionEnd };
   el.innerHTML = '<div class="' + containerClass + '">' + html + '</div>';
   makeCardsAccessible();
+  if (kept && kept.value !== undefined) {
+    var again = document.getElementById(kept.id);
+    if (again) {
+      again.value = kept.value;
+      again.focus({ preventScroll: true });
+      try { again.setSelectionRange(kept.from, kept.to); } catch (e) { /* number and date fields have no cursor */ }
+    }
+  }
 
   if (step === 2) {
     attachNameHandler();
@@ -2649,30 +2660,13 @@ async function performCancellationLogic(reg) {
   var cancelPhone = "998" + cleanPhone;
 
   if (cleanPhone.length > 3) {
-    try {
-      // ?confirm=1 makes the worker AWAIT the Google Sheets sync and report
-      // whether it succeeded — so the admin sees a real "synced to Sheets"
-      // confirmation (or a red banner with the underlying error) instead of
-      // a silent drift.
-      var delRes = await fetch(
-        API + "/Phone/" + phonePathSeg(cancelPhone) + "?sheet=Registrations&confirm=1",
-        {
-          method: "DELETE",
-          headers: {
-            "Content-Type": "application/json",
-            "X-Admin-Hash": adminAuthHash(),
-          },
-        },
-      );
-      try {
-        var delBody = await delRes.json();
-        if (delBody && delBody.sheetsSync === "failed") {
-          showToast("Sheets sync failed: " + (delBody.sheetsError || "see Cloudflare logs"), "error");
-        }
-      } catch (e) { /* response wasn't JSON — already handled */ }
-    } catch (e) {
-      /* deletion failure is non-fatal — seat is already restored */
-    }
+    // The server wants the name with the phone. Without it the request was
+    // refused and the seat stayed taken while this page said "cancelled".
+    var delRes = await fetch(
+      API + "/Phone/" + phonePathSeg(cancelPhone) + "?sheet=Registrations&confirm=1",
+      { method: "DELETE", headers: registrationAuthHeaders() },
+    );
+    if (!delRes.ok && delRes.status !== 404) throw new Error("Cancel error " + delRes.status);
   }
 
   if (VALID_SLOT_IDS.indexOf(cancelledSlotId) !== -1) {
@@ -3520,56 +3514,6 @@ function renderAdminLoginHTML() {
   );
 }
 
-var adminStudents = null;
-var adminStudentsLoading = false;
-var adminStudentsError = "";
-
-async function adminLoadStudents(force) {
-  // Smart refresh: skip if data is fresh (<30s) unless forced
-  if (!force && adminStudents !== null && (Date.now() - adminStudentsLoadedAt) < 30000) {
-    return;
-  }
-  adminStudentsLoading = true;
-  adminStudentsError = "";
-  render();
-  try {
-    var res = await fetch(API + "?sheet=Registrations", {
-      headers: { "X-Admin-Hash": adminAuthHash() },
-    });
-    if (!res.ok) throw new Error("Failed to load " + res.status);
-    var data = await res.json();
-    adminStudents = Array.isArray(data) ? data.slice().reverse() : []; // show newest first
-    adminStudentsLoadedAt = Date.now();
-  } catch (e) {
-    adminStudentsError = e.message;
-  }
-  adminStudentsLoading = false;
-  render();
-}
-
-async function adminCancelStudent(ph, sid, et, spk) {
-  if (
-    !confirm(
-      "Cancel this student? This will instantly free up their main and speaking seats.",
-    )
-  )
-    return;
-  // performCancellationLogic reads `reg.speakTime` to release the speak_HHMM pool.
-  // Without this, the speaking slot stays decremented forever — seat leak.
-  var obj = { phone: ph, slotId: sid, examType: et, speakTime: spk || "" };
-  adminStudentsLoading = true;
-  render();
-  try {
-    await performCancellationLogic(obj);
-    showToast("Student cancelled successfully", "success");
-    await adminLoadStudents(true); // refresh roster instantly
-  } catch (e) {
-    adminStudentsError = "Cancellation failed: " + e.message;
-    adminStudentsLoading = false;
-    render();
-  }
-}
-
 function renderAdminPanelHTML() {
   var studentsBadge = (adminStudents && adminStudents.length > 0)
     ? ' <span class="admin-tab-badge">' + adminStudents.length + '</span>'
@@ -3612,99 +3556,7 @@ function renderAdminPanelHTML() {
   }
 
   if (adminActiveTab === "students") {
-    var html =
-      '<div class="admin-panel" style="max-width:600px"><div class="admin-title">Candidate roster</div>' +
-      tabs;
-
-    // Search input
-    html += '<div class="student-search-wrap">' +
-      '<svg class="student-search-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>' +
-      '<input class="student-search" type="text" placeholder="Search by name or phone..." value="' + esc(adminStudentFilter) + '" oninput="adminStudentFilter=this.value;render()" />' +
-      '</div>';
-
-    if (adminStudentsLoading) {
-      html +=
-        '<div class="skeleton-row"><div><div class="skeleton-bar sk-name"></div><div class="skeleton-bar sk-meta"></div></div><div class="skeleton-bar sk-btn"></div></div>' +
-        '<div class="skeleton-row"><div><div class="skeleton-bar sk-name"></div><div class="skeleton-bar sk-meta"></div></div><div class="skeleton-bar sk-btn"></div></div>' +
-        '<div class="skeleton-row"><div><div class="skeleton-bar sk-name"></div><div class="skeleton-bar sk-meta"></div></div><div class="skeleton-bar sk-btn"></div></div>';
-    } else if (adminStudentsError) {
-      html += '<div class="err-banner">' + esc(adminStudentsError) + "</div>";
-    } else if (adminStudents && adminStudents.length > 0) {
-      var filteredStudents = adminStudents;
-      if (adminStudentFilter) {
-        var q = adminStudentFilter.toLowerCase();
-        filteredStudents = adminStudents.filter(function (st) {
-          var nm = (st.Name || st.name || "").toLowerCase();
-          var ph = (st.Phone || st.phone || "").toLowerCase();
-          var cn = String(st.CandidateNumber || st.candidatenumber || "").toLowerCase();
-          return nm.indexOf(q) !== -1 || ph.indexOf(q) !== -1 || cn.indexOf(q) !== -1;
-        });
-      }
-      if (filteredStudents.length === 0) {
-        html += '<div style="text-align:center;color:var(--muted);font-size:13px;padding:2rem 0">No candidates match &ldquo;' + esc(adminStudentFilter) + '&rdquo;</div>';
-      } else {
-      var rosterParams = filteredStudents
-        .map(function (st) {
-          var ph = st.Phone || st.phone || "";
-          var nm = st.Name || st.name || "";
-          var slot = st.Session || st.session || "";
-
-          var slotInfo = SLOTS.find(function (s) {
-            return (
-              sheetTime(s.label) === slot ||
-              s.label === slot.replace(/ \(est\.\)$/, "")
-            );
-          });
-          var sid = slotInfo ? slotInfo.id : "";
-          var et = st.ExamType || st.examtype || null;
-          if (et && et.toLowerCase() === "speaking") et = "speaking";
-          else if (et && et.toLowerCase() === "main") et = "main";
-          // Pull the explicit speaking-time string so cancellation can release
-          // the right speak_HHMM pool. Strip the " (est.)" suffix here so the
-          // onclick payload is the bare HH:MM label.
-          var spk = String(st.SpeakingTime || st.speakingtime || "")
-            .replace(/ \(est\.\)$/, "")
-            .trim();
-
-          return (
-            '<div class="session-row" style="padding:12px;justify-content:space-between;align-items:center">' +
-            '<div><div style="font-size:14px;font-weight:600;color:var(--text);margin-bottom:4px">' +
-            esc(nm) + ' <span style="font-size:12px;color:var(--accent);font-weight:400">(Candidate ' + esc(st.CandidateNumber || st.candidatenumber || "N/A") + ')</span>' +
-            "</div>" +
-            '<div style="font-size:12px;color:var(--muted)">' +
-            esc(ph) +
-            " &bull; " +
-            esc(slot) +
-            (et ? " &bull; " + et : "") +
-            (spk ? " &bull; speak " + esc(spk) : "") +
-            "</div></div>" +
-            '<button class="session-del" style="border:1px solid var(--red-border);color:var(--red);border-radius:4px;padding:4px 8px;font-size:11px;width:auto;height:auto" onclick="adminCancelStudent(\'' +
-            scr(ph) +
-            "','" +
-            scr(sid) +
-            "','" +
-            scr(et || "") +
-            "','" +
-            scr(spk) +
-            "')\">Cancel</button>" +
-            "</div>"
-          );
-        })
-        .join("");
-      html +=
-        '<div style="max-height:360px;overflow-y:auto;padding-right:4px">' +
-        rosterParams +
-        "</div>";
-    } // close filteredStudents.length > 0
-    } else {
-      html +=
-        '<div style="text-align:center;color:var(--muted);font-size:13px;padding:2rem 0">No candidates registered yet.</div>';
-    }
-
-    html +=
-      '<button class="btn-secondary" style="margin-top:16px" onclick="closeAdmin()">Close</button>' +
-      '<button class="btn-secondary" style="margin-top:4px;color:var(--red);border-color:var(--red-border)" onclick="adminLogout()">Log out</button></div>';
-    return html;
+    return renderRosterTabHTML(tabs);
   }
 
   if (adminActiveTab === "deadline") {
@@ -4037,106 +3889,6 @@ function renderAdminFeasibility(draft, dc) {
   );
 }
 
-var adminResultsList = null;
-var adminResultsLoading = false;
-var adminResultsStatus = "";
-
-async function adminLoadResults() {
-  adminResultsLoading = true;
-  render();
-  try {
-    var res = await fetch("/api?sheet=Results", {
-      headers: { "X-Admin-Hash": adminAuthHash() },
-    });
-    if (res.ok) {
-      adminResultsList = await res.json();
-    } else {
-      adminResultsList = [];
-    }
-  } catch (e) {
-    adminResultsList = [];
-  }
-  adminResultsLoading = false;
-  render();
-}
-
-async function adminSendResultsNotifications() {
-  if (!confirm("Are you sure you want to send Telegram score notifications to candidates with evaluated results?")) return;
-  adminResultsStatus = "Sending notifications to candidates via Telegram...";
-  render();
-  try {
-    var adminHash = adminAuthHash();
-    var res = await fetch("/api/admin/send-results-notifications", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-admin-hash": adminHash
-      }
-    });
-    if (res.ok) {
-      var data = await res.json();
-      adminResultsStatus = "✅ Successfully sent notifications to " + data.sentCount + " candidate(s)!";
-    } else {
-      adminResultsStatus = "❌ Failed to send score notifications. Please check admin authorization.";
-    }
-  } catch (e) {
-    adminResultsStatus = "❌ Error: " + e.message;
-  }
-  render();
-}
-
-function renderResultsTabHTML(tabs) {
-  var html =
-    '<div class="admin-panel" style="max-width:850px"><div class="admin-title">Candidate Band Score Results</div>' +
-    tabs;
-
-  if (adminResultsStatus) {
-    html += '<div class="banner" style="background:rgba(14,165,233,0.12);color:#0284c7;padding:10px 14px;border-radius:8px;margin-bottom:16px;font-size:13px;font-weight:600">' + esc(adminResultsStatus) + '</div>';
-  }
-
-  html += '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;gap:12px;flex-wrap:wrap">' +
-    '<div><button class="btn-primary" onclick="adminSendResultsNotifications()" style="padding:8px 14px;font-size:13px">📤 Send Score Notifications to Candidates</button></div>' +
-    '<div><button class="btn-secondary" onclick="adminLoadResults()" style="padding:6px 12px;font-size:12px">🔄 Refresh Results</button></div>' +
-    '</div>';
-
-  if (adminResultsLoading) {
-    html += '<div style="text-align:center;padding:24px;color:var(--muted)">Loading recorded results...</div>';
-  } else if (!adminResultsList || adminResultsList.length === 0) {
-    html += '<div style="text-align:center;padding:24px;color:var(--muted);background:var(--border2);border-radius:8px">No candidate band scores recorded in Results sheet yet.</div>';
-  } else {
-    html += '<div style="overflow-x:auto"><table class="results-table" style="width:100%;border-collapse:collapse;font-size:13px">' +
-      '<thead><tr style="border-bottom:2px solid var(--border);text-align:left;color:var(--muted)">' +
-      '<th style="padding:8px">Candidate No</th>' +
-      '<th style="padding:8px">Name</th>' +
-      '<th style="padding:8px">Listening</th>' +
-      '<th style="padding:8px">Reading</th>' +
-      '<th style="padding:8px">Writing</th>' +
-      '<th style="padding:8px">Speaking</th>' +
-      '<th style="padding:8px">Overall</th>' +
-      '<th style="padding:8px">Date</th>' +
-      '</tr></thead><tbody>';
-
-    for (var i = 0; i < adminResultsList.length; i++) {
-      var r = adminResultsList[i];
-      html += '<tr style="border-bottom:1px solid var(--border)">' +
-        '<td style="padding:8px"><code>' + esc(r.CandidateNumber) + '</code></td>' +
-        '<td style="padding:8px;font-weight:600">' + esc(r.Name) + '</td>' +
-        '<td style="padding:8px">' + esc(r.Listening || r.ListeningBandScore || '-') + '</td>' +
-        '<td style="padding:8px">' + esc(r.Reading || r.ReadingBandScore || '-') + '</td>' +
-        '<td style="padding:8px">' + esc(r.Writing || r.WritingBandScore || '-') + '</td>' +
-        '<td style="padding:8px">' + esc(r.Speaking || r.SpeakingBandScore || '-') + '</td>' +
-        '<td style="padding:8px;font-weight:700;color:var(--accent)">' + esc(r.Overall || r.OverallBandScore || '-') + '</td>' +
-        '<td style="padding:8px;font-size:11px;color:var(--muted)">' + esc(r.Timestamp || '') + '</td>' +
-        '</tr>';
-    }
-
-    html += '</tbody></table></div>';
-  }
-
-  html += '</div>';
-  return html;
-}
-
 function adminSwitchTab(tab) {
   adminActiveTab = tab;
   if (tab === "sessions") {
@@ -4178,6 +3930,8 @@ function adminSwitchTab(tab) {
       adminLoadPreviewRecipients();
     }
     if (adminBotSubtab === "stats") adminBotLoadStats();
+    if (adminBotSubtab === "health") adminLoadBotHealth();
+    if (adminBotSubtab === "broadcast") broadcastPick();
   } else {
     // Leaving the Bot tab — stop any background polling.
     adminBotStopPolling();
@@ -4196,6 +3950,8 @@ function adminBotSwitchSubtab(sub) {
     adminLoadPreviewRecipients();
   }
   if (sub === "stats") adminBotLoadStats();
+  if (sub === "health") adminLoadBotHealth();
+  if (sub === "broadcast") broadcastPick();
   if (sub !== "stats") adminBotStopPolling();
   render();
 }
@@ -4698,6 +4454,7 @@ function renderBotTabHTML(tabs) {
   else if (adminBotSubtab === "broadcast") body = renderBotBroadcast();
   else if (adminBotSubtab === "schedules") body = renderBotSchedules();
   else if (adminBotSubtab === "stats") body = renderBotStats();
+  else if (adminBotSubtab === "health") body = renderBotHealth();
 
   return (
     '<div class="admin-panel" style="max-width:680px">' +
@@ -4723,7 +4480,7 @@ async function adminBotLoadTexts() {
     // Fetch each key — small N, parallel.
     await Promise.all(BOT_TEXT_FIELDS.map(async function (f) {
       try {
-        var r = await fetch(API + "/search?sheet=Settings&Key=" + encodeURIComponent(f.key));
+        var r = await fetch(API + "/search?sheet=Settings&Key=" + encodeURIComponent(f.key), { headers: { "X-Admin-Hash": adminAuthHash() } });
         if (r.ok) {
           var rows = await r.json();
           if (rows && rows.length) {
@@ -4771,7 +4528,7 @@ function renderBotTexts() {
     '<div style="font-size:12px;color:var(--muted);margin-bottom:12px">' +
     'Edit the bot\'s static texts. HTML tags like &lt;b&gt;, &lt;i&gt;, &lt;a&gt; are allowed. ' +
     'Leave a field empty to fall back to the built-in default. ' +
-    'Tokens: <code>{name}</code> in reminder header; <code>{alarm}</code> in reminder tips.' +
+    'Tokens: <code>{name}</code> and <code>{when}</code> (today, tomorrow, in 3 days) in the reminder header; <code>{alarm}</code> in reminder tips.' +
     '</div>' + rows
   );
 }
@@ -5053,15 +4810,14 @@ function renderBotBroadcast() {
 
   return (
     '<div style="font-size:12px;color:var(--muted);margin-bottom:10px">' +
-    'Compose a one-off broadcast to all linked Telegram users. HTML tags allowed. ' +
-    'Audience filters (per session/exam type/school) are wired but UI is TODO — ships with "all linked".' +
-    '</div>' +
+    'Write one message and choose who receives it. HTML tags such as &lt;b&gt; are allowed.' +
+    '</div>' + broadcastAudienceHTML() +
     '<textarea id="bot-broadcast-text" class="admin-input" rows="6" placeholder="Type your message…" ' +
     'style="font-family:inherit;font-size:13px;resize:vertical;width:100%;box-sizing:border-box" ' +
     'oninput="adminBotBroadcastText=this.value">' + esc(adminBotBroadcastText) + '</textarea>' +
     '<div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap">' +
     '<button class="btn-secondary" style="margin:0;padding:8px 14px;font-size:12px" onclick="adminBotBroadcastPreview()">Preview to me only</button>' +
-    '<button class="btn-primary" style="margin:0;padding:8px 14px;font-size:12px" onclick="adminBotBroadcastSend()" ' + (inFlight ? 'disabled' : '') + '>Send to all linked users</button>' +
+    '<button class="btn-primary" style="margin:0;padding:8px 14px;font-size:12px" onclick="adminBotBroadcastSend()" ' + (inFlight ? 'disabled' : '') + '>Send</button>' +
     '<span id="bot-broadcast-status" class="admin-status" style="font-size:11px;align-self:center"></span>' +
     '</div>' +
     recipientsHtml +
@@ -5190,7 +4946,7 @@ async function adminBotBroadcastSend() {
     var pr = await fetch(API + "/admin/broadcast-preview-count?audience=" + encodeURIComponent(JSON.stringify(adminBotBroadcastAudience)), { headers: { "X-Admin-Hash": adminAuthHash() } });
     if (pr.ok) { var pd = await pr.json(); count = pd.count || 0; }
   } catch (e) {}
-  if (!confirm("Send this message to " + count + " linked users?")) return;
+  if (!confirm("Send this message to " + count + " Telegram chats?")) return;
   var statusEl = document.getElementById("bot-broadcast-status");
   if (statusEl) { statusEl.textContent = "Starting…"; statusEl.className = "admin-status"; }
   try {
@@ -5254,7 +5010,7 @@ function adminBotStopPolling() {
 // ---- SCHEDULES ----
 async function adminBotLoadSchedules() {
   try {
-    var res = await fetch(API + "/search?sheet=Settings&Key=bot_schedules");
+    var res = await fetch(API + "/search?sheet=Settings&Key=bot_schedules", { headers: { "X-Admin-Hash": adminAuthHash() } });
     if (res.ok) {
       var rows = await res.json();
       if (rows && rows.length) {
@@ -5301,6 +5057,8 @@ function renderBotSchedules() {
     '</div>' +
     rows +
     '<button class="add-session-btn" onclick="adminBotAddSched()">+ Add schedule</button>' +
+    '<div class="ro-tools" style="margin-top:12px"><button class="ro-btn" onclick="adminSendReminders(true)">Send me a sample</button>' +
+    '<button class="ro-btn" onclick="adminSendReminders(false)">Send the reminder now</button></div>' +
     '<div id="bot-schedules-status" class="admin-status"></div>' +
     '<button class="btn-primary" style="margin-top:12px" onclick="adminBotSaveSchedules()">Save schedules</button>' +
     '<button class="btn-secondary" onclick="adminBotSchedules=null;adminBotSchedulesLoaded=false;adminBotLoadSchedules()">Discard changes</button>'
@@ -5391,7 +5149,7 @@ function renderBotStats() {
     : 'None yet';
   var ns = s.nextScheduledSend;
   var nsText = ns
-    ? ns.label + ' — ' + String(ns.fireAt).slice(0, 16).replace('T', ' ') + ' UTC'
+    ? ns.label + ' — ' + new Date(ns.fireAt).toLocaleString('en-GB', { timeZone: 'Asia/Tashkent', day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' })
     : 'No active schedules / no test date';
   return (
     '<div style="font-size:12px;color:var(--muted);margin-bottom:12px">Live stats — refreshes every 30s.</div>' +
@@ -5412,31 +5170,11 @@ initTheme();
 loadSeats();
 
 // ============================================================
-// RESULT HISTORY (#/history) — a candidate's own tests and scores across every
-// candidate number they have had. Number + phone, the same proof the bot asks for.
+// RESULTS (#/history) — shown in the Telegram bot, which knows whose phone
+// number it is talking to. A number and phone typed here could be anybody's.
 // ============================================================
-var historyState = { cn: "", phone: "", loading: false, error: "", data: null };
-
 function historyScoreCell(v) {
   return '<td style="padding:8px;text-align:center">' + esc(v == null || v === "" ? "-" : v) + "</td>";
-}
-
-function historyStatsHTML(stats, testsLeft) {
-  if (!stats || !stats.tests) return "";
-  var cards = [["Tests taken", String(stats.tests)]];
-  var names = [["Overall", "Overall"], ["Listening", "Listening"], ["Reading", "Reading"], ["Writing", "Writing"], ["Speaking", "Speaking"]];
-  for (var i = 0; i < names.length; i++) {
-    var st = stats[names[i][0]];
-    if (st) cards.push([names[i][1] + " average", String(st.average) + '<span style="font-size:11px;color:var(--muted)"> · best ' + esc(st.best) + "</span>"]);
-  }
-  if (typeof testsLeft === "number") cards.push(["New tests left", String(testsLeft)]);
-  var html = '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px;margin:16px 0">';
-  for (var c = 0; c < cards.length; c++) {
-    html += '<div style="border:1px solid var(--border);border-radius:10px;padding:10px 12px">' +
-      '<div style="font-size:11px;color:var(--muted)">' + esc(cards[c][0]) + "</div>" +
-      '<div style="font-size:20px;font-weight:700">' + cards[c][1] + "</div></div>";
-  }
-  return html + "</div>";
 }
 
 function historyTableHTML(rows, showNumber) {
@@ -5462,52 +5200,11 @@ function historyTableHTML(rows, showNumber) {
 }
 
 function renderHistory() {
-  var h = historyState;
-  var html = '<div class="admin-panel" style="max-width:760px;margin:0 auto">' +
-    '<div class="admin-title">My results history</div>' +
-    '<p style="color:var(--muted);font-size:14px;margin:4px 0 16px">Enter your candidate number and the phone number you registered with. You will see every mock test you have taken here, including those under earlier candidate numbers.</p>' +
-    '<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">' +
-    '<label style="flex:1;min-width:160px;font-size:13px">Candidate number<input id="hist-cn" inputmode="numeric" autocomplete="off" value="' + esc(h.cn) + '" style="display:block;width:100%;margin-top:4px" /></label>' +
-    '<label style="flex:1;min-width:160px;font-size:13px">Phone<input id="hist-phone" inputmode="tel" autocomplete="tel" value="' + esc(h.phone) + '" placeholder="+998 90 123 45 67" style="display:block;width:100%;margin-top:4px" /></label>' +
-    '<button class="btn-primary" onclick="historyLookup()"' + (h.loading ? " disabled" : "") + ">" + (h.loading ? "Loading…" : "Show my results") + "</button>" +
-    "</div>";
-  if (h.error) html += '<div class="err-banner" style="margin-top:14px">' + esc(h.error) + "</div>";
-  if (h.data) {
-    if (h.data.name) html += '<div style="margin-top:18px;font-weight:700;font-size:16px">' + esc(h.data.name) + "</div>";
-    html += historyStatsHTML(h.data.stats, h.data.testsLeft);
-    html += h.data.results.length
-      ? historyTableHTML(h.data.results, false)
-      : '<div style="padding:18px;color:var(--muted)">No results recorded yet.</div>';
-  }
-  html += '<div style="margin-top:18px"><a href="#step1" onclick="step=homeStep();render();return false">← Back to registration</a></div>';
-  return html + "</div>";
-}
-
-async function historyLookup() {
-  var cnEl = document.getElementById("hist-cn");
-  var phEl = document.getElementById("hist-phone");
-  historyState.cn = cnEl ? cnEl.value.trim() : "";
-  historyState.phone = phEl ? phEl.value.trim() : "";
-  historyState.error = "";
-  historyState.data = null;
-  if (!historyState.cn || historyState.phone.replace(/\D/g, "").length < 9) {
-    historyState.error = "Enter your candidate number and full phone number.";
-    render();
-    return;
-  }
-  historyState.loading = true;
-  render();
-  try {
-    var res = await fetch("/api/history?cn=" + encodeURIComponent(historyState.cn) + "&phone=" + encodeURIComponent(historyState.phone));
-    var data = await res.json().catch(function () { return null; });
-    if (res.ok && data && data.ok) historyState.data = data;
-    else if (res.status === 404) historyState.error = "No candidate with this number and phone. Check both and try again.";
-    else historyState.error = "Could not load results. Please try again.";
-  } catch (e) {
-    historyState.error = "No connection. Please try again.";
-  }
-  historyState.loading = false;
-  render();
+  return '<div class="admin-panel" style="max-width:560px;margin:0 auto">' +
+    '<div class="admin-title">My results</div>' +
+    '<p style="color:var(--muted);font-size:15px;margin:6px 0 18px">Your scores and result documents are in our Telegram bot. Confirm your phone number there once, and nobody else can open them.</p>' +
+    '<a class="btn-primary" style="display:block;text-align:center;text-decoration:none" href="https://t.me/ajmockbot?start=results" target="_blank" rel="noopener">Open my results in Telegram</a>' +
+    '<div style="margin-top:18px"><a href="#step1" onclick="step=homeStep();render();return false">← Back to registration</a></div></div>';
 }
 
 // ============================================================
@@ -5543,7 +5240,7 @@ function adminToggleCandidate(key) {
 function renderCandidatesTabHTML(tabs) {
   var html = '<div class="admin-panel" style="max-width:900px"><div class="admin-title">Candidates and tests taken</div>' + tabs;
   html += '<div style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:12px">' +
-    '<input class="student-search" type="text" placeholder="Search by name, phone or candidate number..." value="' + esc(adminCandidatesFilter) + '" oninput="adminCandidatesFilter=this.value;render()" style="flex:1;min-width:220px" />' +
+    '<input id="candidates-q" class="student-search" type="text" placeholder="Search by name, phone or candidate number..." value="' + esc(adminCandidatesFilter) + '" oninput="adminCandidatesFilter=this.value;render()" style="flex:1;min-width:220px" />' +
     '<button class="btn-secondary" onclick="adminLoadCandidates()" style="padding:6px 12px;font-size:12px">🔄 Refresh</button></div>';
   if (adminCandidatesLoading && !adminCandidates) return html + '<div style="padding:24px;color:var(--muted)">Loading…</div></div>';
   if (adminCandidatesError) html += '<div class="err-banner">' + esc(adminCandidatesError) + "</div>";

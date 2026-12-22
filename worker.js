@@ -9,7 +9,7 @@ const APP_SCRIPT_URL="https://script.google.com/macros/s/AKfycbxRzENke9rtXj2GPdZ
 const GAS_ROUTE_CLEAR = "/" + "clear";
 
 const ALLOWED_PATH =
-  /^(\/?|\/search|\/change-speaking-slot|\/telegram-status|\/results\/submit|\/tests\/key|\/tests\/assign|\/history|\/Slot\/[^/?]+|\/Phone\/[^/?]+|\/Key\/[^/?]+|\/admin\/.+)(\?.*)?$/;
+  /^(\/?|\/search|\/change-speaking-slot|\/telegram-status|\/results\/submit|\/tests\/key|\/tests\/assign|\/tg\/[a-z]+|\/Slot\/[^/?]+|\/Phone\/[^/?]+|\/Key\/[^/?]+|\/admin\/.+)(\?.*)?$/;
 
 // The admin password hash lives in a Worker secret (ADMIN_PASSWORD_HASH), never
 // in source: the old hard-coded hash was readable from the live site, and the
@@ -85,7 +85,7 @@ const REG_COLUMN_ORDER = [
 ];
 // Old sync artefacts and lowercase mirrors that must not show as columns.
 const REG_HIDDEN_KEYS = [
-  "data", "PhoneText", "PendingSince", "LinkToken", "speakingtime", "maintime",
+  "data", "PhoneText", "PendingSince", "LinkToken", "TgChats", "Fresh", "speakingtime", "maintime",
   "candidatenumber", "phone", "name", "session", "examtype", "school",
   "confirmed", "timestamp",
 ];
@@ -213,6 +213,7 @@ export default {
   async fetch(request, env, ctx) {
     env = withRegistrationMirror(env, ctx);
     const url = new URL(request.url);
+    if (env.__mirrorWrapped) env.__origin = url.origin;
 
     // CORS preflight
     if (request.method === "OPTIONS") {
@@ -229,23 +230,18 @@ export default {
 
     // Telegram bot webhook
     if (url.pathname === "/bot" || url.pathname === "//bot" || url.pathname.endsWith("/bot")) {
-      // With TELEGRAM_WEBHOOK_SECRET set (and the same value given to
-      // setWebhook as secret_token), only Telegram itself can post updates.
-      // Without it anyone could post a fake update "from" the admin chat.
-      const hookSecret = env.TELEGRAM_WEBHOOK_SECRET;
-      if (hookSecret && request.headers.get("X-Telegram-Bot-Api-Secret-Token") !== hookSecret) {
-        return new Response("Forbidden", { status: 403 });
-      }
-      if (request.method === "POST") {
-        try {
-          // WE MUST READ THE MESSAGE FIRST before telling Telegram "OK", otherwise it gets deleted!
-          const update = await request.json();
-          // Now safely pass it to the background task
-          ctx.waitUntil(handleBotAsync(update, env));
-        } catch (e) {}
-      }
-      // Instantly tell Telegram "OK" so it never loops again!
-      return new Response("OK", { status: 200 }); 
+      if (request.method !== "POST") return new Response("OK", { status: 200 });
+      // Read the update before answering: after "OK" Telegram forgets it.
+      let update = null;
+      try { update = await request.json(); } catch (e) { return new Response("OK", { status: 200 }); }
+      // Only Telegram knows the secret, so nobody else can post updates "from"
+      // an admin or with somebody else's phone number.
+      const verdict = await checkWebhookCall(request, env, url.origin);
+      if (verdict === "refuse") return new Response("Forbidden", { status: 403 });
+      if (verdict === "retry") return new Response("Webhook renewed, send again", { status: 503 });
+      ctx.waitUntil(handleBotAsync(update, env));
+      ctx.waitUntil(ensureBotSetup(env, url.origin));
+      return new Response("OK", { status: 200 });
     }
 
     // Route /api/* to handler
@@ -301,14 +297,12 @@ async function handleApi(request, env, url, ctx) {
     qsParams.sheet === "Seats";
   const isAdminRoute = subPath.startsWith("/admin/");
   // Full roster / results dumps carry names, phones and score files: never
-  // public. Phone-scoped lookups under /search stay open (the phone is the
-  // credential the candidate supplies to reach their own record) — but only
-  // when a phone filter is actually present, otherwise /search would dump
-  // the whole roster.
+  // public. One lookup stays open: the registration page checking its own row,
+  // which needs the phone and the exact name (see the Registrations GET).
   const isPrivateRead =
     request.method === "GET" &&
-    (qsParams.sheet === "Registrations" || qsParams.sheet === "Results") &&
-    (subPath !== "/search" || !(qsParams.Phone || qsParams.phone));
+    (qsParams.sheet === "Results" ||
+      (qsParams.sheet === "Registrations" && (subPath !== "/search" || !(qsParams.Phone || qsParams.phone))));
 
   if (
     isSettingsMod ||
@@ -372,11 +366,10 @@ async function handleApi(request, env, url, ctx) {
     return handleTestAssign(env, parsedBody);
   }
 
-  // GET /history?cn=...&phone=... — a candidate's own result history across all
-  // their candidate numbers. Number and phone must belong to the same person,
-  // the same proof the Telegram bot asks for before it releases results.
-  if (subPath === "/history" && request.method === "GET") {
-    return handleCandidateHistory(env, qsParams);
+  // /tg/* — the registration app inside Telegram (public/mini.html).
+  if (subPath.startsWith("/tg/")) {
+    if (!env.MOCK_DB) return jsonResp({ ok: false, error: "DB not bound" }, 500);
+    return handleTgApi(request, env, subPath, parsedBody, ctx);
   }
 
   // GET /telegram-status?Phone=...&cn=... — is this registration confirmed in
@@ -403,7 +396,7 @@ async function handleApi(request, env, url, ctx) {
     });
     if (!row) return jsonResp({ ok: true, linked: false, confirmed: false, candidateNumber: "" }, 200);
     const users = (await db.get("TelegramUsers", "json")) || {};
-    const linked = tgChatsForPhone(users, row.Phone || row.phone).length > 0;
+    const linked = regChats(users, row).length > 0;
     return jsonResp({
       ok: true,
       linked: !!linked,
@@ -681,31 +674,6 @@ function publicRow(r, titles) {
   return out;
 }
 
-async function handleCandidateHistory(env, qs) {
-  const db = env.MOCK_DB;
-  const cn = String((qs && qs.cn) || "").trim();
-  const phone = normPhone9(qs && (qs.phone || qs.Phone));
-  if (!isCandidateNumber(cn) || phone.length !== 9) {
-    return jsonResp({ ok: false, error: "candidate number and phone required" }, 400);
-  }
-  const dir = await candidateDirectory(db);
-  if (!dir[cn] || dir[cn].phone !== phone) return jsonResp({ ok: false, error: "NOT_FOUND" }, 404);
-  const cns = new Set(cnsOfPerson(dir, "p:" + phone, cn));
-  const catalog = await loadCatalog(db);
-  const titles = Object.fromEntries(catalog.map((t) => [String(t.id), String(t.title || t.id)]));
-  const rows = (await allResultRows(db))
-    .filter((r) => cns.has(String(r.CandidateNumber || "").trim()))
-    .sort((a, b) => rowTime(a) - rowTime(b));
-  const taken = new Set(rows.map((r) => String(r.TestID || "")).filter((id) => titles[id]));
-  return jsonResp({
-    ok: true,
-    name: dir[cn].name,
-    results: rows.map((r) => publicRow(r, titles)),
-    stats: historyStats(rows),
-    testsLeft: catalog.filter((t) => !taken.has(String(t.id))).length,
-  }, 200);
-}
-
 // Admin: every person, their numbers, tests taken (with scores), tests handed out
 // but not yet submitted, and how many tests of the bank they have not seen.
 async function candidatesOverview(env) {
@@ -811,7 +779,13 @@ async function handleResultSubmit(env, body, ctx) {
     sheet: "Results",
     body: { match: ["CandidateNumber", "TestID"], textColumns: ["CandidateNumber"], data: record },
   });
-  if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(sync);
+  // The page uploads the result document at the same moment; fetch our copy so
+  // the bot can send it instantly.
+  const warm = (async () => {
+    await new Promise((r) => setTimeout(r, env.__docDelay === undefined ? 8000 : env.__docDelay));
+    await warmResultDoc(env, db, cn);
+  })().catch((e) => console.error("result file not prepared", String(e)));
+  if (ctx && typeof ctx.waitUntil === "function") { ctx.waitUntil(sync); ctx.waitUntil(warm); }
   else await sync;
 
   return jsonResp({ ok: true, verified: !!known, updated: idx >= 0 }, 200);
@@ -919,6 +893,10 @@ async function handleKV(request, env, subPath, qsParams, parsedBody, ctx) {
     if (method === "GET") {
       // If a search query is provided (e.g. ?Phone=...), filter
       if (subPath === "/search" || subPath.startsWith("/search")) {
+        // A phone alone is no proof. Without the name on the row there is no
+        // answer, and nobody gets the candidate number from here.
+        const admin = isAdminRequest(request, env);
+        const askedName = String(request.headers.get("x-candidate-name") || "").trim().toLowerCase();
         const searchPhone = qsParams.Phone || qsParams.phone;
         const cleanSearchPhone = searchPhone ? String(searchPhone).replace(/\D/g, "").slice(-9) : null;
         const filtered = rows.map(correctRegistration).map(withoutLinkToken).filter((r) => {
@@ -926,12 +904,14 @@ async function handleKV(request, env, subPath, qsParams, parsedBody, ctx) {
             const rPhone = String(r.Phone || r.phone || "").replace(/\D/g, "").slice(-9);
             if (rPhone !== cleanSearchPhone) return false;
           }
+          if (!admin && (!askedName || String(r.Name || r.name || "").trim().toLowerCase() !== askedName)) return false;
           for (const key in qsParams) {
             if (key === "sheet" || key === "Phone" || key === "phone") continue;
             if (String(r[key]) !== String(qsParams[key])) return false;
           }
           return true;
         });
+        if (!admin) filtered.forEach((r) => { delete r.CandidateNumber; delete r.candidatenumber; });
         return new Response(JSON.stringify(filtered), {
           status: 200,
           headers: corsHeaders,
@@ -945,6 +925,9 @@ async function handleKV(request, env, subPath, qsParams, parsedBody, ctx) {
 
     // --- POST: add a new registration ---
     if (method === "POST" && payload) {
+      if (!isAdminRequest(request, env) && registrationClosed(await readSettings(db))) {
+        return jsonResp({ error: "REGISTRATION_CLOSED", message: "Registration for this test is closed." }, 403);
+      }
       correctRegistration(payload);
       // A phone may hold several candidates (siblings, one shared handset).
       // The identity of a registration is phone + name: the SAME person
@@ -979,84 +962,24 @@ async function handleKV(request, env, subPath, qsParams, parsedBody, ctx) {
         console.warn("Scheduling validation skipped (non-fatal):", vErr);
       }
 
-      let updated = false;
-      let candidateNumber;
-      if (existingRow) {
-        updated = true;
-        candidateNumber = existingRow.CandidateNumber || existingRow.candidatenumber || generateUniqueCandidateNumber(rows, usedNumbers);
-        ["Session", "SpeakingTime", "MainTime", "ExamType", "Phone", "School", "Instructions", "RegistrationMode"].forEach((k) => {
-          if (payload[k] !== undefined) existingRow[k] = payload[k];
-        });
-        // Keep the lowercase mirrors some paths rely on in sync.
-        if (payload.SpeakingTime !== undefined) existingRow.speakingtime = payload.SpeakingTime;
-        if (payload.MainTime !== undefined) existingRow.maintime = payload.MainTime;
-        existingRow.Timestamp = payload.Timestamp || new Date().toISOString();
-        existingRow.Confirmed = false; // slots changed → confirm in the bot again
-        existingRow.PendingSince = new Date().toISOString(); // server clock: the hold starts now
-        existingRow.CandidateNumber = candidateNumber;
-        if (!existingRow.LinkToken) existingRow.LinkToken = newLinkToken();
-      } else {
-        candidateNumber = generateUniqueCandidateNumber(rows, usedNumbers);
-        payload.CandidateNumber = candidateNumber;
-        payload.Confirmed = false; // registration completes only after the bot link
-        payload.PendingSince = new Date().toISOString(); // server clock: the hold starts now
-        payload.LinkToken = newLinkToken();
-        rows.push(payload);
-      }
-      rows = rows.map(correctRegistration);
-      await db.put("Registrations", JSON.stringify(rows));
-      bgSync(); // background sync to Google Sheets
+      const updated = !!existingRow;
+      const saved = await saveRegistration(db, rows, usedNumbers, payload, existingRow, 0);
+      if (saved.lost) return jsonResp({ error: saved.lost }, 409);
+      const candidateNumber = saved.cn;
 
-      // Race guard: if two requests claimed the last seat at the same moment,
-      // the later one loses it and is told the slot is full.
-      try {
-        if (payload.SpeakingTime) {
-          const dropped = await releaseOverbookedSlot(db, candidateNumber);
-          if (dropped) {
-            return new Response(JSON.stringify({ error: "SPEAKING_SLOT_FULL" }), {
-              status: 409,
-              headers: corsHeaders,
-            });
-          }
-        }
-      } catch (e) {
-        console.warn("Slot convergence check skipped:", e);
-      }
-
-      // --- NEW: Registration Notification for already-linked Telegram users (using normalized last 9 digits) ---
-      if (token && phone) {
+      // Chats already linked to this row, or proven to own this phone, can
+      // confirm with one tap instead of opening the link.
+      if (token) {
         try {
-          const users = await db.get("TelegramUsers", "json") || {};
-          const cleanPhone = phone.replace(/\D/g, "").slice(-9);
-          const cid = tgFirstChat(users, cleanPhone);
-          if (cid) {
-            let settings = await db.get("Settings", "json") || {};
-            let testDateStr = "";
-            if (settings.test_date) {
-              var d = new Date(settings.test_date);
-              var dUZT = new Date(d.getTime() + UZT_OFFSET_MS);
-              testDateStr = dUZT.getDate() + " " + MONTHS[dUZT.getMonth()] + " " + dUZT.getFullYear();
-            }
-            const botTexts = await loadBotTexts(db);
-            let msg = formatStudentNotification(
-              payload.Name,
-              payload.Session,
-              payload.ExamType,
-              payload.SpeakingTime,
-              payload.MainTime,
-              testDateStr,
-              payload.School,
-              botTexts.bot_text_registration_success_prefix,
-              false,
-              payload.CandidateNumber,
-              botTexts,
-              buildRegularCtx(settings)
-            );
-            await sendTelegram(token, "sendMessage", { chat_id: cid, text: msg, parse_mode: "HTML", disable_web_page_preview: true });
+          const users = (await db.get("TelegramUsers", "json")) || {};
+          const chats = Array.isArray(saved.row.TgChats) ? saved.row.TgChats.slice() : [];
+          for (const c of tgChatsForPhone(users, cleanPhone).slice(0, 3)) {
+            if (chats.indexOf(c) === -1 && (await tgRecord(db, c)).p === cleanPhone) chats.push(c);
           }
-        } catch (e) {}
+          const known = Array.isArray(saved.row.TgChats) && saved.row.TgChats.length > 0;
+          for (const c of chats) await askToConfirmRow(token, c, saved.row, updated && known);
+        } catch (e) { console.error("Confirmation request not sent", String(e)); }
       }
-      // ----------------------------------------------------------------------
 
       return new Response(
         JSON.stringify({
@@ -1109,23 +1032,8 @@ async function handleKV(request, env, subPath, qsParams, parsedBody, ctx) {
           }
         }
 
-        // --- NEW: Send Cancellation Notification ---
-        if (token) {
-          try {
-            const users = await db.get("TelegramUsers", "json") || {};
-            const cid = tgFirstChat(users, cleanPhoneToDel);
-            if (cid) {
-              const cancelTexts = await loadBotTexts(db);
-              await sendTelegram(token, "sendMessage", {
-                chat_id: cid,
-                text: cancelTexts.bot_text_cancellation,
-                parse_mode: "HTML"
-              });
-            }
-          } catch (e) {}
-        }
-
         const claimedNameForDel = String(request.headers.get("x-candidate-name") || "").trim().toLowerCase();
+        const before = rows;
         rows = rows.map(correctRegistration).filter((r) => {
           const rp = String(r.Phone || r.phone || "").replace(/\D/g, "").slice(-9);
           if (rp !== cleanPhoneToDel) return true;
@@ -1135,8 +1043,20 @@ async function handleKV(request, env, subPath, qsParams, parsedBody, ctx) {
           const nm = String(r.Name || r.name || "").trim().toLowerCase();
           return claimedNameForDel ? nm !== claimedNameForDel : false;
         });
+        const removed = before.filter((r) => rows.indexOf(r) === -1);
         await db.put("Registrations", JSON.stringify(rows));
-
+        if (token) {
+          try {
+            const users = (await db.get("TelegramUsers", "json")) || {};
+            const cancelTexts = await loadBotTexts(db);
+            const told = [];
+            for (const r of removed) for (const c of regChats(users, r)) {
+              if (told.indexOf(c) !== -1) continue;
+              told.push(c);
+              await sendTelegram(token, "sendMessage", { chat_id: c, text: cancelTexts.bot_text_cancellation, parse_mode: "HTML" });
+            }
+          } catch (e) { console.error("Cancellation message not sent", String(e)); }
+        }
         // When the client requests confirmation (admin cancellation), AWAIT
         // the GAS sync and return its status. Otherwise keep fire-and-forget.
         if (qsParams.confirm === "1") {
@@ -1194,7 +1114,7 @@ async function handleKV(request, env, subPath, qsParams, parsedBody, ctx) {
           for (const protectedKey of [
             "Name", "name", "Phone", "phone",
             "CandidateNumber", "candidatenumber",
-            "Confirmed", "confirmed", "LinkToken",
+            "Confirmed", "confirmed", "LinkToken", "PendingSince", "TgChats", "Fresh", "Attending",
           ]) {
             delete payload[protectedKey];
           }
@@ -1203,6 +1123,7 @@ async function handleKV(request, env, subPath, qsParams, parsedBody, ctx) {
           ? String(payload.CandidateNumber || payload.candidatenumber || "").trim()
           : "";
         let updated = 0;
+        const changedRows = [];
         rows = rows.map((r) => {
           const rp = String(r.Phone || r.phone || "").replace(/\D/g, "").slice(-9);
           if (rp === cleanPhoneToUpdate) {
@@ -1221,6 +1142,7 @@ async function handleKV(request, env, subPath, qsParams, parsedBody, ctx) {
             // keep them in step with the PascalCase fields, as POST does.
             if (merged.SpeakingTime !== undefined) merged.speakingtime = merged.SpeakingTime;
             if (merged.MainTime !== undefined) merged.maintime = merged.MainTime;
+            changedRows.push(merged);
             return merged;
           }
           return correctRegistration(r);
@@ -1229,41 +1151,18 @@ async function handleKV(request, env, subPath, qsParams, parsedBody, ctx) {
           await db.put("Registrations", JSON.stringify(rows));
           bgSync();
 
-          // --- NEW: Send Update Notification ---
           if (token) {
             try {
-              const users = await db.get("TelegramUsers", "json") || {};
-              const cid = tgFirstChat(users, cleanPhoneToUpdate);
-              if (cid) {
-                const fullReg = rows.find(r => {
-                  const rp = String(r.Phone || r.phone || "").replace(/\D/g, "").slice(-9);
-                  return rp === cleanPhoneToUpdate;
+              const users = (await db.get("TelegramUsers", "json")) || {};
+              const settings = await readSettings(db);
+              const texts = await loadBotTexts(db);
+              for (const r of changedRows) for (const c of regChats(users, r)) {
+                await sendTelegram(token, "sendMessage", {
+                  chat_id: c, text: registrationText(r, settings, texts, texts.bot_text_registration_updated_prefix),
+                  parse_mode: "HTML", disable_web_page_preview: true,
                 });
-                let settings = await db.get("Settings", "json") || {};
-                let testDateStr = "";
-                if (settings.test_date) {
-                  var d = new Date(settings.test_date);
-                  var dUZT = new Date(d.getTime() + UZT_OFFSET_MS);
-                  testDateStr = dUZT.getDate() + " " + MONTHS[dUZT.getMonth()] + " " + dUZT.getFullYear();
-                }
-                const botTexts = await loadBotTexts(db);
-                let msg = formatStudentNotification(
-                  fullReg.Name || fullReg.name,
-                  fullReg.Session || fullReg.session,
-                  fullReg.ExamType || fullReg.examtype,
-                  fullReg.SpeakingTime || fullReg.speakingtime,
-                  fullReg.MainTime || fullReg.maintime,
-                  testDateStr,
-                  fullReg.School || fullReg.school,
-                  botTexts.bot_text_registration_updated_prefix,
-                  false,
-                  fullReg.CandidateNumber || fullReg.candidatenumber,
-                  botTexts,
-                  buildRegularCtx(settings)
-                );
-                await sendTelegram(token, "sendMessage", { chat_id: cid, text: msg, parse_mode: "HTML", disable_web_page_preview: true });
               }
-            } catch (e) {}
+            } catch (e) { console.error("Update message not sent", String(e)); }
           }
         }
         return new Response(JSON.stringify({ updated: updated }), {
@@ -1435,6 +1334,9 @@ async function handleKV(request, env, subPath, qsParams, parsedBody, ctx) {
         });
       }
     } else if (sheet === "Settings") {
+      if (!isAdminRequest(request, env)) {
+        for (const k of Object.keys(dataObj)) if (PRIVATE_SETTINGS_RE.test(k)) delete dataObj[k];
+      }
       if (subPath.startsWith("/search")) {
         let k = qsParams.Key;
         if (k && dataObj[k] !== undefined) {
@@ -1547,7 +1449,9 @@ async function handleKV(request, env, subPath, qsParams, parsedBody, ctx) {
 // TELEGRAM BOT
 // ============================================================
 
-const ADMIN_TELEGRAM_ID = 85075658;
+const ADMIN_TELEGRAM_ID = 85075658; // always an admin; more in Settings.admin_chat_ids
+// Settings the public site does not need and must not see.
+const PRIVATE_SETTINGS_RE = /^(admin_|notify_|broadcast_|bot_|payment_|cron_|reminder_sent|cleaned_up|test_repeat_window)/;
 const UZT_OFFSET_MS = 5 * 60 * 60 * 1000; // UTC+5
 
 async function sendTelegram(token, method, body, retries = 3) {
@@ -1592,117 +1496,130 @@ async function sendTelegram(token, method, body, retries = 3) {
 async function handleBotAsync(update, env) {
   var token = env.BOT_TOKEN;
   var db = env.MOCK_DB;
-  if (!token || !db) return;
-
+  if (!token || !db || !update) return;
+  var chatId = 0;
   try {
+    if (update.callback_query) {
+      chatId = update.callback_query.from && update.callback_query.from.id;
+      return await handleCallback(db, token, env, update.callback_query);
+    }
     var message = update.message;
-    if (!message) return;
-
-    var chatId = message.chat.id;
-    var userId = message.from ? message.from.id : 0;
-    var text = (message.text || "").trim();
-
-    // Privacy gate: a pending result request owns the next phone-like reply.
-    if (await handlePendingVerification(db, token, chatId, env, text)) return;
-
-    if (text.startsWith("/start")) {
-      var payload = text.length > 7 ? text.slice(7).trim() : "";
-      if (payload && LINK_TOKEN_RE.test(payload)) {
-        await botDeepLinkToken(db, token, chatId, payload);
-      } else if (payload && isCandidateNumber(payload)) {
-        // Deep link from a specific candidate's success page: confirms exactly
-        // that candidate (two people can share one phone number).
-        await botDeepLinkCandidate(db, token, chatId, payload);
-      } else if (payload) {
-        await botDeepLink(db, token, chatId, payload);
-      } else {
-        await botWelcome(db, token, chatId);
-      }
-    }
-    // Ignore invisible emoji characters
-    else if (text === "/status" || text.includes("My Status")) {
-      await botStatus(db, token, chatId);
-    }
-    else if (text === "/candidate" || text.includes("Candidate Number")) {
-      await botCandidateNumber(db, token, chatId);
-    }
-    else if (isCandidateNumber(text) || (text.toLowerCase().startsWith("/results") && text.length > 8)) {
-      var candidateNum = text.replace(/\D/g, "");
-      if (isCandidateNumber(candidateNum)) {
-        await botRequestResultByCandidate(db, token, chatId, env, candidateNum);
-      } else {
-        await botResults(db, token, chatId, env);
-      }
-    }
-    else if (text === "/results" || text.includes("My Results") || text.includes("Get Results")) {
-      await botResults(db, token, chatId, env);
-    }
-    else if (text === "/location" || text.includes("Location")) {
-      await botLocation(db, token, chatId);
-    }
-    else if (text === "/rules" || text.includes("Test Rules")) {
-      await botRules(db, token, chatId);
-    }
-    else if (text === "/help" || text.includes("Help")) {
-      await botHelp(db, token, chatId);
-    }
-    // Hidden Admin Commands (Type these manually to use them!)
-    else if (text === "/send_now" && userId === ADMIN_TELEGRAM_ID) {
-      await botSendNow(db, token, chatId);
-    } 
-    else if (text === "/stats" && userId === ADMIN_TELEGRAM_ID) {
-      await botStats(db, token, chatId);
-    } 
-    else if ((text === "/send_now" || text === "/stats") && userId !== ADMIN_TELEGRAM_ID) {
-      await sendTelegram(token, "sendMessage", { chat_id: chatId, text: "⛔ This command is for admins only." });
-    } 
-    else {
-      await sendTelegram(token, "sendMessage", {
-        chat_id: chatId,
-        text: "I don't understand that command.\nPlease use the menu buttons below.",
-        reply_markup: getReplyKeyboard()
-      });
-    }
+    if (!message || !message.chat || !message.from) return;
+    // Personal data never goes into a group chat.
+    if (message.chat.type && message.chat.type !== "private") return;
+    chatId = message.chat.id;
+    await handleBotMessage(db, token, env, message, chatId);
   } catch (err) {
-    // Fails quietly in the background
+    var detail = String((err && err.message) || err).slice(0, 300);
+    console.error("Bot update failed", detail);
+    try { await db.put("bot_last_error", JSON.stringify({ at: new Date().toISOString(), error: detail })); } catch (e) {}
+    if (chatId) {
+      try {
+        await sendTelegram(token, "sendMessage", { chat_id: chatId, text: "Something went wrong on our side. Please try again in a minute.", reply_markup: getReplyKeyboard() }, 0);
+      } catch (e) {}
+    }
   }
 }
 
-// --- NEW HELPER: Generates the persistent Reply Keyboard ---
+async function handleBotMessage(db, token, env, message, chatId) {
+  if (message.contact) return botContact(db, token, chatId, env, message);
+
+  var text = String(message.text || "").trim();
+  var low = text.toLowerCase();
+  var isAdmin = adminIdsOf(await readSettings(db)).indexOf(message.from.id) !== -1;
+  if (isAdmin && message.reply_to_message && (await relayAdminReply(token, message))) return;
+
+  if (low === "/start" || low.startsWith("/start ")) {
+    var payload = text.slice(7).trim();
+    if (LINK_TOKEN_RE.test(payload)) return botDeepLinkToken(db, token, chatId, env, payload);
+    if (RESULT_LINK_RE.test(payload)) return botResultLink(db, token, chatId, env, payload);
+    if (payload === "register") return botRegister(db, token, chatId, env);
+    if (payload === "results") return botResults(db, token, chatId, env);
+    if (payload === "status") return botStatus(db, token, chatId, env);
+    if (payload) {
+      // Links with a phone or candidate number in them can be guessed.
+      await sendTelegram(token, "sendMessage", {
+        chat_id: chatId, reply_markup: getReplyKeyboard(),
+        text: "❌ This link does not work any more. Press Register below, or use the Telegram button on your registration page.",
+      });
+      return;
+    }
+    return botWelcome(db, token, chatId, env);
+  }
+
+  // Buttons are matched by their words, so keyboards sent earlier keep working.
+  if (low === "/register" || /\bregister\b/.test(low) && text.length < 30) return botRegister(db, token, chatId, env);
+  if (low === "/status" || low === "/candidate" || low.includes("my status") || low.includes("my registration") || low.includes("candidate number")) {
+    return botStatus(db, token, chatId, env);
+  }
+  var cnTyped = text.match(/^(?:\/results\s+)?#?\s*(\d+)$/i);
+  if (cnTyped && isCandidateNumber(cnTyped[1])) return botRequestResultByCandidate(db, token, chatId, env, cnTyped[1]);
+  if (low === "/results" || low.includes("my results") || low.includes("get results")) return botResults(db, token, chatId, env);
+  if (low === "/location" || text === "📍 Location") return botText(db, token, chatId, "bot_text_location");
+  if (low === "/rules" || low.includes("test rules")) return botText(db, token, chatId, "bot_text_rules");
+  if (low === "/help" || text === "❓ Help") return botText(db, token, chatId, "bot_text_help");
+  if (low === "/cancel" || low === "cancel" || low.includes("back to menu")) {
+    await sendTelegram(token, "sendMessage", { chat_id: chatId, text: "Main menu", reply_markup: getReplyKeyboard() });
+    return;
+  }
+
+  if (/^\/(admin|stats|send_now|find)\b/.test(low)) {
+    if (!isAdmin) {
+      await sendTelegram(token, "sendMessage", { chat_id: chatId, text: "⛔ This command is for admins only.\n\nTo become one, give this Telegram ID to the test centre: " + message.from.id });
+      return;
+    }
+    if (low === "/stats") return botStats(db, token, chatId);
+    if (low === "/send_now") return adminBotAction(db, token, env, chatId, "remind");
+    if (low.startsWith("/find")) return adminFind(token, env, chatId, text.slice(5));
+    await sendTelegram(token, "sendMessage", {
+      chat_id: chatId, parse_mode: "HTML", reply_markup: adminMenu(),
+      text: "🛠 <b>Admin</b>\n\nFind a candidate: <code>/find name, phone or number</code>\nTo answer a candidate's question, reply to the message the bot forwarded.",
+    });
+    return;
+  }
+
+  // A typed phone number proves nothing; the button does.
+  if (/^\+?[\d\s()-]{9,18}$/.test(text)) {
+    return askForPhone(token, chatId, "Typing a phone number is not enough, because anyone could type yours.");
+  }
+
+  if (isAdmin) {
+    await sendTelegram(token, "sendMessage", { chat_id: chatId, text: "Send /admin for the admin menu." });
+    return;
+  }
+  await sendTelegram(token, "sendMessage", {
+    chat_id: chatId,
+    text: "Shall I pass this message to the test centre?",
+    reply_to_message_id: message.message_id,
+    allow_sending_without_reply: true,
+    reply_markup: { inline_keyboard: [[{ text: "✉️ Yes, send it", callback_data: "fw:" + message.message_id }]] },
+  });
+}
+
 function getReplyKeyboard() {
-  return { 
+  return {
     keyboard: [
-      [{ text: "📋 My Status" }, { text: "🆔 Candidate Number" }],
-      [{ text: "📊 My Results" }, { text: "📍 Location" }],
-      [{ text: "⚠️ Test Rules" }, { text: "❓ Help" }]
+      [{ text: "📝 Register" }],
+      [{ text: "📋 My registration" }, { text: "📊 My results" }],
+      [{ text: "📍 Location" }, { text: "⚠️ Test rules" }, { text: "❓ Help" }],
     ],
-    resize_keyboard: true, 
-    is_persistent: true 
+    resize_keyboard: true,
+    is_persistent: true,
   };
 }
 
-// /start (no payload) — welcome message
-async function botWelcome(db, token, chatId) {
+async function botWelcome(db, token, chatId, env) {
   var texts = await loadBotTexts(db);
-  await sendTelegram(token, "sendMessage", {
-    chat_id: chatId,
-    text: texts.bot_text_welcome,
-    parse_mode: "HTML",
-    reply_markup: getReplyKeyboard(chatId)
-  });
+  await sendTelegram(token, "sendMessage", { chat_id: chatId, text: texts.bot_text_welcome, parse_mode: "HTML", reply_markup: getReplyKeyboard() });
+  var settings = await readSettings(db);
+  if (!registrationClosed(settings)) await botRegister(db, token, chatId, env);
 }
 
-// /help
-async function botHelp(db, token, chatId) {
+async function botText(db, token, chatId, key) {
   var texts = await loadBotTexts(db);
-  await sendTelegram(token, "sendMessage", {
-    chat_id: chatId,
-    text: texts.bot_text_help,
-    reply_markup: getReplyKeyboard(chatId)
-  });
+  await sendTelegram(token, "sendMessage", { chat_id: chatId, text: texts[key], parse_mode: "HTML", reply_markup: getReplyKeyboard() });
 }
 
-// /start <phone> — deep link from registration success page
 // --- Telegram user map: one phone may have several candidates and therefore
 // several chats (two siblings can share a handset). Values are string[] with
 // legacy single-string entries still accepted.
@@ -1722,15 +1639,6 @@ function tgChatsForPhone(users, phone) {
     if (c === undefined || c === null || c === "") continue;
     if (out.indexOf(c) === -1) out.push(c);
   }
-  return out;
-}
-
-function tgPhonesForChat(users, chatId) {
-  var out = [];
-  if (!users || typeof users !== "object") return out;
-  Object.keys(users).forEach(function (k) {
-    if (tgChatsForPhone(users, k).indexOf(chatId) !== -1) out.push(k);
-  });
   return out;
 }
 
@@ -1767,834 +1675,1156 @@ function tgLinkPhone(users, phone, chatId) {
   return users;
 }
 
-// Single-chat helper for per-candidate messages (both people on one handset
-// share the chat, so the first link is enough).
-function tgFirstChat(users, phone) {
-  var chats = tgChatsForPhone(users, phone);
-  return chats.length ? chats[0] : "";
+// ============================================================
+// WHO MAY SEE WHICH RESULTS
+// A typed phone or candidate number proves nothing: both are easy to know. A
+// chat reaches a candidate's results only through one of these:
+//   1. its own Telegram number, shared with Telegram's contact button and equal
+//      to the phone the candidate registered with (record.p);
+//   2. a grant for that one candidate number (record.g): the chat that completed
+//      the brand-new registration, a one-time link made by an admin, or an admin
+//      pressing Allow on an access request.
+// One KV key per chat ("tg:<chatId>") so two people never overwrite each other;
+// the same facts sit in the key's metadata, so one list call indexes them all.
+// ============================================================
+const MAX_GRANTS = 40;
+const RESULT_LINK_RE = /^r[A-Za-z0-9]{20}$/;
+const RESULT_LINK_TTL_S = 7 * 24 * 3600;
+
+async function tgRecord(db, chatId) {
+  const r = (await db.get("tg:" + chatId, "json")) || {};
+  return { p: normPhone9(r.p), g: Array.isArray(r.g) ? r.g.map(String) : [], at: r.at || "", n: String(r.n || "") };
 }
 
-// Mark a registration confirmed (bot link followed). Returns the rows changed.
-async function confirmRegistration(db, filterFn) {
-  var regs = await db.get("Registrations", "json");
-  if (!Array.isArray(regs)) return 0;
-  var changed = 0;
-  for (var i = 0; i < regs.length; i++) {
-    if (filterFn(regs[i])) {
-      regs[i].Confirmed = true;
-      changed++;
-    }
-  }
-  if (changed) {
-    await db.put("Registrations", JSON.stringify(regs.map(correctRegistration)));
-  }
-  return changed;
+async function saveTgRecord(db, chatId, rec) {
+  rec.g = rec.g.filter((v, i, a) => isCandidateNumber(v) && a.indexOf(v) === i).slice(-MAX_GRANTS);
+  await db.put("tg:" + chatId, JSON.stringify(rec), { metadata: { p: rec.p, g: rec.g } });
+  return rec;
 }
 
-async function botDeepLink(db, token, chatId, phone) {
-  var normalized = phone.replace(/\D/g, "").slice(-9);
-  if (!normalized || normalized.length < 9) {
-    await sendTelegram(token, "sendMessage", {
-      chat_id: chatId,
-      text: "❌ Invalid link. Please use the link from your registration success page.",
-      reply_markup: getReplyKeyboard()
-    });
-    return;
-  }
+async function grantResults(db, chatId, cn) {
+  const rec = await tgRecord(db, chatId);
+  if (rec.g.indexOf(String(cn)) !== -1) return rec;
+  rec.g.push(String(cn));
+  return saveTgRecord(db, chatId, rec);
+}
 
-  // A hold that expired is not a registration; the candidate must register again.
-  await purgeExpiredPending(db);
-
-  // Look up all registrations by phone
-  var regs = await db.get("Registrations", "json");
-  if (!Array.isArray(regs)) regs = [];
-  regs = regs.map(correctRegistration);
-
-  // Phone-number links are guessable, so they only complete OLD pending
-  // registrations made before private link codes existed. They can never take
-  // over a confirmed registration (that would expose its results).
-  var matchedRegs = [];
-  for (var i = 0; i < regs.length; i++) {
-    var rp = String(regs[i].Phone || regs[i].phone || "").replace(/\D/g, "").slice(-9);
-    if (rp === normalized && regs[i].Confirmed !== true && !regs[i].LinkToken) {
-      matchedRegs.push(regs[i]);
+// Everything known about proven chats: phone -> chats and candidate number -> chats.
+async function tgAccessIndex(db) {
+  const idx = { byPhone: {}, byCn: {} };
+  let cursor;
+  do {
+    const page = await db.list({ prefix: "tg:", cursor });
+    for (const k of page.keys) {
+      const chat = Number(k.name.slice(3));
+      const m = k.metadata || (await db.get(k.name, "json")) || {};
+      const p = normPhone9(m.p);
+      if (p) (idx.byPhone[p] = idx.byPhone[p] || []).push(chat);
+      for (const cn of m.g || []) (idx.byCn[cn] = idx.byCn[cn] || []).push(chat);
     }
+    cursor = page.list_complete ? null : page.cursor;
+  } while (cursor);
+  return idx;
+}
+
+function chatsAllowedFor(idx, cn, phone) {
+  const out = (idx.byCn[cn] || []).slice();
+  for (const c of idx.byPhone[normPhone9(phone)] || []) if (out.indexOf(c) === -1) out.push(c);
+  return out;
+}
+
+// The candidate numbers this chat may open, newest first.
+async function chatAccess(db, chatId, known) {
+  const rec = known || (await tgRecord(db, chatId));
+  const dir = await candidateDirectory(db);
+  const cns = rec.g.slice();
+  if (rec.p) {
+    for (const cn in dir) if (dir[cn].phone === rec.p && cns.indexOf(cn) === -1) cns.push(cn);
   }
-
-  if (matchedRegs.length === 0) {
-    await sendTelegram(token, "sendMessage", {
-      chat_id: chatId,
-      text:
-        "❌ This link does not work any more.\n\n" +
-        "Open the mock test website and press the Telegram button on your registration page. " +
-        "If you have not registered yet, register first.",
-      reply_markup: getReplyKeyboard()
-    });
-    return;
+  const rows = cns.length ? await allResultRows(db) : [];
+  const last = {};
+  for (const r of rows) {
+    const cn = String(r.CandidateNumber || "").trim();
+    if (cns.indexOf(cn) !== -1) last[cn] = Math.max(last[cn] || 0, rowTime(r) || 1);
   }
+  cns.sort((a, b) => (last[b] || 0) - (last[a] || 0));
+  return { rec, dir, cns, withResults: cns.filter((cn) => last[cn]) };
+}
 
-  // Save phone → chatId mapping (a phone can serve more than one candidate,
-  // so this appends to a list rather than overwriting a single chat).
-  var users = await db.get("TelegramUsers", "json");
-  if (!users || typeof users !== "object" || Array.isArray(users)) users = {};
-  tgLinkPhone(users, normalized, chatId);
-  await db.put("TelegramUsers", JSON.stringify(users));
+// Chats that get the messages about one registration (reminders, changes). Rows
+// linked before chats were stored per row fall back to the phone map.
+function regChats(users, reg) {
+  const own = Array.isArray(reg && reg.TgChats) ? reg.TgChats.filter(Boolean) : [];
+  if (own.length) return own;
+  return tgChatsForPhone(users, reg && (reg.Phone || reg.phone)).slice(0, 1);
+}
 
-  // Following the link is what completes a registration.
-  await confirmRegistration(db, function (r) {
-    return normPhone9(r.Phone || r.phone) === normalized && r.Confirmed !== true && !r.LinkToken;
-  });
+function cnOf(reg) {
+  return String((reg && (reg.CandidateNumber || reg.candidatenumber)) || "").trim();
+}
 
-  var settings = await db.get("Settings", "json") || {};
-  var testDateStr = "";
-  if (settings.test_date) {
-    var d = new Date(settings.test_date);
-    var dUZT = new Date(d.getTime() + UZT_OFFSET_MS);
-    testDateStr = dUZT.getDate() + " " + MONTHS[dUZT.getMonth()] + " " + dUZT.getFullYear();
-  }
+async function readRegistrations(db) {
+  const rows = await db.get("Registrations", "json");
+  return Array.isArray(rows) ? rows : [];
+}
 
-  var botTexts = await loadBotTexts(db);
-  // Build confirmation message
-  var msg = "✅ <b>Successfully linked!</b>\n\n";
-  if (matchedRegs.length === 1) {
-    var reg = matchedRegs[0];
-    var name = reg.Name || reg.name || "Student";
-    msg += "Hi " + escHtml(name) + "! 👋\n\nYour registration details:";
-    var session = String(reg.Session || reg.session || "").replace(/ \(est\.\)$/, "");
-    var examType = reg.ExamType || reg.examtype || "";
-    var speakTime = String(reg.SpeakingTime || "").replace(/ \(est\.\)$/, "");
-    var mainTime = String(reg.MainTime || "").replace(/ \(est\.\)$/, "");
+// Registrations a chat may see and change: linked to it, or on its proven phone.
+function regsOfChat(regs, chatId, rec, users) {
+  return regs.filter((r) =>
+    regChats(users, r).indexOf(chatId) !== -1 ||
+    (rec && rec.p && normPhone9(r.Phone || r.phone) === rec.p));
+}
 
-    msg = formatStudentNotification(
-      name,
-      session,
-      examType,
-      speakTime,
-      mainTime,
-      testDateStr,
-      reg.School || reg.school || "",
-      msg,
-      false,
-      reg.CandidateNumber || reg.candidatenumber,
-      botTexts,
-      buildRegularCtx(settings)
-    );
-  } else {
-    msg += "We found <b>" + matchedRegs.length + "</b> registrations linked to this phone number:\n\n";
-    for (var k = 0; k < matchedRegs.length; k++) {
-      var reg = matchedRegs[k];
-      var name = reg.Name || reg.name || "Student";
-      var session = String(reg.Session || reg.session || "").replace(/ \(est\.\)$/, "");
-      var examType = reg.ExamType || reg.examtype || "";
-      var speakTime = String(reg.SpeakingTime || "").replace(/ \(est\.\)$/, "");
-      var mainTime = String(reg.MainTime || "").replace(/ \(est\.\)$/, "");
+// Attach a chat to one registration and confirm it. Results access comes with it
+// only for the first chat on a brand-new registration: repeating somebody's name
+// and phone on the website also yields their link, and must not open their results.
+async function linkRowToChat(db, cn, chatId) {
+  const regs = await readRegistrations(db);
+  const row = regs.find((r) => cnOf(r) === cn);
+  if (!row) return null;
+  const before = Array.isArray(row.TgChats) ? row.TgChats.filter(Boolean) : [];
+  const grant = before.length === 0 && row.Fresh === true;
+  const others = before.filter((c) => c !== chatId);
+  const isNew = before.indexOf(chatId) === -1;
+  row.TgChats = [chatId].concat(others).slice(0, 3);
+  row.Confirmed = true;
+  delete row.Fresh;
+  await db.put("Registrations", JSON.stringify(regs));
+  const users = (await db.get("TelegramUsers", "json")) || {};
+  await db.put("TelegramUsers", JSON.stringify(tgLinkPhone(users, row.Phone || row.phone, chatId)));
+  if (grant) await grantResults(db, chatId, cn);
+  return { row, grant, warn: isNew ? others : [] };
+}
 
-      msg += "👤 <b>Student #" + (k + 1) + ": " + escHtml(name) + "</b>\n" +
-        formatStudentNotification(
-          name,
-          session,
-          examType,
-          speakTime,
-          mainTime,
-          testDateStr,
-          reg.School || reg.school || "",
-          "",
-          false,
-          reg.CandidateNumber || reg.candidatenumber,
-          botTexts,
-          buildRegularCtx(settings)
-        ) + "\n\n";
-    }
-  }
+// Operator codes in use for Uzbek mobiles; anything else is flagged for a check.
+const UZ_MOBILE_CODES = ["20", "33", "50", "55", "77", "87", "88", "90", "91", "93", "94", "95", "97", "98", "99"];
+function phoneIssue(v) {
+  const d = String(v == null ? "" : v).replace(/\D/g, "");
+  if (!d) return "missing";
+  if (!(d.length === 9 || (d.length === 12 && d.startsWith("998")))) return "wrong length";
+  const n = d.slice(-9);
+  if (/^(\d)\1+$/.test(n) || n === "123456789") return "not a real number";
+  if (UZ_MOBILE_CODES.indexOf(n.slice(0, 2)) === -1) return "unknown operator code";
+  return "";
+}
 
+function verifyKeyboard() {
+  return {
+    keyboard: [[{ text: "📱 Confirm my phone number", request_contact: true }], [{ text: "⬅️ Back to menu" }]],
+    resize_keyboard: true,
+    one_time_keyboard: true,
+  };
+}
+
+async function askForPhone(token, chatId, lead) {
   await sendTelegram(token, "sendMessage", {
     chat_id: chatId,
-    text: msg.trim(),
+    text: (lead ? lead + "\n\n" : "") +
+      "🔒 <b>Confirm it is you</b>\n\n" +
+      "Results are private. Press <b>Confirm my phone number</b> below and Telegram will share your own number with us. " +
+      "If it is the number you registered with, your results open at once. You only do this one time.",
     parse_mode: "HTML",
-    reply_markup: getReplyKeyboard()
+    reply_markup: verifyKeyboard(),
   });
 }
 
-// /start <candidateNumber> — deep link from one candidate's success page.
-// Confirms only that candidate, so a shared phone still links both people.
-// Private link code from the registration page: the only way to link a chat to
-// a registration that is already confirmed (e.g. a new phone or Telegram account).
-async function botDeepLinkToken(db, token, chatId, linkToken) {
-  await purgeExpiredPending(db);
-  var regs = (await db.get("Registrations", "json")) || [];
-  if (!Array.isArray(regs)) regs = [];
-  var reg = regs.find(function (r) { return r && r.LinkToken === linkToken; });
-  if (!reg) {
-    await sendTelegram(token, "sendMessage", {
-      chat_id: chatId,
-      text: "❌ This registration link has expired. Please register again on the mock test website.",
-      reply_markup: getReplyKeyboard()
-    });
-    return;
-  }
-  var cn = String(reg.CandidateNumber || reg.candidatenumber || "").trim();
-  await botDeepLinkCandidate(db, token, chatId, cn, true);
-}
-
-async function botDeepLinkCandidate(db, token, chatId, cn, trusted) {
-  var regs = await db.get("Registrations", "json");
-  if (!Array.isArray(regs)) regs = [];
-  regs = regs.map(correctRegistration);
-  var reg = null;
-  for (var i = 0; i < regs.length; i++) {
-    if (String(regs[i].CandidateNumber || regs[i].candidatenumber || "").trim() === cn) { reg = regs[i]; break; }
-  }
-  // Candidate numbers can be guessed too: without the private code they only
-  // complete old pending registrations, never take over a confirmed one.
-  if (reg && !trusted && (reg.Confirmed === true || reg.LinkToken)) reg = null;
-  if (!reg) {
-    await sendTelegram(token, "sendMessage", {
-      chat_id: chatId,
-      text: "❌ No registration found for this link. Register on the website first, then use the Telegram button on your confirmation page.",
-      reply_markup: getReplyKeyboard()
-    });
-    return;
-  }
-
-  var phone = normPhone9(reg.Phone || reg.phone);
-  var users = await db.get("TelegramUsers", "json");
-  if (!users || typeof users !== "object" || Array.isArray(users)) users = {};
-  tgLinkPhone(users, phone, chatId);
+// Saves a number that Telegram itself vouches for. Returns the chat's record.
+async function rememberVerifiedPhone(db, chatId, phone9, name) {
+  const rec = await tgRecord(db, chatId);
+  rec.p = phone9;
+  rec.at = new Date().toISOString();
+  rec.n = String(name || "").slice(0, 80);
+  await saveTgRecord(db, chatId, rec);
+  const users = (await db.get("TelegramUsers", "json")) || {};
+  const others = tgChatsForPhone(users, phone9).filter((c) => c !== chatId);
+  users[phone9] = [chatId].concat(others); // the proven owner comes first
   await db.put("TelegramUsers", JSON.stringify(users));
-  await confirmRegistration(db, function (r) {
-    return String(r.CandidateNumber || r.candidatenumber || "").trim() === cn;
-  });
+  return rec;
+}
 
-  var settings = (await db.get("Settings", "json")) || {};
-  var testDateStr = "";
-  if (settings.test_date) {
-    var d = new Date(settings.test_date);
-    var dUZT = new Date(d.getTime() + UZT_OFFSET_MS);
-    testDateStr = dUZT.getDate() + " " + MONTHS[dUZT.getMonth()] + " " + dUZT.getFullYear();
+function uzbekPhone9(v) {
+  const d = String(v || "").replace(/\D/g, "");
+  return d.length === 12 && d.startsWith("998") ? d.slice(-9) : "";
+}
+
+async function botContact(db, token, chatId, env, message) {
+  const c = message.contact || {};
+  if (!message.from || c.user_id !== message.from.id) {
+    await askForPhone(token, chatId, "That is somebody else's contact card, so we can't use it.");
+    return;
   }
-  var botTexts = await loadBotTexts(db);
-  var msg = "✅ <b>Registration confirmed!</b>\n\n" +
-    formatStudentNotification(
-      reg.Name || reg.name,
-      reg.Session,
-      reg.ExamType,
-      reg.SpeakingTime,
-      reg.MainTime,
-      testDateStr,
-      reg.School,
-      botTexts.bot_text_registration_success_prefix,
-      false,
-      cn,
-      botTexts,
-      buildRegularCtx(settings)
-    );
+  const phone9 = uzbekPhone9(c.phone_number);
+  if (!phone9) {
+    await sendTelegram(token, "sendMessage", {
+      chat_id: chatId,
+      text: "Your Telegram number is not an Uzbek (+998) number, so we can't match it to a registration.\n\n" +
+        "Send your 6-digit candidate number here and we will ask the test centre to open your results.",
+      reply_markup: getReplyKeyboard(),
+    });
+    return;
+  }
+  const rec = await rememberVerifiedPhone(db, chatId, phone9, [c.first_name, c.last_name].filter(Boolean).join(" "));
   await sendTelegram(token, "sendMessage", {
     chat_id: chatId,
-    text: msg,
+    text: "✅ <b>Number confirmed</b>\n" + escHtml(formatPhoneForSheet(phone9)) + " now belongs to this chat.",
     parse_mode: "HTML",
     reply_markup: getReplyKeyboard(),
   });
+
+  // Website registrations on this number that are still waiting for the bot.
+  await purgeExpiredPending(db);
+  const waiting = (await readRegistrations(db)).filter((r) => r.Confirmed !== true && normPhone9(r.Phone || r.phone) === phone9);
+  for (const r of waiting) await askToConfirmRow(token, chatId, r);
+
+  const access = await chatAccess(db, chatId, rec);
+  if (access.withResults.length) await botResults(db, token, chatId, env, access);
 }
 
-// /status — show current registration details
-async function botStatus(db, token, chatId) {
-  var users = await db.get("TelegramUsers", "json");
-  if (!users || typeof users !== "object") users = {};
-
-  // Reverse-lookup: find ALL phone numbers linked to this chatId
-  var matchedPhones = tgPhonesForChat(users, chatId);
-
-  if (matchedPhones.length === 0) {
-    await sendTelegram(token, "sendMessage", {
-      chat_id: chatId,
-      text:
-        "You haven't linked your registration yet.\n\n" +
-        'Register at the mock test website and click the "Get Telegram Reminders" link on your success page.',
-      reply_markup: getReplyKeyboard()
-    });
-    return;
-  }
-
-  var regs = await db.get("Registrations", "json");
-  if (!Array.isArray(regs)) regs = [];
-  regs = regs.map(correctRegistration);
-
-  var matchedRegs = [];
-  for (var j = 0; j < regs.length; j++) {
-    var rp = String(regs[j].Phone || regs[j].phone || "").replace(/\D/g, "").slice(-9);
-    if (matchedPhones.includes(rp)) {
-      matchedRegs.push(regs[j]);
-    }
-  }
-
-  if (matchedRegs.length === 0) {
-    await sendTelegram(token, "sendMessage", {
-      chat_id: chatId,
-      text:
-        "⚠️ Your phone is linked but no active registration was found.\n" +
-        "Your registration may have been cancelled.",
-      reply_markup: getReplyKeyboard()
-    });
-    return;
-  }
-
-  var settings = await db.get("Settings", "json") || {};
-  var testDateStr = "";
-  if (settings.test_date) {
-    var d = new Date(settings.test_date);
-    var dUZT = new Date(d.getTime() + UZT_OFFSET_MS);
-    testDateStr = dUZT.getDate() + " " + MONTHS[dUZT.getMonth()] + " " + dUZT.getFullYear();
-  }
-
-  var botTexts = await loadBotTexts(db);
-  var msg = "📋 <b>Your Registration Status</b>\n\nYour reminders are fully active! ✅\n\n";
-  for (var k = 0; k < matchedRegs.length; k++) {
-    var reg = matchedRegs[k];
-    var name = reg.Name || reg.name || "Student";
-    var session = String(reg.Session || reg.session || "").replace(/ \(est\.\)$/, "");
-    var examType = reg.ExamType || reg.examtype || "";
-    var speakTime = String(reg.SpeakingTime || "").replace(/ \(est\.\)$/, "");
-    var mainTime = String(reg.MainTime || "").replace(/ \(est\.\)$/, "");
-    var school = reg.School || reg.school || "";
-
-    msg += "👤 <b>" + escHtml(name) + "</b>\n" +
-      formatStudentNotification(
-        name,
-        session,
-        examType,
-        speakTime,
-        mainTime,
-        testDateStr,
-        school,
-        "",
-        false,
-        reg.CandidateNumber || reg.candidatenumber,
-        botTexts,
-        buildRegularCtx(settings)
-      ) + "\n\n";
-  }
-
+async function askToConfirmRow(token, chatId, r, changed) {
+  const speak = normalizeTimeLabel(r.SpeakingTime);
   await sendTelegram(token, "sendMessage", {
     chat_id: chatId,
-    text: msg.trim(),
+    text: (changed ? "🔄 <b>Your registration was changed on the website</b>\nConfirm it to keep the seat.\n\n" : "📝 <b>Is this registration yours?</b>\n\n") +
+      "👤 " + escHtml(r.Name || r.name || "") + "\n" +
+      "🕒 " + escHtml(String(r.Session || "").replace(/ \(est\.\)$/, "")) + (speak ? " · speaking " + speak : ""),
     parse_mode: "HTML",
-    disable_web_page_preview: true,
-    reply_markup: getReplyKeyboard()
+    reply_markup: { inline_keyboard: [[
+      { text: "✅ Yes, confirm", callback_data: "cf:" + cnOf(r) },
+      changed ? { text: "Cancel my seat", callback_data: "cx:" + cnOf(r) } : { text: "Not mine", callback_data: "nm:" + cnOf(r) },
+    ]] },
   });
 }
 
-// /candidate — show candidate numbers of linked students
-async function botCandidateNumber(db, token, chatId) {
-  var users = await db.get("TelegramUsers", "json");
-  if (!users || typeof users !== "object") users = {};
+// ============================================================
+// RESULTS: scores at once from KV, the file from Telegram's own copy
+// ============================================================
+const DRIVE_RESULTS_URL = "https://script.google.com/macros/s/AKfycbx_2KtfAOmA59QRSaXMFRkq0aa4ovsrjBPLcvFCX8JZSoVHC-oVf0i3dU6ju10KUaxS2w/exec";
+const DOC_RECHECK_MS = 10 * 60 * 1000; // a file sent from the copy is compared with Drive this often
+const DOC_HTML_TTL_S = 14 * 24 * 3600;
 
-  // Reverse-lookup: find ALL phone numbers linked to this chatId
-  var matchedPhones = tgPhonesForChat(users, chatId);
-
-  if (matchedPhones.length === 0) {
-    await sendTelegram(token, "sendMessage", {
-      chat_id: chatId,
-      text:
-        "You haven't linked your registration yet.\n\n" +
-        'Register at the mock test website and click the "Get Telegram Reminders" link on your success page.',
-      reply_markup: getReplyKeyboard()
-    });
-    return;
-  }
-
-  var regs = await db.get("Registrations", "json");
-  if (!Array.isArray(regs)) regs = [];
-  regs = regs.map(correctRegistration);
-
-  var matchedRegs = [];
-  for (var j = 0; j < regs.length; j++) {
-    var rp = String(regs[j].Phone || regs[j].phone || "").replace(/\D/g, "").slice(-9);
-    if (matchedPhones.includes(rp)) {
-      matchedRegs.push(regs[j]);
-    }
-  }
-
-  if (matchedRegs.length === 0) {
-    await sendTelegram(token, "sendMessage", {
-      chat_id: chatId,
-      text:
-        "⚠️ Your phone is linked but no active registration was found.\n" +
-        "Your registration may have been cancelled.",
-      reply_markup: getReplyKeyboard()
-    });
-    return;
-  }
-
-  var msg = "🆔 <b>Your Candidate Number(s)</b>\n\nTap to copy:\n\n";
-  for (var k = 0; k < matchedRegs.length; k++) {
-    var reg = matchedRegs[k];
-    var name = reg.Name || reg.name || "Student";
-    var cn = reg.CandidateNumber || reg.candidatenumber || "N/A";
-    msg += "👤 <b>" + escHtml(name) + "</b>: <code>" + escHtml(cn) + "</code>\n";
-  }
-
-  await sendTelegram(token, "sendMessage", {
-    chat_id: chatId,
-    text: msg.trim(),
-    parse_mode: "HTML",
-    reply_markup: getReplyKeyboard()
-  });
+function normResultRow(r, cn) {
+  const pick = (a) => formatCommaScore(r[a] || r[a + "BandScore"] || r[a.toLowerCase()]);
+  return {
+    CandidateNumber: cn || String(r.CandidateNumber || r.candidateNumber || r.candidate_number || "").trim(),
+    Name: r.Name || r.name || r.student_name || "Candidate",
+    Listening: pick("Listening"), Reading: pick("Reading"), Writing: pick("Writing"),
+    Speaking: pick("Speaking"), Overall: pick("Overall"),
+    TestID: r.TestID || r.testId || "Mock_Exam",
+    Timestamp: r.Timestamp || r.timestamp || "",
+  };
 }
 
-// ==========================================================
-// RESULT PRIVACY — phone verification before any result file
-// ==========================================================
-// A result file carries a candidate's scores and personal document, so the
-// bot releases it only to the phone number registered for that candidate.
-// Pending requests live per chat for 10 minutes with a 3-attempt cap.
-const RESULT_VERIFY_KEY = "ResultVerify";
-const RESULT_VERIFY_TTL_MS = 10 * 60 * 1000;
-const RESULT_VERIFY_MAX_ATTEMPTS = 3;
+function hasAnyScore(r) {
+  return SCORE_FIELDS.some((f) => { const v = formatCommaScore(r[f]); return v !== "-" && !/^(none|pending|n\/a)$/i.test(v); });
+}
 
-async function readVerifyMap(db) {
-  var map = {};
-  try {
-    var stored = await db.get(RESULT_VERIFY_KEY, "json");
-    if (stored && typeof stored === "object") map = stored;
-  } catch (e) {
-    map = {};
+function latestRowOf(rows, cn) {
+  return rows.filter((r) => String(r.CandidateNumber || "").trim() === cn && hasAnyScore(r))
+    .sort((a, b) => rowTime(b) - rowTime(a))[0] || null;
+}
+
+function resultMessage(row, title) {
+  const n = normResultRow(row);
+  const lrOnly = n.Writing === "-" && n.Speaking === "-";
+  const line = (icon, label, v) => icon + " " + label + ": <b>" + escHtml(v === "-" ? "not marked yet" : v) + "</b>\n";
+  const when = rowTime(row) ? fmtDayMonth(rowTime(row)) : "";
+  return "📊 <b>" + (title || (lrOnly ? "Listening and Reading results" : "Your mock test results")) + "</b>\n\n" +
+    "👤 " + escHtml(n.Name) + "\n🆔 <code>" + escHtml(n.CandidateNumber) + "</code>" + (when ? " · " + when : "") + "\n\n" +
+    line("🎧", "Listening", n.Listening) + line("📖", "Reading", n.Reading) +
+    (lrOnly ? "" : line("✍️", "Writing", n.Writing) + line("🗣", "Speaking", n.Speaking) +
+      (n.Overall !== "-" ? "\n⭐ Overall band: <b>" + escHtml(n.Overall) + "</b>" : ""));
+}
+
+// One candidate's fresh marks from the teacher's sheet; writes only on a change.
+async function refreshScores(env, db, cn) {
+  if (!gasUrl(env)) return null;
+  const gas = await gasCall(env, { method: "GET", sheet: "Results" });
+  if (!gas.ok || !Array.isArray(gas.body)) return null;
+  const mine = gas.body.map((r) => normResultRow(r)).filter((r) => r.CandidateNumber === cn);
+  if (!mine.length) return null;
+  let list = await db.get("Results", "json");
+  if (!Array.isArray(list)) list = [];
+  let dirty = false;
+  for (const r of mine) {
+    const i = list.findIndex((x) => String(x.CandidateNumber || "").trim() === cn && (!x.TestID || String(x.TestID) === String(r.TestID)));
+    const next = i >= 0 ? Object.assign({}, list[i], r) : r;
+    if (i >= 0 && JSON.stringify(next) === JSON.stringify(list[i])) continue;
+    if (i >= 0) list[i] = next; else list.push(next);
+    dirty = true;
   }
-  var now = Date.now();
-  var cleaned = {};
-  var changed = false;
-  Object.keys(map).forEach(function (k) {
-    var s = map[k];
-    if (s && s.ts && now - s.ts < RESULT_VERIFY_TTL_MS) {
-      cleaned[k] = s;
-    } else {
-      changed = true;
-    }
-  });
-  if (changed) {
-    try {
-      await db.put(RESULT_VERIFY_KEY, JSON.stringify(cleaned));
-    } catch (e) {}
+  if (dirty) {
+    await db.put("Results", JSON.stringify(list));
+    await recordHistory(db, mine);
   }
-  return cleaned;
+  return latestRowOf(mine, cn);
 }
 
-async function getVerifyState(db, chatId) {
-  var map = await readVerifyMap(db);
-  return map[String(chatId)] || null;
+async function uploadDocument(token, chatId, name, html, caption) {
+  const form = new FormData();
+  form.append("chat_id", String(chatId));
+  form.append("document", new Blob([html], { type: "text/html" }), name);
+  form.append("caption", caption);
+  const resp = await fetch("https://api.telegram.org/bot" + token + "/sendDocument", { method: "POST", body: form });
+  return resp.json();
 }
 
-async function putVerifyState(db, chatId, state) {
-  var map = await readVerifyMap(db);
-  map[String(chatId)] = state;
-  try {
-    await db.put(RESULT_VERIFY_KEY, JSON.stringify(map));
-  } catch (e) {}
+// undefined = Drive did not answer, null = no file there yet.
+async function latestDriveFile(env, cn) {
+  const res = await gasCall(env, { action: "search", candidateNumber: cn }, env.RESULTS_UPLOAD_URL || DRIVE_RESULTS_URL);
+  if (!res.ok || !res.body) return undefined;
+  const files = Array.isArray(res.body.files) ? res.body.files.slice() : [];
+  const t = (f) => new Date(f.created || f.createdTime || f.modifiedDate || f.date || 0).getTime();
+  files.sort((a, b) => t(b) - t(a));
+  return files[0] || null;
 }
 
-async function clearVerifyState(db, chatId) {
-  var map = await readVerifyMap(db);
-  if (!map[String(chatId)]) return;
-  delete map[String(chatId)];
-  try {
-    await db.put(RESULT_VERIFY_KEY, JSON.stringify(map));
-  } catch (e) {}
+async function driveHtml(env, id) {
+  const res = await gasCall(env, { action: "getFile", fileId: id }, env.RESULTS_UPLOAD_URL || DRIVE_RESULTS_URL);
+  return res.ok && res.body && res.body.html ? res.body : null;
 }
 
-// Step 1: candidate number entered — ask for the registered phone.
-async function botRequestResultByCandidate(db, token, chatId, env, cn) {
-  var candidate = String(cn).trim();
-  await putVerifyState(db, chatId, { cn: candidate, attempts: 0, ts: Date.now() });
-  await sendTelegram(token, "sendMessage", {
-    chat_id: chatId,
-    text:
-      "🔒 <b>Result access check</b>\n\n" +
-      "Results contain personal scores, so we confirm who is asking before anything is sent.\n\n" +
-      "Reply with the <b>phone number you registered with</b> — last 9 digits, e.g. <code>901234567</code>.\n\n" +
-      "Requested candidate: <code>" + escHtml(candidate) + "</code>\n" +
-      "<i>Send /cancel to stop. Three attempts.</i>",
-    parse_mode: "HTML",
-    reply_markup: getReplyKeyboard()
-  });
+// doc:<cn> = {id: Drive file, name, tg: Telegram's file_id, html: 1 when a copy
+// waits in dochtml:<cn>, at: last look at Drive}. Returns "sent" | "none" | "error".
+async function deliverDocument(db, token, chatId, env, cn) {
+  const cache = (await db.get("doc:" + cn, "json")) || {};
+  const caption = "📄 Result document · candidate " + cn;
+  let shown = "";
+  if (cache.tg) {
+    const r = await sendTelegram(token, "sendDocument", { chat_id: chatId, document: cache.tg, caption });
+    if (r && r.ok) shown = cache.id;
+  }
+  if (!shown && cache.html) {
+    const html = await db.get("dochtml:" + cn);
+    if (html) shown = await sendFresh(html, cache.name, cache.id, caption);
+  }
+  if (shown && Date.now() - (cache.at || 0) < DOC_RECHECK_MS) return "sent";
+
+  if (!shown) await sendTelegram(token, "sendChatAction", { chat_id: chatId, action: "upload_document" }, 0);
+  const file = await latestDriveFile(env, cn);
+  if (file === undefined) return shown ? "sent" : "error";
+  if (file === null) return shown ? "sent" : "none";
+  if (file.id === shown) {
+    await db.put("doc:" + cn, JSON.stringify(Object.assign(await db.get("doc:" + cn, "json") || {}, { at: Date.now() })));
+    return "sent";
+  }
+  const data = await driveHtml(env, file.id);
+  if (!data) return shown ? "sent" : "error";
+  const ok = await sendFresh(data.html, data.name || file.name, file.id, shown ? "🔄 Updated result document · candidate " + cn : caption);
+  return ok || shown ? "sent" : "error";
+
+  async function sendFresh(html, name, id, text) {
+    const r = await uploadDocument(token, chatId, name || "IELTS_Result_" + cn + ".html", html, text);
+    if (!r || !r.ok) { console.error("Result file refused", r && r.description); return ""; }
+    const fid = r.result && r.result.document && r.result.document.file_id;
+    await db.put("doc:" + cn, JSON.stringify({ id, name, tg: fid || "", at: Date.now() }));
+    if (fid && cache.html) await db.delete("dochtml:" + cn);
+    return id;
+  }
 }
 
-// Step 2: a reply arrives while a request is pending.
-// Returns true when it consumed the message.
-async function handlePendingVerification(db, token, chatId, env, text) {
-  var state = await getVerifyState(db, chatId);
-  if (!state) return false;
-
-  if (text === "/cancel" || text.toLowerCase() === "cancel") {
-    await clearVerifyState(db, chatId);
-    await sendTelegram(token, "sendMessage", {
-      chat_id: chatId,
-      text: "Cancelled. Nothing was released.",
-      reply_markup: getReplyKeyboard()
-    });
+// Fetch result files from Drive before anyone asks, so the first request is quick
+// too. Returns false when Drive did not answer.
+async function warmResultDoc(env, db, cn) {
+  const cache = (await db.get("doc:" + cn, "json")) || {};
+  const file = await latestDriveFile(env, cn);
+  if (file === undefined) return false;
+  if (file === null || file.id === cache.id) {
+    if (!cache.id) await db.put("doc:" + cn, JSON.stringify({ none: 1, at: Date.now() }));
     return true;
   }
-
-  var digits = String(text).replace(/\D/g, "");
-  // Release only on a plausible phone reply; other commands keep working.
-  if (digits.length < 9 || digits.length > 13) return false;
-
-  var last9 = digits.slice(-9);
-  var regs = await db.get("Registrations", "json");
-  if (!Array.isArray(regs)) regs = [];
-  regs = regs.map(correctRegistration);
-  var cnNorm = String(state.cn).trim();
-  var matched = regs.some(function (r) {
-    var rcn = String(r.CandidateNumber || r.candidatenumber || "").trim();
-    if (rcn !== cnNorm) return false;
-    var rp = String(r.Phone || r.phone || "").replace(/\D/g, "").slice(-9);
-    return rp && rp === last9;
-  });
-  if (!matched) {
-    // After the test-day cleanup the registration is gone; the ledger keeps
-    // candidate number + phone so results can still be released.
-    var ledger = (await db.get("CandidateLedger", "json")) || {};
-    matched = !!(ledger[cnNorm] && ledger[cnNorm].p && ledger[cnNorm].p === last9);
-  }
-
-  if (matched) {
-    await clearVerifyState(db, chatId);
-    await sendTelegram(token, "sendMessage", {
-      chat_id: chatId,
-      text: "✅ Identity verified. Sending the result file now.",
-      reply_markup: getReplyKeyboard()
-    });
-    await botResultsByCandidateNumber(db, token, chatId, env, cnNorm);
-    return true;
-  }
-
-  var attempts = (state.attempts || 0) + 1;
-  if (attempts >= RESULT_VERIFY_MAX_ATTEMPTS) {
-    await clearVerifyState(db, chatId);
-    await sendTelegram(token, "sendMessage", {
-      chat_id: chatId,
-      text:
-        "❌ We could not verify those details. This result request is closed.\n\n" +
-        "Send /results to try again, or contact the mock test desk if your phone number changed.",
-      reply_markup: getReplyKeyboard()
-    });
-  } else {
-    await putVerifyState(db, chatId, { cn: state.cn, attempts: attempts, ts: Date.now() });
-    await sendTelegram(token, "sendMessage", {
-      chat_id: chatId,
-      text:
-        "❌ That phone number does not match our records.\n\n" +
-        "<b>" + (RESULT_VERIFY_MAX_ATTEMPTS - attempts) + " attempt(s) left.</b> " +
-        "Send /cancel to stop.",
-      parse_mode: "HTML"
-    });
-  }
+  const data = await driveHtml(env, file.id);
+  if (!data) return false;
+  await db.put("dochtml:" + cn, data.html, { expirationTtl: DOC_HTML_TTL_S });
+  await db.put("doc:" + cn, JSON.stringify({ id: file.id, name: data.name || file.name, html: 1, at: Date.now() }));
   return true;
 }
 
-// /results — search and retrieve IELTS results HTML & Band Scores
-async function botResults(db, token, chatId, env) {
-  var users = mergeTgMaps(
-    await db.get("TelegramUsers", "json") || {},
-    await db.get("TelegramDirectory", "json") || {}
-  );
-
-  // Reverse-lookup: find ALL phone numbers linked to this chatId
-  var matchedPhones = tgPhonesForChat(users, chatId);
-
-  var regs = await db.get("Registrations", "json");
-  if (!Array.isArray(regs)) regs = [];
-  regs = regs.map(correctRegistration);
-
-  var candidateNumbersToSearch = new Set();
-  for (var j = 0; j < regs.length; j++) {
-    var rp = String(regs[j].Phone || regs[j].phone || "").replace(/\D/g, "").slice(-9);
-    if (matchedPhones.includes(rp)) {
-      var cn = regs[j].CandidateNumber || regs[j].candidatenumber;
-      if (cn) candidateNumbersToSearch.add(String(cn).trim());
-    }
+async function warmResultDocs(env, db, limit) {
+  const since = Date.now() - 7 * 24 * 3600_000;
+  const rows = (await allResultRows(db)).filter((r) => rowTime(r) > since).sort((a, b) => rowTime(b) - rowTime(a));
+  const cns = rows.map((r) => String(r.CandidateNumber || "").trim()).filter((v, i, a) => isCandidateNumber(v) && a.indexOf(v) === i);
+  let done = 0;
+  for (const cn of cns) {
+    if (done >= limit) break;
+    const cache = (await db.get("doc:" + cn, "json")) || {};
+    if (cache.id || (cache.none && Date.now() - cache.at < 6 * 3600_000)) continue;
+    done++;
+    if (!(await warmResultDoc(env, db, cn))) break; // the next run tries again
   }
+  return done;
+}
 
-  // Candidates from earlier test cycles (registrations already cleaned up).
-  var ledgerForChat = (await db.get("CandidateLedger", "json")) || {};
-  Object.keys(ledgerForChat).forEach(function (lcn) {
-    var e = ledgerForChat[lcn];
-    if (e && e.p && matchedPhones.includes(e.p)) candidateNumbersToSearch.add(lcn);
-  });
-
-  // Also check KV Results store for candidate numbers matching this chatId
-  var resultsList = await db.get("Results", "json") || [];
-  for (var r of resultsList) {
-    if (r.ChatId === chatId && r.CandidateNumber) {
-      candidateNumbersToSearch.add(String(r.CandidateNumber).trim());
-    }
+// Callers must have checked that this chat may see cn.
+async function deliverResult(db, token, chatId, env, cn) {
+  const known = latestRowOf(await allResultRows(db), cn);
+  let text = known ? resultMessage(known) : "⏳ Looking for your result…";
+  const first = await sendTelegram(token, "sendMessage", { chat_id: chatId, text, parse_mode: "HTML", reply_markup: { inline_keyboard: [] } });
+  const msgId = first && first.result && first.result.message_id;
+  const change = async (next) => {
+    if (next === text) return;
+    text = next;
+    const r = msgId && (await sendTelegram(token, "editMessageText", { chat_id: chatId, message_id: msgId, text, parse_mode: "HTML" }));
+    if (!r || !r.ok) await sendTelegram(token, "sendMessage", { chat_id: chatId, text, parse_mode: "HTML" });
+  };
+  let fresh = null;
+  const [, doc] = await Promise.all([
+    refreshScores(env, db, cn).then(async (row) => { fresh = row; if (row) await change(resultMessage(row)); }).catch((e) => console.error("score refresh failed", String(e))),
+    deliverDocument(db, token, chatId, env, cn).catch((e) => { console.error("result file failed", String(e)); return "error"; }),
+  ]);
+  if (known || fresh) {
+    if (doc === "none") await sendTelegram(token, "sendMessage", { chat_id: chatId, text: "The result document is not ready yet. Please try again later." });
+    if (doc === "error") await sendTelegram(token, "sendMessage", { chat_id: chatId, text: "The result document could not be loaded just now. Please try again in a few minutes." });
+  } else if (doc === "sent") {
+    await change("📄 Your result document is below. Band scores will appear here after marking.");
+  } else {
+    await change(doc === "error"
+      ? "Results could not be loaded just now. Please try again in a few minutes."
+      : "📭 No results yet for candidate <code>" + escHtml(cn) + "</code>. We will message you here when they are ready.");
   }
+}
 
-  if (candidateNumbersToSearch.size === 0) {
-    // Database cleared or no active link: prompt user for their Candidate Number!
+// My results. With several numbers the newest opens and the others are buttons.
+async function botResults(db, token, chatId, env, known) {
+  const access = known || (await chatAccess(db, chatId));
+  if (access.cns.length === 0) {
+    if (!access.rec.p) return askForPhone(token, chatId);
     await sendTelegram(token, "sendMessage", {
       chat_id: chatId,
-      text:
-        "📊 <b>Retrieve Your IELTS Mock Test Results</b>\n\n" +
-        "No active registration link found for this chat (or database test records were cleared).\n\n" +
-        "<b>To get your results:</b>\n" +
-        "Please reply with your <b>6-digit Candidate Number</b> (e.g. <code>847291</code>).\n\n" +
-        "<i>You can find your Candidate Number on your registration receipt or mock test desk label.</i>",
-      parse_mode: "HTML",
-      reply_markup: getReplyKeyboard()
+      text: "No candidate is registered with your number " + escHtml(formatPhoneForSheet(access.rec.p)) + ".\n\n" +
+        "Registered with another phone? Send your 6-digit candidate number here and we will ask the test centre to open your results.",
+      reply_markup: getReplyKeyboard(),
     });
     return;
   }
-
-  var cnsArray = Array.from(candidateNumbersToSearch);
-  for (var c = 0; c < cnsArray.length; c++) {
-    await botResultsByCandidateNumber(db, token, chatId, env, cnsArray[c]);
-  }
-}
-
-// Search and return result by Candidate Number
-async function botResultsByCandidateNumber(db, token, chatId, env, cn) {
-  cn = String(cn).trim();
-  if (!cn) return;
-
-  await sendTelegram(token, "sendMessage", {
-    chat_id: chatId,
-    text: "🔍 Searching for IELTS Mock results for Candidate Number <code>" + escHtml(cn) + "</code>...",
-    parse_mode: "HTML",
-    reply_markup: getReplyKeyboard()
-  });
-
-  var foundAny = false;
-
-  // 1. Fetch fresh scores for this candidate from Google Sheets if available
-  try {
-    if (gasUrl(env)) {
-      var gasRes = await gasCall(env, { method: "GET", sheet: "Results" });
-      if (gasRes.ok) {
-        var freshData = gasRes.body;
-        if (Array.isArray(freshData) && freshData.length > 0) {
-          var matchedFresh = freshData.find(r => String(r.CandidateNumber || r.candidateNumber || r.candidate_number || "").trim() === cn);
-          if (matchedFresh) {
-            var currentKVList = await db.get("Results", "json") || [];
-            var kvIdx = currentKVList.findIndex(r => String(r.CandidateNumber || "").trim() === cn);
-            var normalizedFresh = {
-              CandidateNumber: cn,
-              Name: matchedFresh.Name || matchedFresh.name || "Candidate",
-              Listening: formatCommaScore(matchedFresh.Listening || matchedFresh.ListeningBandScore || matchedFresh.listening),
-              Reading: formatCommaScore(matchedFresh.Reading || matchedFresh.ReadingBandScore || matchedFresh.reading),
-              Writing: formatCommaScore(matchedFresh.Writing || matchedFresh.WritingBandScore || matchedFresh.writing),
-              Speaking: formatCommaScore(matchedFresh.Speaking || matchedFresh.SpeakingBandScore || matchedFresh.speaking),
-              Overall: formatCommaScore(matchedFresh.Overall || matchedFresh.OverallBandScore || matchedFresh.overall),
-              TestID: matchedFresh.TestID || matchedFresh.testId || "Mock_Exam",
-              Timestamp: matchedFresh.Timestamp || matchedFresh.timestamp || new Date().toISOString()
-            };
-            if (kvIdx >= 0) {
-              currentKVList[kvIdx] = Object.assign({}, currentKVList[kvIdx], normalizedFresh);
-            } else {
-              currentKVList.push(normalizedFresh);
-            }
-            await db.put("Results", JSON.stringify(currentKVList));
-          }
-        }
-      }
-    }
-  } catch (e) {
-    // Quiet fallback to existing KV data
-  }
-
-  // 2. Search KV Results Sheet for instant band score summary
-  try {
-    var resultsList = await db.get("Results", "json") || [];
-    var matchedResult = resultsList.find(r => String(r.CandidateNumber || "").trim() === cn);
-
-    if (matchedResult) {
-      foundAny = true;
-      var name = matchedResult.Name || "Candidate";
-      var lScore = formatCommaScore(matchedResult.Listening || matchedResult.ListeningBandScore);
-      var rScore = formatCommaScore(matchedResult.Reading || matchedResult.ReadingBandScore);
-      var wScore = formatCommaScore(matchedResult.Writing || matchedResult.WritingBandScore);
-      var sScore = formatCommaScore(matchedResult.Speaking || matchedResult.SpeakingBandScore);
-      var overallScore = formatCommaScore(matchedResult.Overall || matchedResult.OverallBandScore);
-
-      var isLR = (wScore === "-" && sScore === "-");
-
-      var scoreMsg = "";
-      if (isLR) {
-        scoreMsg = "📊 <b>IELTS Mock Exam Results (L&R)</b>\n\n" +
-          "👤 <b>Candidate:</b> " + escHtml(name) + "\n" +
-          "🆔 <b>Candidate No:</b> <code>" + escHtml(cn) + "</code>\n\n" +
-          "🎧 <b>Listening Band:</b> " + escHtml(lScore) + "\n" +
-          "📖 <b>Reading Band:</b> " + escHtml(rScore) + "\n";
-      } else {
-        scoreMsg = "📊 <b>Official IELTS Mock Exam Results</b>\n\n" +
-          "👤 <b>Candidate:</b> " + escHtml(name) + "\n" +
-          "🆔 <b>Candidate No:</b> <code>" + escHtml(cn) + "</code>\n\n" +
-          "🎧 <b>Listening Band:</b> " + escHtml(lScore) + "\n" +
-          "📖 <b>Reading Band:</b> " + escHtml(rScore) + "\n" +
-          "✍️ <b>Writing Band:</b> " + escHtml(wScore) + "\n" +
-          "🗣️ <b>Speaking Band:</b> " + escHtml(sScore) + "\n" +
-          "⭐ <b>Overall Band Score:</b> <b>" + escHtml(overallScore) + "</b>\n";
-      }
-
-      await sendTelegram(token, "sendMessage", {
-        chat_id: chatId,
-        text: scoreMsg.trim(),
-        parse_mode: "HTML",
-        reply_markup: getReplyKeyboard()
-      });
-    }
-  } catch (err) {
-    console.error("Error searching Results KV for candidate " + cn, err);
-  }
-
-  // 3. Search Google Drive for full HTML result document (send ONLY the latest file)
-  var targetUrl = env.RESULTS_UPLOAD_URL || "https://script.google.com/macros/s/AKfycbx_2KtfAOmA59QRSaXMFRkq0aa4ovsrjBPLcvFCX8JZSoVHC-oVf0i3dU6ju10KUaxS2w/exec";
-  try {
-    // The Drive script only answers search/getFile when GAS_SECRET is supplied.
-    var searchRes = await gasCall(env, { action: "search", candidateNumber: cn }, targetUrl);
-
-    if (searchRes.ok) {
-      var searchResult = searchRes.body;
-
-      if (searchResult && searchResult.ok && Array.isArray(searchResult.files) && searchResult.files.length > 0) {
-        var filesList = searchResult.files;
-        // Sort descending by timestamp so the latest document comes first
-        filesList.sort(function(a, b) {
-          var tA = new Date(a.created || a.createdTime || a.modifiedDate || a.date || 0).getTime();
-          var tB = new Date(b.created || b.createdTime || b.modifiedDate || b.date || 0).getTime();
-          return tB - tA;
-        });
-
-        // Pick only the latest file to prevent duplicate file transmissions
-        var fileInfo = filesList[0];
-        var fileRes = await gasCall(env, { action: "getFile", fileId: fileInfo.id }, targetUrl);
-        if (fileRes.ok) {
-          var fileData = fileRes.body;
-          if (fileData && fileData.ok && fileData.html) {
-            const formData = new FormData();
-            formData.append("chat_id", chatId);
-            const htmlBlob = new Blob([fileData.html], { type: "text/html" });
-            formData.append("document", htmlBlob, fileData.name || ("IELTS_Result_" + cn + ".html"));
-            formData.append("caption", "📄 Official IELTS Result Document (Candidate #" + cn + ")");
-            formData.append("reply_markup", JSON.stringify(getReplyKeyboard()));
-
-            await fetch("https://api.telegram.org/bot" + token + "/sendDocument", {
-              method: "POST",
-              body: formData
-            });
-            foundAny = true;
-          }
-        }
-      }
-    }
-  } catch (e) {
-    console.error("Google Drive fetch error for Candidate ID " + cn, e);
-  }
-
-  if (!foundAny) {
+  await deliverResult(db, token, chatId, env, access.cns[0]);
+  const rest = access.withResults.filter((cn) => cn !== access.cns[0]).slice(0, 10);
+  const buttons = rest.map((cn) => [{ text: (access.dir[cn] && access.dir[cn].name ? access.dir[cn].name + " · " : "") + cn, callback_data: "res:" + cn }]);
+  // Grants alone may miss older tests taken under the same phone.
+  if (!access.rec.p) buttons.push([{ text: "🔎 Find my earlier tests", callback_data: "vp" }]);
+  if (buttons.length) {
     await sendTelegram(token, "sendMessage", {
-      chat_id: chatId,
-      text: "📭 No test document found yet for Candidate Number <code>" + escHtml(cn) + "</code>.\n\n" +
-            "Please verify your Candidate Number or check back after your test results have been processed and uploaded by your examiner.",
-      parse_mode: "HTML",
-      reply_markup: getReplyKeyboard()
+      chat_id: chatId, text: rest.length ? "Earlier results:" : "Took a test with us before?",
+      reply_markup: { inline_keyboard: buttons },
     });
   }
 }
 
-async function botLocation(db, token, chatId) {
-  var texts = await loadBotTexts(db);
+async function botRequestResultByCandidate(db, token, chatId, env, cn) {
+  const access = await chatAccess(db, chatId);
+  if (access.cns.indexOf(cn) !== -1) return deliverResult(db, token, chatId, env, cn);
+  if (!access.rec.p) return askForPhone(token, chatId);
+  // The same answer whether or not the number exists.
   await sendTelegram(token, "sendMessage", {
     chat_id: chatId,
-    text: texts.bot_text_location,
+    text: "🔒 Candidate number <code>" + escHtml(cn) + "</code> is not registered to your phone number, so we can't open it here.\n\n" +
+      "If it is yours and you registered with another phone, ask the test centre to give you access.",
     parse_mode: "HTML",
-    disable_web_page_preview: false,
-    reply_markup: getReplyKeyboard()
+    reply_markup: { inline_keyboard: [[{ text: "Ask the test centre", callback_data: "ra:" + cn }]] },
   });
 }
 
-// /rules
-async function botRules(db, token, chatId) {
-  var texts = await loadBotTexts(db);
+async function botResultLink(db, token, chatId, env, linkToken) {
+  const rec = await db.get("rl:" + linkToken, "json");
+  if (!rec || !isCandidateNumber(rec.cn)) {
+    await sendTelegram(token, "sendMessage", {
+      chat_id: chatId, text: "This results link was already used or has expired. Ask the test centre for a new one.", reply_markup: getReplyKeyboard(),
+    });
+    return;
+  }
+  await db.delete("rl:" + linkToken);
+  await grantResults(db, chatId, rec.cn);
+  await sendTelegram(token, "sendMessage", { chat_id: chatId, text: "🔓 Your results are now open in this chat.", reply_markup: getReplyKeyboard() });
+  await deliverResult(db, token, chatId, env, rec.cn);
+}
+
+// ============================================================
+// BOT SETUP, ADMINS, REGISTRATION BUTTONS
+// ============================================================
+const SETUP_VERSION = 2;
+const BOT_USERNAME = "ajmockbot";
+
+// Telegram repeats this value in a header on every update, so nobody else can
+// post a forged update (e.g. a contact card with another person's number).
+// Without TELEGRAM_WEBHOOK_SECRET it is derived from the bot token.
+async function webhookSecret(env) {
+  if (env.TELEGRAM_WEBHOOK_SECRET) return env.TELEGRAM_WEBHOOK_SECRET;
+  return toHex(await hmacSha256("mock-webhook", env.BOT_TOKEN || "")).slice(0, 48);
+}
+
+async function hmacSha256(key, message) {
+  const enc = new TextEncoder();
+  const k = await crypto.subtle.importKey("raw", typeof key === "string" ? enc.encode(key) : key, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return new Uint8Array(await crypto.subtle.sign("HMAC", k, enc.encode(message)));
+}
+function toHex(bytes) {
+  return Array.from(bytes).map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+function sameText(a, b) {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+// Webhook (with the secret), command list and the Register button by the input box.
+async function setupBot(env, origin) {
+  const token = env.BOT_TOKEN;
+  const hook = await sendTelegram(token, "setWebhook", {
+    url: origin + "/bot",
+    secret_token: await webhookSecret(env),
+    allowed_updates: ["message", "callback_query"],
+  });
+  const problems = [];
+  if (!hook || !hook.ok) problems.push("Webhook: " + ((hook && hook.description) || "no answer"));
+  const cmds = await sendTelegram(token, "setMyCommands", { commands: [
+    { command: "register", description: "Register for the mock test" },
+    { command: "status", description: "My registration" },
+    { command: "results", description: "My results" },
+    { command: "location", description: "Where the test takes place" },
+    { command: "rules", description: "Test day rules" },
+    { command: "help", description: "What this bot can do" },
+  ] });
+  if (!cmds || !cmds.ok) problems.push("Commands: " + ((cmds && cmds.description) || "no answer"));
+  const menu = await sendTelegram(token, "setChatMenuButton", { menu_button: { type: "web_app", text: "Register", web_app: { url: origin + "/mini" } } });
+  if (!menu || !menu.ok) problems.push("Menu button: " + ((menu && menu.description) || "no answer"));
+  const state = { v: SETUP_VERSION, origin, at: new Date().toISOString(), hook: !!(hook && hook.ok), problems };
+  await env.MOCK_DB.put("BotSetup", JSON.stringify(state));
+  return state;
+}
+
+// Decides what to do with a POST on /bot. An unsigned update means Telegram has
+// not been given the secret yet: register the webhook again and answer 503, and
+// Telegram repeats the same update, now signed. At most once in ten minutes, so
+// strangers posting here cannot trigger it over and over.
+async function checkWebhookCall(request, env, origin) {
+  const given = request.headers.get("X-Telegram-Bot-Api-Secret-Token") || "";
+  if (sameText(given, await webhookSecret(env))) return "ok";
+  if (env.TELEGRAM_WEBHOOK_SECRET || !env.BOT_TOKEN || !env.MOCK_DB) return "refuse";
+  const state = (await env.MOCK_DB.get("BotSetup", "json")) || {};
+  if (state.at && Date.now() - Date.parse(state.at) < (state.hook ? 10 : 1) * 60 * 1000) return "refuse";
+  const done = await setupBot(env, state.origin || origin);
+  return done.hook ? "retry" : "refuse";
+}
+
+// First update after a release that changed the commands or buttons.
+async function ensureBotSetup(env, origin) {
+  if (!env.BOT_TOKEN || !env.MOCK_DB) return;
+  const state = (await env.MOCK_DB.get("BotSetup", "json")) || {};
+  if (state.v === SETUP_VERSION) return;
+  await setupBot(env, state.origin || origin);
+}
+
+async function appOrigin(env) {
+  if (env.__origin) return env.__origin;
+  const state = (await env.MOCK_DB.get("BotSetup", "json")) || {};
+  return state.origin || "";
+}
+
+function adminIdsOf(settings) {
+  let extra = [];
+  try { extra = JSON.parse((settings && settings.admin_chat_ids) || "[]"); } catch (e) {}
+  return [ADMIN_TELEGRAM_ID].concat(Array.isArray(extra) ? extra.map(Number).filter((n) => Number.isSafeInteger(n) && n > 0) : [])
+    .filter((v, i, a) => a.indexOf(v) === i);
+}
+
+async function readSettings(db) {
+  const s = await db.get("Settings", "json");
+  return s && typeof s === "object" ? s : {};
+}
+
+async function tellAdmins(env, text, markup) {
+  if (!env.BOT_TOKEN) return 0;
+  let ok = 0;
+  for (const id of adminIdsOf(await readSettings(env.MOCK_DB))) {
+    try {
+      const r = await sendTelegram(env.BOT_TOKEN, "sendMessage", Object.assign({ chat_id: id, text, parse_mode: "HTML", disable_web_page_preview: true }, markup ? { reply_markup: markup } : {}));
+      if (r && r.ok) ok++;
+    } catch (e) {}
+  }
+  return ok;
+}
+
+function fmtDayMonth(ms) {
+  const d = new Date(ms + UZT_OFFSET_MS);
+  return d.getUTCDate() + " " + MONTHS[d.getUTCMonth()] + " " + d.getUTCFullYear();
+}
+
+function testDateLabel(settings) {
+  const t = Date.parse(testAnchor(settings));
+  return Number.isFinite(t) ? fmtDayMonth(t) : "";
+}
+
+function testWeekday(settings) {
+  const t = Date.parse(testAnchor(settings));
+  return Number.isFinite(t) ? ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"][new Date(t + UZT_OFFSET_MS).getUTCDay()] : "";
+}
+
+// Whole days between today and the test day, both in Tashkent time.
+function daysUntilTest(settings, nowMs) {
+  const t = Date.parse(testAnchor(settings));
+  if (!Number.isFinite(t)) return null;
+  const day = (ms) => Math.floor((ms + UZT_OFFSET_MS) / 86400_000);
+  return day(t) - day(nowMs || Date.now());
+}
+
+function whenPhrase(settings, nowMs) {
+  const n = daysUntilTest(settings, nowMs);
+  if (n === null) return "coming up";
+  return n <= 0 ? "TODAY" : n === 1 ? "TOMORROW" : "in " + n + " days";
+}
+
+// {when} follows the real date. Texts saved before {when} existed say "tomorrow".
+function reminderHeader(template, name, when) {
+  const hasWhen = /\{when\}/.test(template);
+  const text = applyBotVars(template, { name: escHtml(name), when });
+  return hasWhen || when === "TOMORROW" ? text : text.replace(/\btomorrow\b/gi, () => when);
+}
+
+function registrationText(reg, settings, botTexts, prefix) {
+  return formatStudentNotification(
+    reg.Name || reg.name || "Student", reg.Session || reg.session || "", reg.ExamType || reg.examtype || "",
+    reg.SpeakingTime || reg.speakingtime || "", reg.MainTime || reg.maintime || "", testDateLabel(settings),
+    reg.School || reg.school || "", prefix || "", false, cnOf(reg), botTexts, buildRegularCtx(settings)
+  ).trim();
+}
+
+async function appButton(env, text, query) {
+  const origin = await appOrigin(env);
+  return origin ? { text, web_app: { url: origin + "/mini" + (query || "") } } : null;
+}
+
+async function botRegister(db, token, chatId, env) {
+  const settings = await readSettings(db);
+  const closed = registrationClosed(settings);
+  const button = await appButton(env, closed ? "Open" : "📝 Open registration");
+  const label = testDateLabel(settings);
   await sendTelegram(token, "sendMessage", {
     chat_id: chatId,
-    text: texts.bot_text_rules,
+    text: closed
+      ? "Registration for this test is closed. You can still see your place and results."
+      : "📝 <b>Mock test registration</b>\n" + (label ? "📅 " + escHtml(label) + "\n" : "") +
+        "\nChoose your session and speaking time, check the details, and your seat is confirmed straight away.",
     parse_mode: "HTML",
-    reply_markup: getReplyKeyboard()
+    reply_markup: button ? { inline_keyboard: [[button]] } : getReplyKeyboard(),
   });
 }
 
-// Admin: /send_now — force-send reminders to all linked students
-async function botSendNow(db, token, chatId) {
+function registrationClosed(settings, nowMs) {
+  const t = Date.parse(String((settings && settings.deadline) || ""));
+  return Number.isFinite(t) && (nowMs || Date.now()) > t;
+}
+
+async function removeRegistration(db, cn) {
+  const regs = await readRegistrations(db);
+  const row = regs.find((r) => cnOf(r) === cn);
+  if (!row) return null;
+  await db.put("Registrations", JSON.stringify(regs.filter((r) => r !== row)));
+  return row;
+}
+
+async function setRowFields(db, cn, fields) {
+  const regs = await readRegistrations(db);
+  const row = regs.find((r) => cnOf(r) === cn);
+  if (!row) return null;
+  Object.assign(row, fields);
+  await db.put("Registrations", JSON.stringify(regs));
+  return row;
+}
+
+async function confirmFromChat(db, token, chatId, env, cn) {
+  const linked = await linkRowToChat(db, cn, chatId);
+  if (!linked) return null;
+  const settings = await readSettings(db);
+  const botTexts = await loadBotTexts(db);
   await sendTelegram(token, "sendMessage", {
     chat_id: chatId,
-    text: "⏳ Sending reminders to all linked students concurrently...",
+    text: "✅ <b>Registration confirmed!</b>\n\n" + registrationText(linked.row, settings, botTexts, botTexts.bot_text_registration_success_prefix),
+    parse_mode: "HTML", disable_web_page_preview: true, reply_markup: getReplyKeyboard(),
   });
+  for (const other of linked.warn) {
+    await sendTelegram(token, "sendMessage", {
+      chat_id: other,
+      text: "ℹ️ Another Telegram account was linked to the registration of <b>" + escHtml(linked.row.Name || "") + "</b>. " +
+        "It does not see your results. If this was not you, tell the test centre.",
+      parse_mode: "HTML",
+    });
+  }
+  await announceRegistration(env, settings, linked.row, "New registration");
+  return linked.row;
+}
 
-  var result = await sendAllReminders(db, token);
+async function announceRegistration(env, settings, row, title) {
+  if (settings.notify_admin_registrations !== "yes") return;
+  const speak = normalizeTimeLabel(row.SpeakingTime);
+  await tellAdmins(env, "🆕 <b>" + title + "</b>\n" + escHtml(row.Name || "") + " · <code>" + cnOf(row) + "</code>\n" +
+    escHtml(String(row.Session || "").replace(/ \(est\.\)$/, "")) + (speak ? " · speaking " + speak : "") + "\n" + escHtml(formatPhoneForSheet(row.Phone)));
+}
 
-  var msg =
-    "✅ <b>Done!</b>\n\n" +
-    "📧 Sent: <b>" + result.sent + "</b>\n" +
-    "❌ Failed: <b>" + result.failed + "</b>\n" +
-    "🔗 Not linked: <b>" + result.unlinked + "</b>";
+// A freed seat matters to the admins even when registration notices are off.
+async function announceCancel(env, row) {
+  await tellAdmins(env, "❌ <b>Seat cancelled by the candidate</b>\n" + escHtml(row.Name || "") + " · <code>" + cnOf(row) + "</code>\n" +
+    escHtml(String(row.Session || "").replace(/ \(est\.\)$/, "")) + "\n" + escHtml(formatPhoneForSheet(row.Phone)));
+}
 
-  if (result.error) {
-    msg += "\n⚠️ " + result.error;
+// Buttons under messages. Every action checks again who is pressing it.
+async function handleCallback(db, token, env, q) {
+  const chatId = q.message && q.message.chat && q.message.chat.id;
+  const msgId = q.message && q.message.message_id;
+  const m = String(q.data || "").match(/^([a-z]{2,4})(?::(.*))?$/);
+  const answer = (text, alert) => sendTelegram(token, "answerCallbackQuery", Object.assign({ callback_query_id: q.id }, text ? { text, show_alert: !!alert } : {}), 0);
+  if (!chatId || !m || (q.message.chat.type && q.message.chat.type !== "private")) return answer();
+  const act = m[1];
+  const arg = m[2] || "";
+  const replace = (text) => sendTelegram(token, "editMessageText", { chat_id: chatId, message_id: msgId, text, parse_mode: "HTML", disable_web_page_preview: true });
+
+  if (act === "ad" || act === "ga" || act === "gn") {
+    if (adminIdsOf(await readSettings(db)).indexOf(q.from.id) === -1) return answer("For admins only.", true);
+    await answer();
+    return act === "ad" ? adminBotAction(db, token, env, chatId, arg, replace) : adminAccessAnswer(db, token, env, act, arg, replace, q.message.text || "");
   }
 
-  msg += "\n\n<i>Note: Manual broadcast uses concurrency to reduce webhook execution times. For extremely large student volumes (>200), relying on the automated daily CRON trigger is recommended to prevent script execution timeouts.</i>";
+  if (act === "vp") { await answer(); return askForPhone(token, chatId); }
 
+  if (act === "res") {
+    const access = await chatAccess(db, chatId);
+    if (access.cns.indexOf(arg) === -1) return answer("You can't open this result.", true);
+    await answer();
+    return deliverResult(db, token, chatId, env, arg);
+  }
+
+  if (act === "ra") {
+    await answer();
+    const key = "ask:" + chatId;
+    const asked = Number(await db.get(key)) || 0;
+    if (asked >= 3) return replace("You have already asked three times. Please contact the test centre.");
+    await db.put(key, String(asked + 1), { expirationTtl: 6 * 3600 });
+    const dir = await candidateDirectory(db);
+    const e = dir[arg];
+    if (e) {
+      const rec = await tgRecord(db, chatId);
+      const who = [q.from.first_name, q.from.last_name].filter(Boolean).join(" ");
+      await tellAdmins(env, "🔑 <b>Results access request</b>\n\nFrom: " + escHtml(who) + (q.from.username ? " (@" + escHtml(q.from.username) + ")" : "") +
+        (rec.p ? "\nProven number: " + escHtml(formatPhoneForSheet(rec.p)) : "") +
+        "\n\nWants the results of <code>" + escHtml(arg) + "</code>\nRegistered as: <b>" + escHtml(e.name) + "</b>, " + escHtml(formatPhoneForSheet(e.phone)) +
+        "\n\nAllow it only if you are sure this is the candidate. #u" + chatId,
+        { inline_keyboard: [[{ text: "✅ Allow", callback_data: "ga:" + arg + ":" + chatId }, { text: "Refuse", callback_data: "gn:" + arg + ":" + chatId }]] });
+    }
+    return replace("Your request was sent to the test centre. You will get a message here when they answer.");
+  }
+
+  // The rest changes a registration of this chat.
+  const rec = await tgRecord(db, chatId);
+  const mineNow = regsOfChat(await readRegistrations(db), chatId, rec, (await db.get("TelegramUsers", "json")) || {});
+  const row = mineNow.find((r) => cnOf(r) === arg);
+
+  if (act === "fw") {
+    await answer("Sent");
+    const mine = mineNow.map((r) => escHtml(r.Name || "") + " (" + cnOf(r) + ")").join(", ");
+    const who = [q.from.first_name, q.from.last_name].filter(Boolean).join(" ");
+    for (const id of adminIdsOf(await readSettings(db))) {
+      await sendTelegram(token, "copyMessage", { chat_id: id, from_chat_id: chatId, message_id: Number(arg) });
+      await sendTelegram(token, "sendMessage", {
+        chat_id: id, parse_mode: "HTML",
+        text: "✉️ From <b>" + escHtml(who) + "</b>" + (q.from.username ? " @" + escHtml(q.from.username) : "") + (mine ? "\n" + mine : "") +
+          "\n<i>Reply to this message to answer.</i> #u" + chatId,
+      });
+    }
+    return replace("✅ Passed on to the test centre. The answer will come here.");
+  }
+
+  if (!row) return answer("This registration is no longer active.", true);
+  await answer();
+  if (act === "cf") {
+    await confirmFromChat(db, token, chatId, env, arg);
+    return sendTelegram(token, "editMessageReplyMarkup", { chat_id: chatId, message_id: msgId, reply_markup: { inline_keyboard: [] } });
+  }
+  if (act === "nm") {
+    if (row.Confirmed !== true) await removeRegistration(db, arg);
+    return replace("Removed. The seat is free again.");
+  }
+  if (act === "at") {
+    await setRowFields(db, arg, { Attending: "yes" });
+    return replace("✅ <b>See you at the test!</b>\n\n" + registrationText(row, await readSettings(db), await loadBotTexts(db)));
+  }
+  if (act === "cx") {
+    return sendTelegram(token, "sendMessage", {
+      chat_id: chatId, parse_mode: "HTML",
+      text: "Cancel the registration of <b>" + escHtml(row.Name || "") + "</b>? The seat goes to someone else.",
+      reply_markup: { inline_keyboard: [[{ text: "Cancel my seat", callback_data: "cy:" + arg }, { text: "Keep it", callback_data: "ck:" + arg }]] },
+    });
+  }
+  if (act === "ck") return replace("Your seat is kept.");
+  if (act === "cy") {
+    // After the deadline the seat can't be resold, but knowing about it still helps.
+    await removeRegistration(db, arg);
+    await announceCancel(env, row);
+    return replace((await loadBotTexts(db)).bot_text_cancellation);
+  }
+}
+
+async function adminAccessAnswer(db, token, env, act, arg, replace, original) {
+  const p = arg.split(":");
+  const cn = p[0], chat = Number(p[1]);
+  if (!isCandidateNumber(cn) || !chat) return;
+  const head = escHtml((original.split("\n\n")[1] || "Results access request") + " · " + cn);
+  if (act === "gn") {
+    await sendTelegram(token, "sendMessage", { chat_id: chat, text: "The test centre could not confirm your request for candidate " + cn + ". Please contact them directly." });
+    return replace(head + "\n\n❌ Refused");
+  }
+  await grantResults(db, chat, cn);
+  await sendTelegram(token, "sendMessage", { chat_id: chat, text: "🔓 The test centre has opened the results of candidate " + cn + " for you." });
+  await deliverResult(db, token, chat, env, cn);
+  return replace(head + "\n\n✅ Access given");
+}
+
+// ---- Admin commands inside the bot ----
+function adminMenu() {
+  return { inline_keyboard: [
+    [{ text: "📊 Numbers", callback_data: "ad:stats" }, { text: "👥 Roster", callback_data: "ad:roster" }],
+    [{ text: "🔗 Not on Telegram", callback_data: "ad:unlinked" }, { text: "🔔 Send reminders", callback_data: "ad:remind" }],
+    [{ text: "📤 Send new results", callback_data: "ad:results" }],
+  ] };
+}
+
+function clip(text) {
+  return text.length <= 3900 ? text : text.slice(0, text.lastIndexOf("\n", 3850)) + "\n…";
+}
+
+async function adminBotAction(db, token, env, chatId, what, replace) {
+  const say = (text, markup) => sendTelegram(token, "sendMessage", Object.assign({ chat_id: chatId, text: clip(text), parse_mode: "HTML" }, markup ? { reply_markup: markup } : {}));
+  if (what === "stats") return botStats(db, token, chatId);
+  if (what === "roster" || what === "unlinked") {
+    const list = (await adminRoster(env)).rows.filter((r) => what === "roster" || r.telegram === "none");
+    if (!list.length) return say(what === "roster" ? "No registrations yet." : "Everyone is on Telegram ✅");
+    const groups = {};
+    for (const r of list) (groups[r.session || "No session"] = groups[r.session || "No session"] || []).push(r);
+    const line = (r) => (r.speak ? r.speak + "  " : "") + escHtml(r.name) + " <code>" + r.cn + "</code>" +
+      (what === "unlinked" ? " " + escHtml(r.phoneLabel) : "") + (r.confirmed ? "" : " ⏳") + (r.attending === "yes" ? " ✅" : "");
+    return say((what === "roster" ? "👥 <b>Roster</b> " : "🔗 <b>Not on Telegram</b> ") + "(" + list.length + ")\n" +
+      Object.keys(groups).sort().map((g) => "\n<b>" + escHtml(g) + "</b> · " + groups[g].length + "\n" +
+        groups[g].sort((a, b) => String(a.speak).localeCompare(String(b.speak))).map(line).join("\n")).join("\n"));
+  }
+  if (what === "remind") {
+    const n = (await adminRoster(env)).rows.filter((r) => r.confirmed && r.telegram !== "none").length;
+    return say("Send the test reminder to <b>" + n + "</b> candidate(s) now?", { inline_keyboard: [[{ text: "Send now", callback_data: "ad:remindgo" }, { text: "No", callback_data: "ad:no" }]] });
+  }
+  if (what === "results") {
+    return say("Send band scores to every candidate whose result is new or has changed?", { inline_keyboard: [[{ text: "Send now", callback_data: "ad:resultsgo" }, { text: "No", callback_data: "ad:no" }]] });
+  }
+  if (what === "no") return replace("Nothing was sent.");
+  if (what === "remindgo") {
+    await replace("⏳ Sending reminders…");
+    return replace(reminderSummary(await sendAllReminders(db, token)));
+  }
+  if (what === "resultsgo") {
+    await replace("⏳ Sending results…");
+    let sent = 0, asked = 0, none = 0, left = 1;
+    for (let i = 0; i < 8 && left > 0; i++) {
+      const r = await pushResults(env, { refresh: i === 0 });
+      sent += r.sentCount; asked += r.asked; none = r.noTelegram.length; left = r.remaining;
+    }
+    return replace("📤 <b>Results sent</b>\n\nSent: <b>" + sent + "</b>\nAsked to confirm their number first: <b>" + asked + "</b>\nNot on Telegram: <b>" + none + "</b>" +
+      (left ? "\n\nMore are waiting: press Send new results again." : ""));
+  }
+}
+
+function reminderSummary(r) {
+  if (r.error) return "⚠️ Reminders were not sent: " + escHtml(r.error);
+  const names = (t, list) => (list && list.length ? "\n\n" + t + ":\n" + list.slice(0, 20).map((x) => "• " + escHtml(x)).join("\n") + (list.length > 20 ? "\n…and " + (list.length - 20) + " more" : "") : "");
+  return "🔔 <b>Reminders sent</b>\n\n📤 Sent: " + r.sent + "\n❌ Failed: " + r.failed + "\n🔗 Not linked: " + r.unlinked + (r.pending ? "\n⏳ Not confirmed yet, skipped: " + r.pending : "") +
+    names("Not on Telegram", r.unlinkedNames) + names("Not delivered (bot blocked?)", r.failedNames);
+}
+
+async function adminFind(token, env, chatId, query) {
+  const q = query.trim().toLowerCase();
+  const digits = q.replace(/\D/g, "");
+  const rows = (await adminRoster(env)).rows.filter((r) => q &&
+    (r.name.toLowerCase().indexOf(q) !== -1 || (digits.length >= 3 && (r.cn.indexOf(digits) !== -1 || r.phone.indexOf(digits.slice(-9)) !== -1))));
+  const tg = { verified: "Telegram ✅", linked: "Telegram linked", none: "Not on Telegram" };
   await sendTelegram(token, "sendMessage", {
-    chat_id: chatId,
-    text: msg,
-    parse_mode: "HTML",
+    chat_id: chatId, parse_mode: "HTML",
+    text: !q ? "Type a name, phone or candidate number after /find" : !rows.length ? "Nobody found for “" + escHtml(query.trim()) + "”." :
+      clip(rows.slice(0, 10).map((r) => "👤 <b>" + escHtml(r.name) + "</b> <code>" + r.cn + "</code>\n" + escHtml(r.phoneLabel) + (r.phoneIssue ? " ⚠️ " + r.phoneIssue : "") +
+        "\n🕒 " + escHtml(r.session) + (r.speak ? " · speaking " + r.speak : "") + "\n" + (r.confirmed ? "Confirmed" : "⏳ Not confirmed") + " · " + tg[r.telegram]).join("\n\n")),
   });
 }
 
-// Admin: /stats — show registration & bot statistics
+// An admin's reply to a forwarded question goes back to the person who asked.
+async function relayAdminReply(token, message) {
+  const src = message.reply_to_message;
+  const m = src && String(src.text || "").match(/#u(\d+)\s*$/);
+  if (!m) return false;
+  const to = Number(m[1]);
+  await sendTelegram(token, "sendMessage", { chat_id: to, text: "💬 <b>Test centre:</b>", parse_mode: "HTML" });
+  const r = await sendTelegram(token, "copyMessage", { chat_id: to, from_chat_id: message.chat.id, message_id: message.message_id });
+  await sendTelegram(token, "sendMessage", { chat_id: message.chat.id, text: r && r.ok ? "Answer delivered ✅" : "Not delivered: " + ((r && r.description) || "no answer from Telegram") });
+  return true;
+}
+
+// ============================================================
+// ADMIN: roster with Telegram and phone status, one-candidate actions
+// ============================================================
+async function adminRoster(env) {
+  const db = env.MOCK_DB;
+  const regs = await readRegistrations(db);
+  const users = (await db.get("TelegramUsers", "json")) || {};
+  const idx = await tgAccessIndex(db);
+  const results = new Set((await allResultRows(db)).filter(hasAnyScore).map((r) => String(r.CandidateNumber || "").trim()));
+  const perPhone = {};
+  for (const r of regs) { const p = normPhone9(r.Phone || r.phone); perPhone[p] = (perPhone[p] || 0) + 1; }
+  const strip = (v) => String(v || "").replace(/ \(est\.\)$/, "");
+  const rows = regs.map((r) => {
+    const cn = cnOf(r), phone = normPhone9(r.Phone || r.phone);
+    return {
+      cn, name: String(r.Name || r.name || ""), phone, phoneLabel: formatPhoneForSheet(r.Phone || r.phone),
+      phoneIssue: phoneIssue(r.Phone || r.phone), sharedPhone: perPhone[phone] > 1,
+      session: strip(r.Session || r.session), speak: strip(r.SpeakingTime || r.speakingtime), examType: String(r.ExamType || r.examtype || ""),
+      school: String(r.School || r.school || ""), registeredAt: String(r.Timestamp || ""),
+      confirmed: r.Confirmed === true, heldSince: r.Confirmed === true ? "" : String(r.PendingSince || ""),
+      attending: String(r.Attending || ""),
+      telegram: chatsAllowedFor(idx, cn, phone).length ? "verified" : regChats(users, r).length ? "linked" : "none",
+      link: r.LinkToken ? "https://t.me/" + BOT_USERNAME + "?start=" + r.LinkToken : "",
+      hasResult: results.has(cn),
+    };
+  });
+  return { ok: true, rows, holdMinutes: await pendingHoldMinutes(db), testDate: testDateLabel(await readSettings(db)) };
+}
+
+async function adminCandidateAction(env, body) {
+  const db = env.MOCK_DB, token = env.BOT_TOKEN;
+  const cn = String((body && body.cn) || "").trim();
+  const action = String((body && body.action) || "");
+  if (!isCandidateNumber(cn)) return jsonResp({ ok: false, error: "Candidate number needed" }, 400);
+  const regs = await readRegistrations(db);
+  const row = regs.find((r) => cnOf(r) === cn);
+  const users = (await db.get("TelegramUsers", "json")) || {};
+
+  if (action === "results-link") {
+    if (!(await candidateDirectory(db))[cn]) return jsonResp({ ok: false, error: "Unknown candidate number" }, 404);
+    const t = "r" + newLinkToken().slice(1);
+    await db.put("rl:" + t, JSON.stringify({ cn }), { expirationTtl: RESULT_LINK_TTL_S });
+    return jsonResp({ ok: true, link: "https://t.me/" + BOT_USERNAME + "?start=" + t }, 200);
+  }
+
+  if (action === "send-result") {
+    const dir = await candidateDirectory(db);
+    const chats = chatsAllowedFor(await tgAccessIndex(db), cn, dir[cn] && dir[cn].phone);
+    if (!chats.length) return jsonResp({ ok: false, error: "This candidate has not confirmed their number in the bot. Send them a results link instead." }, 409);
+    for (const c of chats) await deliverResult(db, token, c, env, cn);
+    return jsonResp({ ok: true, sent: chats.length }, 200);
+  }
+
+  if (action === "update") {
+    const name = String(body.name === undefined ? "" : body.name).trim().replace(/\s+/g, " ").slice(0, 120);
+    const phone = body.phone === undefined ? "" : normPhone9(body.phone);
+    if (body.phone !== undefined && phone.length !== 9) return jsonResp({ ok: false, error: "The phone needs 9 digits after +998" }, 400);
+    const ledger = (await db.get("CandidateLedger", "json")) || {};
+    if (!row && !ledger[cn]) return jsonResp({ ok: false, error: "Candidate not found" }, 404);
+    if (row) {
+      if (name) row.Name = name;
+      if (phone) row.Phone = "998" + phone;
+      if (body.school !== undefined) row.School = String(body.school).slice(0, 80);
+      await db.put("Registrations", JSON.stringify(regs));
+    }
+    if (ledger[cn]) {
+      if (name) ledger[cn].n = name;
+      if (phone) ledger[cn].p = phone;
+      await db.put("CandidateLedger", JSON.stringify(ledger));
+    }
+    return jsonResp({ ok: true }, 200);
+  }
+
+  if (!row) return jsonResp({ ok: false, error: "This candidate is not on the current roster" }, 404);
+
+  if (action === "confirm") {
+    row.Confirmed = true;
+    await db.put("Registrations", JSON.stringify(regs));
+    return jsonResp({ ok: true }, 200);
+  }
+
+  const chats = regChats(users, row);
+  if (action === "cancel") {
+    await db.put("Registrations", JSON.stringify(regs.filter((r) => r !== row)));
+    if (body.notify !== false && token) {
+      const texts = await loadBotTexts(db);
+      for (const c of chats) await sendTelegram(token, "sendMessage", { chat_id: c, text: texts.bot_text_cancellation, parse_mode: "HTML" });
+    }
+    return jsonResp({ ok: true, told: chats.length }, 200);
+  }
+
+  if (action === "message" || action === "remind") {
+    if (!chats.length) return jsonResp({ ok: false, error: "This candidate has not opened the bot yet" }, 409);
+    if (action === "remind") {
+      const r = await sendAllReminders(db, token, { only: cn });
+      return jsonResp({ ok: r.sent > 0, sent: r.sent, error: r.sent ? undefined : r.error || (r.pending ? "Not confirmed yet" : "Telegram refused the message") }, 200);
+    }
+    const text = String(body.text || "").trim().slice(0, 3500);
+    if (!text) return jsonResp({ ok: false, error: "Type a message" }, 400);
+    let sent = 0, error = "";
+    for (const c of chats) {
+      const r = await sendTelegram(token, "sendMessage", { chat_id: c, text: "💬 <b>Test centre:</b>\n" + escHtml(text), parse_mode: "HTML" });
+      if (r && r.ok) sent++; else error = (r && r.description) || "no answer from Telegram";
+    }
+    return jsonResp({ ok: sent > 0, sent, error: sent ? undefined : error }, 200);
+  }
+  return jsonResp({ ok: false, error: "Unknown action" }, 400);
+}
+
+// Sends band scores to the proven chats of each candidate. By default only what
+// is new or changed since the last time; {all:true, since} sends everything once.
+// Works in batches (the caller repeats while remaining > 0).
+const RESULT_BATCH = 20;
+async function pushResults(env, opts) {
+  const db = env.MOCK_DB, token = env.BOT_TOKEN;
+  const o = opts || {};
+  let rows = (await db.get("Results", "json")) || [];
+  if (!Array.isArray(rows)) rows = [];
+  if (o.refresh && gasUrl(env)) {
+    const gas = await gasCall(env, { method: "GET", sheet: "Results", path: "" });
+    if (gas.ok && Array.isArray(gas.body) && gas.body.length) {
+      rows = gas.body.map((r) => Object.assign({}, r, normResultRow(r)));
+      await db.put("Results", JSON.stringify(rows));
+      await recordHistory(db, rows);
+    }
+  }
+  const dir = await candidateDirectory(db);
+  const idx = await tgAccessIndex(db);
+  const users = mergeTgMaps((await db.get("TelegramUsers", "json")) || {}, (await db.get("TelegramDirectory", "json")) || {});
+  const regs = await readRegistrations(db);
+  const told = (await db.get("ResultsNotified", "json")) || {};
+  const out = { ok: true, sentCount: 0, asked: 0, failed: 0, unchanged: 0, remaining: 0, noTelegram: [], totalProcessed: rows.length };
+  const queue = [];
+  for (const r of rows) {
+    const cn = String(r.CandidateNumber || "").trim();
+    if (!isCandidateNumber(cn) || !hasAnyScore(r)) continue;
+    const key = cn + "|" + String(r.TestID || "");
+    const sig = SCORE_FIELDS.map((f) => formatCommaScore(r[f])).join("/");
+    const phone = dir[cn] && dir[cn].phone;
+    const proven = chatsAllowedFor(idx, cn, phone);
+    const prev = told[key];
+    if (prev && prev.f && Date.now() - prev.f < 10 * 60 * 1000) { out.failed++; continue; } // just refused; retry later
+    if (o.all ? prev && prev.t >= Number(o.since || 0) : prev && prev.s === sig && !(prev.q && proven.length)) { out.unchanged++; continue; }
+    // Never announced and a month old: from before announcements were recorded.
+    if (!o.all && !prev && rowTime(r) && Date.now() - rowTime(r) > 30 * 86400_000) { out.unchanged++; continue; }
+    const reg = regs.find((x) => cnOf(x) === cn);
+    const loose = proven.length ? [] : reg ? regChats(users, reg) : tgChatsForPhone(users, phone).slice(0, 1);
+    if (!proven.length && !loose.length) { out.noTelegram.push({ cn, name: String((dir[cn] && dir[cn].name) || r.Name || "") }); continue; }
+    queue.push({ r, cn, key, sig, proven, loose, changed: !!prev && !prev.q });
+  }
+  out.remaining = Math.max(0, queue.length - RESULT_BATCH);
+  await Promise.all(queue.slice(0, RESULT_BATCH).map(async (it) => {
+    let ok = false;
+    for (const c of it.proven.length ? it.proven : it.loose) {
+      try {
+        const res = await sendTelegram(token, "sendMessage", it.proven.length
+          ? { chat_id: c, text: resultMessage(it.r, it.changed ? "Your results were updated" : "Your results are ready"), parse_mode: "HTML",
+              reply_markup: { inline_keyboard: [[{ text: "📄 Get my result document", callback_data: "res:" + it.cn }]] } }
+          : { chat_id: c, text: "📊 <b>Results are ready</b> for candidate <code>" + it.cn + "</code>.\n\nThey are private: press the button and confirm your phone number to open them.", parse_mode: "HTML",
+              reply_markup: { inline_keyboard: [[{ text: "🔒 Open my results", callback_data: "vp" }]] } });
+        if (res && res.ok) ok = true; else console.error("Result message refused for candidate " + it.cn, res && res.description);
+      } catch (e) { console.error("Result message failed for candidate " + it.cn, String(e)); }
+    }
+    if (!ok) {
+      out.failed++;
+      told[it.key] = Object.assign({ s: "", t: 0 }, told[it.key], { f: Date.now() });
+      return;
+    }
+    if (it.proven.length) out.sentCount++; else out.asked++;
+    told[it.key] = { s: it.sig, t: Date.now(), q: it.proven.length ? undefined : 1 };
+  }));
+  if (queue.length) await db.put("ResultsNotified", JSON.stringify(told));
+  return out;
+}
+
+async function botHealth(env) {
+  const token = env.BOT_TOKEN;
+  if (!token) return { ok: false, error: "BOT_TOKEN is not set" };
+  const quiet = (p) => p.catch(() => null);
+  const [info, me] = await Promise.all([quiet(sendTelegram(token, "getWebhookInfo", {}, 0)), quiet(sendTelegram(token, "getMe", {}, 0))]);
+  const w = (info && info.result) || {};
+  const settings = await readSettings(env.MOCK_DB);
+  return {
+    ok: !!(me && me.ok), username: (me && me.result && me.result.username) || "",
+    webhook: w.url || "", waiting: w.pending_update_count || 0,
+    lastError: w.last_error_message ? w.last_error_message + " (" + fmtDayMonth(w.last_error_date * 1000) + ")" : "",
+    setup: (await env.MOCK_DB.get("BotSetup", "json")) || null,
+    botError: (await env.MOCK_DB.get("bot_last_error", "json")) || null,
+    cronError: settings.cron_last_error || "",
+    adminIds: adminIdsOf(settings).slice(1), notifyRegistrations: settings.notify_admin_registrations === "yes",
+  };
+}
+
+// Private link code from the registration page (/start k…): confirms that one
+// registration and links this chat to it.
+async function botDeepLinkToken(db, token, chatId, env, linkToken) {
+  await purgeExpiredPending(db);
+  var reg = (await readRegistrations(db)).find(function (r) { return r && r.LinkToken === linkToken; });
+  var done = reg && (await confirmFromChat(db, token, chatId, env, cnOf(reg)));
+  if (!done) {
+    await sendTelegram(token, "sendMessage", {
+      chat_id: chatId,
+      text: "❌ This registration link has expired. Press Register below to book your seat here.",
+      reply_markup: getReplyKeyboard(),
+    });
+  }
+}
+
+// One message per registration, each with its own buttons.
+async function botStatus(db, token, chatId, env) {
+  await purgeExpiredPending(db);
+  var rec = await tgRecord(db, chatId);
+  var users = (await db.get("TelegramUsers", "json")) || {};
+  var mine = regsOfChat(await readRegistrations(db), chatId, rec, users);
+  if (!mine.length) {
+    await sendTelegram(token, "sendMessage", {
+      chat_id: chatId,
+      text: "You have no active registration in this chat.\n\nPress <b>Register</b> to book a seat." +
+        (rec.p ? "" : " Registered on the website already? Use the Telegram button on your registration page, or confirm your number below."),
+      parse_mode: "HTML",
+      reply_markup: rec.p ? getReplyKeyboard() : verifyKeyboard(),
+    });
+    return;
+  }
+  var settings = await readSettings(db);
+  var botTexts = await loadBotTexts(db);
+  for (var reg of mine) {
+    if (reg.Confirmed !== true) { await askToConfirmRow(token, chatId, reg); continue; }
+    var row = [];
+    var change = !registrationClosed(settings) && String(settings.registration_mode || "").trim() !== "regular"
+      ? await appButton(env, "🕒 Change time", "?change=" + cnOf(reg)) : null;
+    if (change) row.push(change);
+    row.push({ text: "Cancel my seat", callback_data: "cx:" + cnOf(reg) });
+    await sendTelegram(token, "sendMessage", {
+      chat_id: chatId,
+      text: registrationText(reg, settings, botTexts, "📋 <b>Your registration</b>\nReminders are on ✅"),
+      parse_mode: "HTML",
+      disable_web_page_preview: true,
+      reply_markup: { inline_keyboard: [row] },
+    });
+  }
+}
+
+// Admin: /stats
 async function botStats(db, token, chatId) {
-  var regs = await db.get("Registrations", "json");
-  if (!Array.isArray(regs)) regs = [];
-  regs = regs.map(correctRegistration);
-
-  var users = await db.get("TelegramUsers", "json");
-  if (!users || typeof users !== "object") users = {};
-
-  var totalStudents = regs.length;
-  var linked = 0;
-  for (var i = 0; i < regs.length; i++) {
-    var ph = String(regs[i].Phone || regs[i].phone || "").replace(/\D/g, "").slice(-9);
-    if (tgChatsForPhone(users, ph).length) linked++;
-  }
-  var unlinked = totalStudents - linked;
-
-  var settings = await db.get("Settings", "json");
-  if (!settings || typeof settings !== "object") settings = {};
-  var testDateStr = settings.test_date || null;
-  var reminderSent = settings.reminder_sent || "Never";
-
-  var msg =
-    "📊 <b>Bot Statistics</b>\n\n" +
-    "👥 Total registered: <b>" + totalStudents + "</b>\n" +
-    "✅ Linked to Telegram: <b>" + linked + "</b>\n" +
-    "❌ Not linked: <b>" + unlinked + "</b>";
-
-  if (testDateStr) {
-    var d = new Date(testDateStr);
-    var dUZT = new Date(d.getTime() + UZT_OFFSET_MS);
-    msg +=
-      "\n\n📅 Test date: <b>" +
-      dUZT.getDate() + " " + MONTHS[dUZT.getMonth()] + " " + dUZT.getFullYear() +
-      "</b>";
-  } else {
-    msg += "\n\n📅 Test deadline: <i>Not set</i>";
-  }
-
-  msg += "\n📧 Last reminder: <b>" + reminderSent + "</b>";
-
+  var roster = await adminRoster({ MOCK_DB: db });
+  var n = function (f) { return roster.rows.filter(f).length; };
+  var settings = await readSettings(db);
+  var days = daysUntilTest(settings);
+  var bad = n(function (r) { return r.phoneIssue; });
   await sendTelegram(token, "sendMessage", {
     chat_id: chatId,
-    text: msg,
     parse_mode: "HTML",
+    text:
+      "📊 <b>Registrations: " + roster.rows.length + "</b>\n\n" +
+      "✅ Confirmed: <b>" + n(function (r) { return r.confirmed; }) + "</b>\n" +
+      "⏳ Waiting for confirmation: <b>" + n(function (r) { return !r.confirmed; }) + "</b>\n" +
+      "🙋 Said they are coming: <b>" + n(function (r) { return r.attending === "yes"; }) + "</b>\n\n" +
+      "📱 Number confirmed in Telegram: <b>" + n(function (r) { return r.telegram === "verified"; }) + "</b>\n" +
+      "🔗 Linked only: <b>" + n(function (r) { return r.telegram === "linked"; }) + "</b>\n" +
+      "❌ Not on Telegram: <b>" + n(function (r) { return r.telegram === "none"; }) + "</b>\n" +
+      (bad ? "⚠️ Phone numbers to check: <b>" + bad + "</b>\n" : "") +
+      "\n📅 Test date: <b>" + (testDateLabel(settings) || "not set") + "</b>" + (days !== null && days >= 0 ? " (" + whenPhrase(settings).toLowerCase() + ")" : "") +
+      "\n🔔 Last reminder: <b>" + escHtml(settings.reminder_sent || "never") + "</b>",
   });
 }
 
@@ -2603,99 +2833,65 @@ var MONTHS = [
   "July", "August", "September", "October", "November", "December",
 ];
 
-// Send reminder messages to all linked students
-async function sendAllReminders(db, token) {
-  if (!token)
-    return { sent: 0, failed: 0, unlinked: 0, error: "No bot token" };
+// Test reminder. opts.only = one candidate number; opts.preview = send one
+// example to the admins and to nobody else.
+async function sendAllReminders(db, token, opts) {
+  var o = opts || {};
+  var out = { sent: 0, failed: 0, unlinked: 0, pending: 0, unlinkedNames: [], failedNames: [] };
+  if (!token) return Object.assign(out, { error: "No bot token" });
+  var settings = await readSettings(db);
+  // Regular mode has no test_date, only the arrival time.
+  if (!testDateLabel(settings)) return Object.assign(out, { error: "No test/arrival date set" });
 
-  var settings = await db.get("Settings", "json");
-  if (!settings || typeof settings !== "object") settings = {};
-
-  // Fall back to regular_arrival_at when test_date isn't set (Regular mode anchor).
-  var testDateStr = settings.test_date || settings.regular_arrival_at;
-  if (!testDateStr)
-    return { sent: 0, failed: 0, unlinked: 0, error: "No test/arrival date set" };
-
-  // Format test date for display
-  var testDate = new Date(testDateStr);
-  var testDateUZT = new Date(testDate.getTime() + UZT_OFFSET_MS);
-  var formattedTestDateStr =
-    testDateUZT.getDate() + " " +
-    MONTHS[testDateUZT.getMonth()] + " " +
-    testDateUZT.getFullYear();
-
-  var regs = await db.get("Registrations", "json");
-  if (!Array.isArray(regs)) regs = [];
-  regs = regs.map(correctRegistration);
-
-  var users = await db.get("TelegramUsers", "json");
-  if (!users || typeof users !== "object") users = {};
+  var regs = await readRegistrations(db);
+  if (o.only) regs = regs.filter(function (r) { return cnOf(r) === o.only; });
+  var users = (await db.get("TelegramUsers", "json")) || {};
   var botTexts = await loadBotTexts(db);
+  var when = whenPhrase(settings);
 
-  var sent = 0, failed = 0, unlinked = 0;
-
-  // Process registrations concurrently in chunks of 5
-  const CONCURRENCY = 5;
-  for (let i = 0; i < regs.length; i += CONCURRENCY) {
-    const chunk = regs.slice(i, i + CONCURRENCY);
-    await Promise.all(
-      chunk.map(async (reg) => {
-        var cids = tgChatsForPhone(users, reg.Phone || reg.phone);
-        var cid = cids.length ? cids[0] : "";
-        if (!cid) {
-          unlinked++;
-          return;
-        }
-
-        var name = reg.Name || reg.name || "Student";
-        var session = String(reg.Session || reg.session || "").replace(
-          / \(est\.\)$/,
-          "",
-        );
-        var examType = reg.ExamType || reg.examtype || "";
-        var speakTime = String(reg.SpeakingTime || "").replace(/ \(est\.\)$/, "");
-        var mainTime = String(reg.MainTime || "").replace(/ \(est\.\)$/, "");
-
-        // Template variables — only {name} is supported on the reminder header.
-        var header = applyBotVars(botTexts.bot_text_reminder_header_template, {
-          name: escHtml(name),
-        });
-
-        var msg = formatStudentNotification(
-          name,
-          session,
-          examType,
-          speakTime,
-          mainTime,
-          formattedTestDateStr,
-          reg.School || reg.school || "",
-          header,
-          true,
-          reg.CandidateNumber || reg.candidatenumber,
-          botTexts,
-          buildRegularCtx(settings)
-        );
-
-        try {
-          var res = await sendTelegram(token, "sendMessage", {
-            chat_id: cid,
-            text: msg,
-            parse_mode: "HTML",
-            disable_web_page_preview: true,
-          });
-          if (res && res.ok) {
-            sent++;
-          } else {
-            failed++;
-          }
-        } catch (e) {
-          failed++;
-        }
-      })
+  var messageFor = function (reg) {
+    var regular = /^regular\b/i.test(String(reg.Session || ""));
+    var header = reminderHeader(regular ? botTexts.bot_text_regular_header : botTexts.bot_text_reminder_header_template, reg.Name || reg.name || "Student", when);
+    return formatStudentNotification(
+      reg.Name || reg.name || "Student", reg.Session || reg.session || "", reg.ExamType || reg.examtype || "",
+      reg.SpeakingTime || reg.speakingtime || "", reg.MainTime || reg.maintime || "", testDateLabel(settings),
+      reg.School || reg.school || "", header, true, cnOf(reg), botTexts, buildRegularCtx(settings)
     );
+  };
+  var buttonsFor = function (reg) {
+    var row = reg.Attending === "yes" ? [] : [{ text: "✅ I will be there", callback_data: "at:" + cnOf(reg) }];
+    row.push({ text: "I can't come", callback_data: "cx:" + cnOf(reg) });
+    return { inline_keyboard: [row] };
+  };
+
+  if (o.preview) {
+    var sample = regs[0] || { Name: "Sample Candidate", CandidateNumber: "000000", Session: "09:00", ExamType: "Main", SpeakingTime: "12:00", MainTime: "09:00" };
+    for (var admin of adminIdsOf(settings)) {
+      var pr = await sendTelegram(token, "sendMessage", { chat_id: admin, text: "👁 <i>Preview of the reminder</i>\n\n" + messageFor(sample), parse_mode: "HTML", disable_web_page_preview: true });
+      if (pr && pr.ok) out.sent++; else out.failed++;
+    }
+    return out;
   }
 
-  return { sent: sent, failed: failed, unlinked: unlinked };
+  const CONCURRENCY = 5;
+  for (let i = 0; i < regs.length; i += CONCURRENCY) {
+    await Promise.all(regs.slice(i, i + CONCURRENCY).map(async (reg) => {
+      const label = String(reg.Name || reg.name || "Student") + " " + cnOf(reg);
+      // A held seat that was never confirmed is not a registration yet.
+      if (reg.Confirmed !== true) { out.pending++; return; }
+      const chats = regChats(users, reg);
+      if (!chats.length) { out.unlinked++; out.unlinkedNames.push(label + " " + formatPhoneForSheet(reg.Phone || reg.phone)); return; }
+      let ok = false;
+      for (const cid of chats) {
+        try {
+          const res = await sendTelegram(token, "sendMessage", { chat_id: cid, text: messageFor(reg), parse_mode: "HTML", disable_web_page_preview: true, reply_markup: buttonsFor(reg) });
+          if (res && res.ok) ok = true;
+        } catch (e) {}
+      }
+      if (ok) out.sent++; else { out.failed++; out.failedNames.push(label); }
+    }));
+  }
+  return out;
 }
 
 // Suggest alarm time: 30 min before the session
@@ -2741,10 +2937,14 @@ function formatMinutesToHHMM(m) {
 
 const DEFAULT_BOT_TEXTS = {
   bot_text_welcome:
-    "👋 <b>Welcome to the Mock Test Reminder Bot!</b>\n\n" +
-    "To receive reminders, register on the website and click the Telegram link on the success page.\n\n" +
-    "👇 <b>Use the keyboard below to manage your registration:</b>",
-  bot_text_help: "Here is what I can do! Tap a button on your keyboard below:",
+    "👋 <b>Welcome to the IELTS mock test bot!</b>\n\n" +
+    "Here you can book your seat, change your time, get reminders and see your results.",
+  bot_text_help:
+    "❓ <b>What this bot can do</b>\n\n" +
+    "📝 <b>Register</b>: choose a session and speaking time, and book your seat\n" +
+    "📋 <b>My registration</b>: your times and candidate number; change or cancel\n" +
+    "📊 <b>My results</b>: band scores and the result document, only for your own number\n\n" +
+    "Any other question? Just write it here and the bot will offer to pass it to the test centre.",
   bot_text_rules:
     "⚠️ <b>Test Day Rules</b>\n\n" +
     "1️⃣ <b>Bring A sheet of Paper:</b> Bring a clean paper to write your notes\n" +
@@ -2765,9 +2965,9 @@ const DEFAULT_BOT_TEXTS = {
   bot_text_registration_updated_prefix:
     "🔄 <b>Registration Updated</b>\n\nYour mock test details were successfully updated!",
   bot_text_cancellation:
-    "❌ <b>Registration Cancelled</b>\n\nYour mock test registration has been successfully cancelled. If this was a mistake, please register again on the website.",
+    "❌ <b>Registration Cancelled</b>\n\nYour mock test registration has been successfully cancelled. If this was a mistake, please register again.",
   bot_text_reminder_header_template:
-    "📋 <b>Mock Test Reminder</b>\n\nHello, {name}! 👋\n\nYour mock test is <b>TOMORROW</b>.",
+    "📋 <b>Mock Test Reminder</b>\n\nHello, {name}! 👋\n\nYour mock test is <b>{when}</b>.",
   bot_text_reminder_tips:
     "💡 <b>Important Tips:</b>\n" +
     "• Arrive 10 minutes early with a pen/pencil and paper.\n" +
@@ -2776,7 +2976,7 @@ const DEFAULT_BOT_TEXTS = {
   // Regular-mode templates — used when a registration row has no MainTime/SpeakingTime.
   // Same {name}/{alarm} substitution pattern as the CDI templates.
   bot_text_regular_header:
-    "📋 <b>Mock Test Reminder</b>\n\nHello, {name}! 👋\n\nYour mock test is <b>TOMORROW</b>.",
+    "📋 <b>Mock Test Reminder</b>\n\nHello, {name}! 👋\n\nYour mock test is <b>{when}</b>.",
   bot_text_regular_tips:
     "💡 <b>Important Tips:</b>\n" +
     "• Arrive 10 minutes early with your student ID.\n" +
@@ -2793,7 +2993,7 @@ const DEFAULT_BOT_TEXTS = {
     "🕘 Main test: <b>{main_time}</b>\n" +
     "🎙️ Speaking: <b>{speak_time}</b>\n\n" +
     "Please settle the test fee before the test day to keep your seat. " +
-    "Reply here if you have already paid or need help.",
+    "If you have already paid or need help, write to us here.",
 };
 
 // Read admin overrides from Settings, fall back to defaults. Returns a flat object.
@@ -2914,35 +3114,23 @@ function formatStudentNotification(name, session, examType, speakTime, mainTime,
   if (testDateStr) msg += "📅 Date: <b>" + escHtml(testDateStr) + "</b>\n";
   msg += "🕒 Session: <b>" + escHtml(s) + "</b>\n";
 
-  var mainStartMin = getSessionMinutes(mt || s);
-
-  if (et.toLowerCase() === "speaking") {
-    msg += "📝 Exam Type: <b>Speaking First</b> (Speaking before main exam)\n";
-    if (st) msg += "🎤 Speaking First: <b>" + escHtml(st) + "</b>\n";
-    if (mt) msg += "📋 Main Exam: <b>" + escHtml(mt) + "</b>\n";
-    msg += "\n" + locationLine + "\n";
-
-    if (!isNaN(mainStartMin)) {
-      var speakEnd = formatMinutesToHHMM(mainStartMin - 10);
-      msg += "\n⚠️ <i>Note: There is a 10-minute transition break after the speaking session ends at " + speakEnd + ". Your main exam starts at " + (mt || formatMinutesToHHMM(mainStartMin)) + ".</i>";
-    }
+  if (!st) {
+    msg += "📝 Listening, Reading and Writing (no speaking test in this session)\n";
+  } else if (et.toLowerCase() === "speaking") {
+    msg += "📝 Order: <b>Speaking first</b>, then the main test\n";
+    msg += "🎤 Speaking: <b>" + escHtml(st) + "</b>\n";
+    if (mt) msg += "📋 Main test: <b>" + escHtml(mt) + "</b>\n";
   } else {
-    msg += "📝 Exam Type: <b>Main First</b> (Listening, Reading, Writing first)\n";
-    if (st) msg += "🎤 Speaking Time: <b>" + escHtml(st) + "</b>\n";
-    msg += "\n" + locationLine + "\n";
-
-    if (!isNaN(mainStartMin)) {
-      var mainEnd = formatMinutesToHHMM(mainStartMin + 150);
-      var firstSpeak = formatMinutesToHHMM(mainStartMin + 160);
-      msg += "\n⚠️ <i>Note: There is a 10-minute transition break after your main exam ends at " + mainEnd + ". Speaking tests start at " + firstSpeak + " (your specific slot is at " + st + ").</i>";
-    }
+    msg += "📝 Order: <b>Main test first</b>, then speaking\n";
+    msg += "🎤 Speaking: <b>" + escHtml(st) + "</b>\n";
   }
+  msg += "\n" + locationLine + "\n";
 
   if (school) msg += "\n🏫 School: " + escHtml(school);
 
   if (isReminder) {
     var alarmLine = "";
-    var alarm = suggestAlarm(s);
+    var alarm = suggestAlarm(et.toLowerCase() === "speaking" && st ? st : s);
     if (alarm) alarmLine = "• Set an alarm for <b>" + alarm + "</b> so you don't miss it!\n";
     msg += "\n\n" + applyBotVars(texts.bot_text_reminder_tips, { alarm: alarmLine });
   }
@@ -2975,128 +3163,37 @@ async function handleAdminRoute(request, env, url, subPath, qsParams, ctx) {
     } catch (e) {}
   }
 
-  // POST /api/admin/send-results-notifications — broadcast evaluated band scores directly from Google Sheets / Results sheet to candidates
+  // POST /api/admin/send-results-notifications — band scores to the candidates'
+  // chats. Sends what is new or changed; {all:true, since} sends everything once.
   if (subPath === "/admin/send-results-notifications" && method === "POST") {
-    const targetUrl = env.GAS_URL || APP_SCRIPT_URL;
-    let resultsList = await db.get("Results", "json") || [];
+    if (!token) return jsonResp({ ok: false, error: "Bot token not configured" }, 500);
+    const b = body || {};
+    return jsonResp(await pushResults(env, { all: b.all === true, since: b.since, refresh: b.refresh !== false }), 200);
+  }
 
-    // 1. Fetch fresh evaluated scores directly from Google Sheets "Results" sheet
-    if (targetUrl && !targetUrl.includes("PASTE_YOUR_WEB")) {
-      try {
-        const gasRes = await gasCall(env, { method: "GET", sheet: "Results", path: "" });
-        const gasResp = { ok: gasRes.ok, json: async () => gasRes.body };
-        if (gasResp.ok) {
-          const freshData = await gasResp.json();
-          if (Array.isArray(freshData) && freshData.length > 0) {
-            resultsList = freshData.map(r => ({
-              CandidateNumber: String(r.CandidateNumber || r.candidateNumber || r.candidate_number || "").trim(),
-              Name: r.Name || r.name || r.student_name || "Candidate",
-              Listening: formatCommaScore(r.Listening || r.ListeningBandScore || r.listening),
-              Reading: formatCommaScore(r.Reading || r.ReadingBandScore || r.reading),
-              Writing: formatCommaScore(r.Writing || r.WritingBandScore || r.writing),
-              Speaking: formatCommaScore(r.Speaking || r.SpeakingBandScore || r.speaking),
-              Overall: formatCommaScore(r.Overall || r.OverallBandScore || r.overall),
-              TestID: r.TestID || r.testId || "Mock_Exam",
-              Timestamp: r.Timestamp || r.timestamp || new Date().toISOString()
-            }));
-            await db.put("Results", JSON.stringify(resultsList));
-          }
-        }
-      } catch (gasErr) {
-        console.warn("GAS fetch for Results sheet fallback:", gasErr);
-      }
-    }
+  if (subPath === "/admin/roster" && method === "GET") return jsonResp(await adminRoster(env), 200);
+  if (subPath === "/admin/candidate" && method === "POST") return adminCandidateAction(env, body);
 
-    // Current links plus links kept from earlier test cycles, so results that
-    // arrive after the cleanup still reach the student.
-    const usersMap = mergeTgMaps(
-      await db.get("TelegramUsers", "json") || {},
-      await db.get("TelegramDirectory", "json") || {}
-    );
-    const candMap = await db.get("TelegramCandidateNumbers", "json") || {};
-    const regsList = await db.get("Registrations", "json") || [];
-    const ledgerMap = await db.get("CandidateLedger", "json") || {};
+  if (subPath === "/admin/reminders" && method === "POST") {
+    const r = await sendAllReminders(db, token, body && body.preview ? { preview: true } : {});
+    return jsonResp(Object.assign({ ok: !r.error }, r), 200);
+  }
 
-    let sentCount = 0;
-    let totalProcessed = 0;
-
-    function isUnscored(val) {
-      if (val == null) return true;
-      const s = String(val).trim().toLowerCase();
-      return s === "" || s === "-" || s === "n/a" || s === "not included" || s === "none" || s === "pending evaluation" || s === "pending";
-    }
-
-    for (const r of resultsList) {
-      totalProcessed++;
-      const cn = String(r.CandidateNumber || r.candidateNumber || r.candidate_number || "").trim();
-      const name = r.Name || r.name || r.student_name || "Candidate";
-      if (!cn) continue;
-
-      let targetChatId = null;
-
-      // Match by candidate number in TelegramCandidateNumbers
-      for (const cid in candMap) {
-        const cns = Array.isArray(candMap[cid]) ? candMap[cid] : [candMap[cid]];
-        if (cns.includes(cn)) {
-          targetChatId = cid;
-          break;
-        }
-      }
-
-      // Match by Registration phone number -> TelegramUsers[phone]
-      // (Was usersMap[phone], which is a LIST of chats: Telegram rejected it
-      // while the result was still counted as sent.)
-      if (!targetChatId && Array.isArray(regsList)) {
-        const reg = regsList.find(rg => String(rg.CandidateNumber || rg.candidatenumber || "").trim() === cn);
-        const phone = reg ? (reg.Phone || reg.phone) : (ledgerMap[cn] && ledgerMap[cn].p);
-        if (phone) targetChatId = tgFirstChat(usersMap, phone) || null;
-      }
-
-      if (targetChatId && token) {
-        const lBand = formatCommaScore(r.Listening || r.ListeningBandScore || r.listening);
-        const rBand = formatCommaScore(r.Reading || r.ReadingBandScore || r.reading);
-        const wBand = formatCommaScore(r.Writing || r.WritingBandScore || r.writing);
-        const sBand = formatCommaScore(r.Speaking || r.SpeakingBandScore || r.speaking);
-        const overallBand = formatCommaScore(r.Overall || r.OverallBandScore || r.overall);
-
-        const isLR = (wBand === "-" && sBand === "-");
-        let msg = "";
-
-        if (isLR) {
-          msg = "📊 <b>IELTS Mock Exam Results (Listening & Reading)</b>\n\n" +
-            "👤 <b>Candidate:</b> " + escHtml(name) + "\n" +
-            "🆔 <b>Candidate No:</b> <code>" + escHtml(cn) + "</code>\n\n" +
-            "🎧 <b>Listening Band:</b> " + escHtml(lBand) + "\n" +
-            "📖 <b>Reading Band:</b> " + escHtml(rBand) + "\n\n" +
-            "<i>Great effort on your exam!</i>";
-        } else {
-          msg = "📊 <b>Official IELTS Mock Exam Final Results</b>\n\n" +
-            "👤 <b>Candidate:</b> " + escHtml(name) + "\n" +
-            "🆔 <b>Candidate No:</b> <code>" + escHtml(cn) + "</code>\n\n" +
-            "🎧 <b>Listening Band:</b> " + escHtml(lBand) + "\n" +
-            "📖 <b>Reading Band:</b> " + escHtml(rBand) + "\n" +
-            "✍️ <b>Writing Band:</b> " + escHtml(wBand) + "\n" +
-            "🗣️ <b>Speaking Band:</b> " + escHtml(sBand) + "\n" +
-            "⭐ <b>Overall Band Score:</b> <b>" + escHtml(overallBand) + "</b>\n\n" +
-            "<i>Congratulations on completing your mock test!</i>";
-        }
-
-        try {
-          const tgRes = await sendTelegram(token, "sendMessage", {
-            chat_id: targetChatId,
-            text: msg,
-            parse_mode: "HTML",
-            reply_markup: getReplyKeyboard()
-          });
-          if (tgRes && tgRes.ok) sentCount++;
-          else console.error("Result notification refused for candidate " + cn, tgRes && tgRes.description);
-        } catch (err) {
-          console.error("Failed to send result notification to candidate " + cn, err);
-        }
-      }
-    }
-
-    return jsonResp({ ok: true, sentCount, totalProcessed }, 200);
+  if (subPath === "/admin/bot-health" && method === "GET") return jsonResp(await botHealth(env), 200);
+  if (subPath === "/admin/bot-setup" && method === "POST") {
+    if (!token) return jsonResp({ ok: false, error: "Bot token not configured" }, 500);
+    const state = await setupBot(env, url.origin);
+    if (!state.problems.length) await db.delete("bot_last_error");
+    return jsonResp({ ok: state.problems.length === 0, problems: state.problems }, 200);
+  }
+  if (subPath === "/admin/bot-admins" && method === "POST") {
+    const ids = (Array.isArray(body && body.ids) ? body.ids : []).map(Number)
+      .filter((n, i, a) => Number.isSafeInteger(n) && n > 0 && n !== ADMIN_TELEGRAM_ID && a.indexOf(n) === i).slice(0, 20);
+    const settings = await readSettings(db);
+    settings.admin_chat_ids = JSON.stringify(ids);
+    settings.notify_admin_registrations = body && body.notify ? "yes" : "no";
+    await db.put("Settings", JSON.stringify(settings));
+    return jsonResp({ ok: true, ids }, 200);
   }
 
   // GET /api/admin/bot-stats
@@ -3251,12 +3348,12 @@ async function handleAdminRoute(request, env, url, subPath, qsParams, ctx) {
     const regs = (await db.get("Registrations", "json")) || [];
     const users = (await db.get("TelegramUsers", "json")) || {};
     const targets = [];
-    if (ADMIN_TELEGRAM_ID) targets.push(ADMIN_TELEGRAM_ID);
+    targets.push(...adminIdsOf(settings));
     if (Array.isArray(regs)) {
       for (const r of regs) {
         const cn = String(r.CandidateNumber || r.candidatenumber || "").trim();
         if (!cn || previewRows.indexOf(cn) === -1) continue;
-        tgChatsForPhone(users, r.Phone || r.phone).forEach((cid) => {
+        regChats(users, r).forEach((cid) => {
           if (targets.indexOf(cid) === -1) targets.push(cid);
         });
       }
@@ -3336,11 +3433,16 @@ function jsonResp(obj, status) {
 }
 
 // Resolve an audience descriptor to a list of chat_ids.
-// Audience: "all_linked" | { sessionId?, examType?, school? }
+// Audience: "all_linked" | { sessionLabel?, examType?, school?, status? }
+// status: "pending" (seat held, not confirmed) | "confirmed" | "silent" (has not
+// pressed "I will be there").
 async function resolveAudience(audience, db) {
   const users = (await db.get("TelegramUsers", "json")) || {};
   if (audience === "all_linked" || !audience) {
-    return Object.values(users).filter((v) => v);
+    // (Used to return lists of chats inside the list, which Telegram refused.)
+    const all = tgAllChats(users);
+    for (const r of await readRegistrations(db)) regChats(users, r).forEach((c) => { if (all.indexOf(c) === -1) all.push(c); });
+    return all;
   }
   // Filter audience — join Registrations on filter, map to chat ids by phone.
   let regs = (await db.get("Registrations", "json")) || [];
@@ -3360,7 +3462,10 @@ async function resolveAudience(audience, db) {
     if (matchSession && !matchSession(r)) continue;
     if (matchExam && !matchExam(r)) continue;
     if (matchSchool && !matchSchool(r)) continue;
-    tgChatsForPhone(users, r.Phone || r.phone).forEach((cid) => {
+    if (f.status === "pending" && r.Confirmed === true) continue;
+    if (f.status === "confirmed" && r.Confirmed !== true) continue;
+    if (f.status === "silent" && r.Attending === "yes") continue;
+    regChats(users, r).forEach((cid) => {
       if (out.indexOf(cid) === -1) out.push(cid);
     });
   }
@@ -3437,15 +3542,11 @@ async function processBroadcast(id, env) {
 
     // Summary DM to admin.
     try {
-      await sendTelegram(token, "sendMessage", {
-        chat_id: ADMIN_TELEGRAM_ID,
-        text:
-          "📣 <b>Broadcast complete</b>\n" +
-          "Sent: <b>" + rec.sent.length + "</b>\n" +
-          "Failed: <b>" + rec.failed.length + "</b>\n" +
-          "Recipients: <b>" + rec.recipients.length + "</b>",
-        parse_mode: "HTML",
-      });
+      await tellAdmins(env,
+        "📣 <b>Broadcast complete</b>\n" +
+        "Sent: <b>" + rec.sent.length + "</b>\n" +
+        "Failed: <b>" + rec.failed.length + "</b>\n" +
+        "Recipients: <b>" + rec.recipients.length + "</b>");
     } catch (e) {}
   } catch (err) {
     // Leave the record in "running" so the cron can resume it.
@@ -3463,7 +3564,7 @@ async function computeBotStats(db) {
   const settings = (await db.get("Settings", "json")) || {};
   let linked = 0;
   for (const r of Array.isArray(regs) ? regs : []) {
-    if (tgChatsForPhone(users, r.Phone || r.phone).length) linked++;
+    if (regChats(users, r).length) linked++;
   }
   const totalRegs = Array.isArray(regs) ? regs.length : 0;
   const idx = (await db.get("broadcasts_index", "json")) || [];
@@ -3701,9 +3802,11 @@ async function releaseOverbookedSlot(db, cn) {
 }
 
 function withoutLinkToken(reg) {
-  if (!reg || typeof reg !== "object" || reg.LinkToken === undefined) return reg;
+  if (!reg || typeof reg !== "object") return reg;
   const copy = Object.assign({}, reg);
   delete copy.LinkToken;
+  delete copy.TgChats;
+  delete copy.Fresh;
   return copy;
 }
 
@@ -3826,15 +3929,12 @@ function parsePreviewRecipients(settings) {
 function renderPaymentReminderText(template, reg, settings) {
   var speak = String(reg.SpeakingTime || reg.speakingtime || "—").replace(/ \(est\.\)$/, "");
   var main = String(reg.MainTime || reg.maintime || "").replace(/ \(est\.\)$/, "");
-  var date = "";
-  if (settings && settings.test_date) {
-    var td = new Date(settings.test_date);
-    if (!isNaN(td.getTime())) {
-      var tdUZT = new Date(td.getTime() + UZT_OFFSET_MS);
-      date = tdUZT.getDate() + " " + MONTHS[tdUZT.getMonth()] + " " + tdUZT.getFullYear();
-    }
-  }
-  return String(template || "")
+  var date = testDateLabel(settings);
+  // A candidate without a speaking test gets no empty "Speaking: —" line.
+  var lines = String(template || "").split("\n");
+  if (!normalizeTimeLabel(speak)) lines = lines.filter(function (l) { return l.indexOf("{speak_time}") === -1; });
+  if (!main) lines = lines.filter(function (l) { return l.indexOf("{main_time}") === -1; });
+  return lines.join("\n")
     .replace(/\{name\}/g, escHtml(reg.Name || reg.name || "Candidate"))
     .replace(/\{cn\}/g, escHtml(reg.CandidateNumber || reg.candidatenumber || ""))
     .replace(/\{test_date\}/g, escHtml(date))
@@ -3854,7 +3954,8 @@ async function sendPaymentReminders(db, token, settings) {
   var sent = 0, failed = 0, unlinked = 0;
   var seen = {};
   for (const reg of regs) {
-    var cids = tgChatsForPhone(users, reg.Phone || reg.phone);
+    if (reg.Confirmed !== true) continue; // a held seat is not a registration yet
+    var cids = regChats(users, reg);
     if (!cids.length) { unlinked++; continue; }
     var msg = renderPaymentReminderText(template, reg, settings);
     for (const cid of cids) {
@@ -3950,6 +4051,13 @@ async function handleScheduled(env, ctx) {
       console.warn("Hourly sheet mirror skipped:", mErr);
     }
 
+    // Keep copies of new result documents ready for the bot.
+    try {
+      await warmResultDocs(env, db, 8);
+    } catch (wErr) {
+      console.warn("Result documents not prepared:", String(wErr));
+    }
+
     // In Regular mode, fall back to regular_arrival_at as the anchor so admin
     // doesn't have to set two separate dates. test_date still wins when set.
     var actualTestDateStr = settings.test_date || settings.regular_arrival_at;
@@ -4037,16 +4145,7 @@ async function handleScheduled(env, ctx) {
       fired = true;
 
       try {
-        await sendTelegram(token, "sendMessage", {
-          chat_id: ADMIN_TELEGRAM_ID,
-          text:
-            "🔔 <b>Scheduled reminder fired</b>\n\n" +
-            "Entry: <b>" + escHtml(entry.label || entry.id) + "</b>\n" +
-            "📤 Sent: " + result.sent +
-            "\n❌ Failed: " + result.failed +
-            "\n🔗 Not linked: " + result.unlinked,
-          parse_mode: "HTML",
-        });
+        await tellAdmins(env, "⏰ " + escHtml(entry.label || entry.id) + "\n" + reminderSummary(result));
       } catch (e) {}
     }
     if (!fired) {
@@ -4103,7 +4202,7 @@ async function handleChangeSpeakingSlot(request, env, parsedBody, ctx) {
   const regIndex = rows.findIndex((r) => {
     const rCN = String(r.CandidateNumber || r.candidatenumber || "").trim();
     const rPhone = String(r.Phone || r.phone || "").replace(/\D/g, "").slice(-9);
-    return (cn && rCN === cn) || (!cn && phone && rPhone === phone);
+    return !!cn && rCN === cn && !!phone && rPhone === phone;
   });
 
   if (regIndex === -1) {
@@ -4227,4 +4326,287 @@ function formatCommaScore(val) {
   if (!s || s === "N/A" || s === "Pending" || s === "Pending Evaluation" || s === "Not Included" || s === "-") return "-";
   s = s.replace(/^below\s+/i, "");
   return s.replace(".", ",");
+}
+
+// ============================================================
+// TELEGRAM MINI APP (public/mini.html) — /api/tg/*
+// Every call carries Telegram's signed launch data; the user id in it is the
+// chat id, so the app needs no other login.
+// ============================================================
+const INIT_DATA_MAX_AGE_S = 24 * 3600;
+const MAX_REGS_PER_CHAT = 4;
+
+async function verifyTelegramData(raw, token) {
+  if (!raw || !token || raw.length > 8192) return null;
+  const params = new URLSearchParams(raw);
+  const hash = params.get("hash") || "";
+  const pairs = [];
+  params.forEach((v, k) => { if (k !== "hash") pairs.push([k, v]); });
+  pairs.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  const mac = toHex(await hmacSha256(await hmacSha256("WebAppData", token), pairs.map((p) => p[0] + "=" + p[1]).join("\n")));
+  if (!sameText(mac, hash.toLowerCase())) return null;
+  const at = Number(params.get("auth_date"));
+  if (!at || Math.abs(Date.now() / 1000 - at) > INIT_DATA_MAX_AGE_S) return null;
+  return params;
+}
+
+function parseSessions(settings) {
+  let list = [];
+  try { list = typeof settings.session_config === "string" ? JSON.parse(settings.session_config) : settings.session_config; } catch (e) {}
+  return (Array.isArray(list) ? list : []).filter((s) => s && normalizeTimeLabel(s.label)).map((s) => {
+    const teachers = s.teachers !== undefined ? Number(s.teachers) || 0 : s.speakingEnabled ? 1 : 0;
+    return {
+      id: String(s.id || s.label).replace(/^slot_/, "main_"), label: String(s.label).trim(), period: String(s.period || ""),
+      seats: Number(s.mainSeats) || Number(s.maxSeats) || 10,
+      dur: Number(s.mainDuration) || 150,
+      buf: s.bufferMinutes !== undefined ? Number(s.bufferMinutes) || 0 : 10,
+      sdur: Number(s.speakingDuration) || 15, teachers,
+      speaking: s.speakingEnabled !== undefined ? !!s.speakingEnabled && teachers > 0 : teachers > 0,
+    };
+  });
+}
+
+// The same speaking grid the website draws (buildSpeakingGrid and
+// normalizeDayConfig in public/app.js); returns {sessionId: ["HH:MM", …]}.
+function speakingGrid(sessions, settings) {
+  const ms = sessions.filter((s) => s.speaking);
+  if (!ms.length) return {};
+  let dc = {};
+  try { dc = JSON.parse(settings.session_day_config || "{}") || {}; } catch (e) {}
+  let last = 0;
+  for (const s of sessions) {
+    last = Math.max(last, getSessionMinutes(s.label) + s.dur);
+    if (s.speaking) last = Math.max(last, getSessionMinutes(s.label) + s.dur + Math.ceil(s.seats / s.teachers) * s.sdur + s.buf + s.sdur);
+  }
+  const dur = ms[0].sdur;
+  const start = getSessionMinutes(dc.dayStart || "08:00");
+  let close = dc.dayCloseOverride && dc.dayClose ? getSessionMinutes(dc.dayClose) : last;
+  if (close <= start) close = start + dur;
+  const out = {};
+  for (const s of ms) {
+    const from = getSessionMinutes(s.label) - s.buf, to = getSessionMinutes(s.label) + s.dur + s.buf;
+    out[s.id] = [];
+    for (let t = start; t + dur <= close; t += dur) if (!(t < to && t + dur > from)) out[s.id].push(formatMinutesToHHMM(t));
+  }
+  return out;
+}
+
+function ticketOf(r) {
+  const strip = (v) => String(v || "").replace(/ \(est\.\)$/, "");
+  return {
+    cn: cnOf(r), name: String(r.Name || r.name || ""), phone: formatPhoneForSheet(r.Phone || r.phone), school: String(r.School || r.school || ""),
+    session: strip(r.Session || r.session), speak: normalizeTimeLabel(r.SpeakingTime || r.speakingtime), confirmed: r.Confirmed === true,
+  };
+}
+
+// `known` carries what this request has just written: KV may still answer with
+// the older value for a moment.
+async function miniState(db, user, known) {
+  const k = known || {};
+  const settings = await readSettings(db);
+  const texts = await loadBotTexts(db);
+  const rec = k.rec || (await tgRecord(db, user.id));
+  const gone = k.dropped || (k.row && cnOf(k.row));
+  const regs = (await readRegistrations(db)).filter((r) => cnOf(r) !== gone).concat(k.row || []);
+  const mine = regsOfChat(regs, user.id, rec, (await db.get("TelegramUsers", "json")) || {});
+  const access = await chatAccess(db, user.id, rec);
+  const cns = new Set(access.cns);
+  const catalog = await loadCatalog(db);
+  const titles = Object.fromEntries(catalog.map((t) => [String(t.id), String(t.title || t.id)]));
+  const rows = (await allResultRows(db)).filter((r) => cns.has(String(r.CandidateNumber || "").trim()) && hasAnyScore(r)).sort((a, b) => rowTime(b) - rowTime(a));
+  const sessions = parseSessions(settings);
+  const grid = speakingGrid(sessions, settings);
+  const cap = speakingSlotTeachers(sessions.map((s) => ({ speakingEnabled: s.speaking, teachers: s.teachers })));
+  const regular = String(settings.registration_mode || "").trim() === "regular";
+  const held = (label) => regs.filter((r) => String(r.Session || r.session || "").replace(/ \(est\.\)$/, "").trim() === label).length;
+  const plain = (html) => String(html).replace(/<[^>]+>/g, "").replace(/\s*\(?Open in Google Maps\)?/i, "").trim();
+  return {
+    ok: true,
+    user: { first: String(user.first_name || ""), last: String(user.last_name || "") },
+    phone: rec.p ? formatPhoneForSheet(rec.p) : "",
+    regular, closed: registrationClosed(settings), deadline: settings.deadline || "",
+    testDate: testDateLabel(settings), weekday: testWeekday(settings), days: daysUntilTest(settings),
+    arrival: regular ? buildRegularCtx(settings).arrivalDisplay : "", instructions: regular ? String(settings.regular_instructions || "") : "",
+    sessions: regular ? [] : sessions.map((s) => ({
+      id: s.id, label: s.label, period: s.period, seats: s.seats, left: Math.max(0, s.seats - held(s.label)),
+      end: formatMinutesToHHMM(getSessionMinutes(s.label) + s.dur), speaking: s.speaking, sdur: s.sdur,
+      slots: (grid[s.id] || []).map((t) => ({ t, left: Math.max(0, cap - countSpeakingHolders(regs, t)) })),
+    })),
+    mine: mine.map(ticketOf),
+    canAdd: mine.length < MAX_REGS_PER_CHAT,
+    results: rows.map((r) => Object.assign(publicRow(r, titles), { name: (access.dir[String(r.CandidateNumber).trim()] || {}).name || String(r.Name || "") })),
+    stats: historyStats(rows.slice().reverse()),
+    location: plain(texts.bot_text_location),
+    map: (String(texts.bot_text_location).match(/href=['"](https:\/\/[^'"]+)/) || [])[1] || "",
+    rules: plain(texts.bot_text_rules),
+  };
+}
+
+// Shared by the website form and the mini app: one place that adds or updates a
+// row, takes the seat, and gives it back when two people took it at once.
+async function saveRegistration(db, rows, usedNumbers, payload, existingRow, owner) {
+  let cn, before = null;
+  if (existingRow) {
+    before = JSON.stringify(existingRow);
+    cn = cnOf(existingRow) || generateUniqueCandidateNumber(rows, usedNumbers);
+    ["Session", "SpeakingTime", "MainTime", "ExamType", "Phone", "School", "Instructions", "RegistrationMode"].forEach((k) => {
+      if (payload[k] !== undefined) existingRow[k] = payload[k];
+    });
+    // Keep the lowercase mirrors some paths rely on in sync.
+    if (payload.SpeakingTime !== undefined) existingRow.speakingtime = payload.SpeakingTime;
+    if (payload.MainTime !== undefined) existingRow.maintime = payload.MainTime;
+    existingRow.Timestamp = payload.Timestamp || new Date().toISOString();
+    existingRow.CandidateNumber = cn;
+    if (!existingRow.LinkToken) existingRow.LinkToken = newLinkToken();
+    if (!owner) {
+      existingRow.Confirmed = false; // slots changed → confirm in the bot again
+      existingRow.PendingSince = new Date().toISOString(); // server clock: the hold starts now
+      delete existingRow.Fresh; // whoever repeats a registration gets no results with it
+    }
+  } else {
+    cn = generateUniqueCandidateNumber(rows, usedNumbers);
+    // Only the server decides these, whatever the request says.
+    ["TgChats", "Attending", "candidatenumber", "confirmed"].forEach((k) => { delete payload[k]; });
+    payload.CandidateNumber = cn;
+    payload.Confirmed = false; // from the website: complete only after the bot link
+    payload.PendingSince = new Date().toISOString();
+    payload.LinkToken = newLinkToken();
+    if (owner) delete payload.Fresh; else payload.Fresh = true;
+    rows.push(payload);
+  }
+  const row = existingRow || payload;
+  if (owner) {
+    row.Confirmed = true;
+    row.TgChats = [owner].concat((row.TgChats || []).filter((c) => c !== owner)).slice(0, 3);
+  }
+  await db.put("Registrations", JSON.stringify(rows));
+
+  // Race guard: if two requests claimed the last seat at the same moment, the
+  // later one loses it and is told the slot is full.
+  let lost = "";
+  try { lost = (await releaseOverbookedSlot(db, cn)) ? "SPEAKING_SLOT_FULL" : ""; } catch (e) { console.warn("Slot convergence check skipped:", e); }
+  if (lost && before) {
+    const now = await readRegistrations(db);
+    now.push(JSON.parse(before)); // they keep the seat they had before the change
+    await db.put("Registrations", JSON.stringify(now));
+  }
+  return { cn, row, lost };
+}
+
+async function miniRegister(db, user, body) {
+  const settings = await readSettings(db);
+  if (registrationClosed(settings)) return { error: "CLOSED" };
+  await purgeExpiredPending(db);
+  const rows = await readRegistrations(db);
+  const rec = await tgRecord(db, user.id);
+  const mine = regsOfChat(rows, user.id, rec, (await db.get("TelegramUsers", "json")) || {});
+  const editing = body.cn ? mine.find((r) => cnOf(r) === String(body.cn)) : null;
+  if (body.cn && !editing) return { error: "NOT_FOUND" };
+
+  const name = editing ? String(editing.Name || editing.name) : String(body.name || "").replace(/[^a-zA-Z '\-]/g, "").replace(/\s+/g, " ").trim().slice(0, 80);
+  if (name.length < 2) return { error: "NAME" };
+  const phone9 = editing ? normPhone9(editing.Phone || editing.phone) : normPhone9(body.phone) || rec.p;
+  if (!editing) {
+    if (phoneIssue(phone9)) return { error: "PHONE" };
+    const same = rows.find((r) => normPhone9(r.Phone || r.phone) === phone9 && String(r.Name || r.name || "").trim().toLowerCase() === name.toLowerCase());
+    if (same) return { error: mine.indexOf(same) !== -1 ? "ALREADY_YOURS" : "TAKEN_BY_OTHER_CHAT" };
+    if (mine.length >= MAX_REGS_PER_CHAT) return { error: "TOO_MANY" };
+  }
+
+  const payload = { Timestamp: new Date().toISOString(), Name: name, Phone: "998" + phone9, School: editing ? editing.School : body.school === "adam_johns" ? "Adam & John's" : "Other" };
+  if (String(settings.registration_mode || "").trim() === "regular") {
+    if (editing) return { error: "NOTHING_TO_CHANGE" };
+    const t = Date.parse(settings.regular_arrival_at || "");
+    const local = Number.isFinite(t) ? new Date(t + UZT_OFFSET_MS) : null;
+    payload.Session = local ? "Regular @ " + formatMinutesToHHMM(local.getUTCHours() * 60 + local.getUTCMinutes()) : "Regular";
+  } else {
+    const sessions = parseSessions(settings);
+    const s = sessions.find((x) => x.id === String(body.sessionId || ""));
+    if (!s) return { error: "SESSION_NOT_FOUND" };
+    payload.Session = s.label + " (est.)";
+    if (s.speaking) {
+      const speak = normalizeTimeLabel(body.speak);
+      if (!speak || (speakingGrid(sessions, settings)[s.id] || []).indexOf(speak) === -1) return { error: "SPEAKING_NEEDED" };
+      payload.ExamType = getSessionMinutes(speak) < getSessionMinutes(s.label) ? "Speaking" : "Main";
+      payload.SpeakingTime = speak + " (est.)";
+      payload.MainTime = s.label + " (est.)";
+    } else if (editing) {
+      payload.ExamType = payload.SpeakingTime = payload.MainTime = "";
+    }
+    const conflict = await validateScheduling(db, rows.filter((r) => r !== editing), payload);
+    if (conflict) return { error: conflict };
+  }
+
+  const usedNumbers = (await db.get("CandidateLedger", "json")) || {};
+  const saved = await saveRegistration(db, rows, usedNumbers, payload, editing, user.id);
+  if (saved.lost) return { error: saved.lost };
+  if (!editing) await grantResults(db, user.id, saved.cn);
+  return { cn: saved.cn, row: saved.row, edited: !!editing };
+}
+
+async function handleTgApi(request, env, subPath, body, ctx) {
+  const db = env.MOCK_DB, token = env.BOT_TOKEN;
+  const params = await verifyTelegramData(request.headers.get("X-Telegram-Init-Data") || "", token);
+  let user = null;
+  try { user = JSON.parse(params.get("user")); } catch (e) {}
+  if (!user || !Number.isSafeInteger(user.id)) return jsonResp({ ok: false, error: "OPEN_IN_TELEGRAM" }, 401);
+  const b = body || {};
+  const later = (p) => ctx.waitUntil(p.catch((e) => console.error("mini app follow-up failed", String(e))));
+  if (subPath === "/tg/state") return jsonResp(await miniState(db, user), 200);
+  if (request.method !== "POST") return jsonResp({ ok: false, error: "POST" }, 405);
+
+  // Telegram signs the shared contact the same way as the launch data.
+  if (subPath === "/tg/phone") {
+    const signed = await verifyTelegramData(String(b.contact || ""), token);
+    let c = null;
+    try { c = JSON.parse(signed.get("contact")); } catch (e) {}
+    if (!c || c.user_id !== user.id) return jsonResp({ ok: false, error: "NOT_YOUR_NUMBER" }, 400);
+    const phone9 = uzbekPhone9(c.phone_number);
+    if (!phone9) return jsonResp({ ok: false, error: "FOREIGN_NUMBER" }, 400);
+    const rec = await rememberVerifiedPhone(db, user.id, phone9, [user.first_name, user.last_name].filter(Boolean).join(" "));
+    return jsonResp(await miniState(db, user, { rec }), 200);
+  }
+
+  if (subPath === "/tg/register") {
+    const r = await miniRegister(db, user, b);
+    if (r.error) return jsonResp({ ok: false, error: r.error, state: await miniState(db, user) }, 409);
+    later((async () => {
+      const settings = await readSettings(db);
+      const texts = await loadBotTexts(db);
+      await sendTelegram(token, "sendMessage", {
+        chat_id: user.id, parse_mode: "HTML", disable_web_page_preview: true, reply_markup: getReplyKeyboard(),
+        text: registrationText(r.row, settings, texts, r.edited ? texts.bot_text_registration_updated_prefix : texts.bot_text_registration_success_prefix),
+      });
+      await announceRegistration(env, settings, r.row, r.edited ? "Registration changed" : "New registration");
+    })());
+    return jsonResp({ ok: true, cn: r.cn, state: await miniState(db, user, { row: r.row }) }, 200);
+  }
+
+  const cn = String(b.cn || "").trim();
+  if (subPath === "/tg/cancel" || subPath === "/tg/confirm") {
+    const rec = await tgRecord(db, user.id);
+    const row = regsOfChat(await readRegistrations(db), user.id, rec, (await db.get("TelegramUsers", "json")) || {}).find((r) => cnOf(r) === cn);
+    if (!row) return jsonResp({ ok: false, error: "NOT_FOUND" }, 404);
+    if (subPath === "/tg/confirm") {
+      const row2 = await confirmFromChat(db, token, user.id, env, cn);
+      return jsonResp({ ok: true, state: await miniState(db, user, { row: row2 || row }) }, 200);
+    } else {
+      await removeRegistration(db, cn);
+      later((async () => {
+        await sendTelegram(token, "sendMessage", { chat_id: user.id, text: (await loadBotTexts(db)).bot_text_cancellation, parse_mode: "HTML" });
+        await announceCancel(env, row);
+      })());
+    }
+    return jsonResp({ ok: true, state: await miniState(db, user, { dropped: cn }) }, 200);
+  }
+
+  if (subPath === "/tg/document") {
+    const access = await chatAccess(db, user.id);
+    if (access.cns.indexOf(cn) === -1) return jsonResp({ ok: false, error: "NOT_YOURS" }, 403);
+    later(deliverDocument(db, token, user.id, env, cn).then((r) => r === "sent" ? null : sendTelegram(token, "sendMessage", {
+      chat_id: user.id, text: r === "none" ? "The result document of candidate " + cn + " is not ready yet." : "The result document could not be loaded just now. Please try again in a few minutes.",
+    })));
+    return jsonResp({ ok: true }, 200);
+  }
+  return jsonResp({ ok: false, error: "UNKNOWN" }, 404);
 }

@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import { readFile, writeFile, mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { createHmac } from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -18,6 +19,14 @@ await writeFile(path.join(dir, "worker.mjs"), src);
 const worker = (await import(pathToFileURL(path.join(dir, "worker.mjs")).href)).default;
 
 globalThis.fetch = async () => new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "Content-Type": "application/json" } });
+
+const BOT = "unit-test-placeholder";
+function launchData(id) {
+  const p = new URLSearchParams({ auth_date: String(Math.floor(Date.now() / 1000)), user: JSON.stringify({ id, first_name: "Ali" }) });
+  const text = [...p.entries()].sort(([a], [b]) => (a < b ? -1 : 1)).map(([k, v]) => k + "=" + v).join("\n");
+  p.set("hash", createHmac("sha256", createHmac("sha256", "WebAppData").update(BOT).digest()).update(text).digest("hex"));
+  return p.toString();
+}
 
 function makeEnv(seed = {}) {
   const store = new Map(Object.entries(seed).map(([k, v]) => [k, typeof v === "string" ? v : JSON.stringify(v)]));
@@ -32,6 +41,8 @@ function makeEnv(seed = {}) {
     },
     ADMIN_PASSWORD_HASH: ADMIN_HASH,
     GAS_SECRET: "t",
+    BOT_TOKEN: BOT,
+    __docDelay: 0,
     __ctx: { waitUntil(p) { pending.push(Promise.resolve(p).catch(() => {})); }, passThroughOnException() {} },
     async drain() { while (pending.length) await Promise.all(pending.splice(0)); },
   };
@@ -129,28 +140,29 @@ test("assign refuses bad numbers and an empty bank", async () => {
   assert.equal((await assign(seeded({ TestCatalog: [] }), "100002")).status, 503);
 });
 
-test("history needs the number and phone of the same person, and covers every number of theirs", async () => {
+// The candidate's own history is shown inside Telegram, where the phone is proven.
+const chat = (env) => call(env, "POST", "/api/tg/state", {}, { "X-Telegram-Init-Data": launchData(11) });
+
+test("history covers every number of the person who proved the phone, and nobody else's", async () => {
   const env = seeded();
   await submit(env, "100001", "test-3", "2026-11-01T08:00:00Z");
   await submit(env, "100002", "test-7", "2026-12-01T08:00:00Z");
-  const bad = await call(env, "GET", "/api/history?cn=100002&phone=909999999");
-  assert.equal(bad.status, 404);
-  const r = await call(env, "GET", "/api/history?cn=100002&phone=" + encodeURIComponent("+998 90 123-45-67"));
-  assert.equal(r.status, 200);
-  assert.deepEqual(r.json.results.map((x) => x.testId), ["test-3", "test-7"]);
-  assert.equal(r.json.results[0].test, "Test 3");
+  assert.equal((await call(env, "GET", "/api/history?cn=100002&phone=901234567")).status, 400, "the open lookup is gone");
+  assert.deepEqual((await chat(env)).json.results, []);
+  env.MOCK_DB.store.set("tg:11", JSON.stringify({ p: "901234567", g: [] }));
+  const r = await chat(env);
+  assert.deepEqual(r.json.results.map((x) => x.testId), ["test-7", "test-3"]);
+  assert.equal(r.json.results[1].test, "Test 3");
   assert.equal(r.json.stats.tests, 2);
   assert.equal(r.json.stats.Listening.average, 6.5);
-  assert.equal(r.json.testsLeft, 10);
-  assert.ok(!JSON.stringify(r.json).includes("901234567"), "phone must not be echoed");
 });
 
 test("history survives the Results list being emptied", async () => {
   const env = seeded();
   await submit(env, "100002", "test-2", "2026-12-01T08:00:00Z");
   env.MOCK_DB.store.set("Results", "[]");
-  const r = await call(env, "GET", "/api/history?cn=100002&phone=901234567");
-  assert.equal(r.json.results.length, 1);
+  env.MOCK_DB.store.set("tg:11", JSON.stringify({ p: "901234567", g: [] }));
+  assert.equal((await chat(env)).json.results.length, 1);
   const a = await assign(env, "100002");
   assert.notEqual(a.json.testId, "test-2");
 });

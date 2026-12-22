@@ -13,6 +13,7 @@ import assert from "node:assert/strict";
 import { readFile, writeFile, mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { createHmac } from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -21,6 +22,8 @@ const ADMIN_HASH = "a".repeat(64);
 const TEST_GAS_SECRET = "unit-test-gas-secret";
 const ADMIN_TELEGRAM_ID = 85075658;
 const TEST_BOT_TOKEN = "unit-test-placeholder";
+// What the Worker gives Telegram when no TELEGRAM_WEBHOOK_SECRET is configured.
+const HOOK_SECRET = createHmac("sha256", "mock-webhook").update(TEST_BOT_TOKEN).digest("hex").slice(0, 48);
 
 // worker.js is a module with no package.json "type": "module", so a copy is
 // loaded as .mjs instead of touching the project manifest.
@@ -111,6 +114,7 @@ function makeEnv(seed = {}) {
     BOT_TOKEN: TEST_BOT_TOKEN,
     ADMIN_PASSWORD_HASH: ADMIN_HASH,
     GAS_SECRET: TEST_GAS_SECRET,
+    __docDelay: 0, // do not wait for the page to upload its result document
     __pending: pending,
     __ctx: ctx,
     async drain() {
@@ -202,17 +206,21 @@ test("settings cannot be written without the admin hash", async () => {
   assert.equal(good.status, 200);
 });
 
-test("phone-scoped search is refused when no phone filter is supplied", async () => {
+test("a registration is found only with the phone and the exact name, and without its number", async () => {
   const env = makeEnv({
     Settings: settingsSeed(),
     Registrations: [candidate({ phone: "901111111" })],
   });
   reset();
   assert.equal((await call(env, { path: "/api/search", query: "sheet=Registrations" })).status, 403);
-  const scoped = await call(env, { path: "/api/search", query: "sheet=Registrations&Phone=901111111" });
+  const phoneOnly = await call(env, { path: "/api/search", query: "sheet=Registrations&Phone=901111111" });
+  assert.deepEqual(phoneOnly.json, [], "a phone alone tells nothing");
+  const scoped = await call(env, { path: "/api/search", query: "sheet=Registrations&Phone=901111111", headers: { "X-Candidate-Name": "Alice A" } });
   assert.equal(scoped.status, 200);
   assert.equal(scoped.json.length, 1);
   assert.equal(scoped.json[0].Phone, "901111111");
+  assert.equal(scoped.json[0].CandidateNumber, undefined);
+  assert.equal((await call(env, { path: "/api/search", query: "sheet=Results&Phone=901111111" })).status, 403);
 });
 
 test("admin endpoints require the admin hash", async () => {
@@ -378,20 +386,34 @@ test("main session capacity is enforced", async () => {
 function botUpdate(chatId, text) {
   return { message: { message_id: 1, chat: { id: chatId }, from: { id: chatId }, text } };
 }
-async function botSays(env, chatId, text) {
+async function sendUpdate(env, update) {
   outbound = [];
-  await worker.fetch(
+  const res = await worker.fetch(
     new Request("https://app.test/bot", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(botUpdate(chatId, text)),
+      headers: { "Content-Type": "application/json", "X-Telegram-Bot-Api-Secret-Token": HOOK_SECRET },
+      body: JSON.stringify(update),
     }),
     env,
     env.__ctx,
   );
   await env.drain();
+  return res;
+}
+async function botSays(env, chatId, text) {
+  await sendUpdate(env, botUpdate(chatId, text));
   return messagesTo(chatId);
 }
+// Telegram's own "share my number" button; owner = whose contact card it is.
+async function sharesPhone(env, chatId, phone, owner = chatId) {
+  await sendUpdate(env, { message: { message_id: 2, chat: { id: chatId, type: "private" }, from: { id: chatId }, contact: { phone_number: phone, user_id: owner, first_name: "T" } } });
+  return messagesTo(chatId);
+}
+async function presses(env, chatId, data) {
+  await sendUpdate(env, { callback_query: { id: "q", from: { id: chatId, first_name: "T" }, data, message: { message_id: 3, chat: { id: chatId, type: "private" }, text: "x" } } });
+  return messagesTo(chatId);
+}
+const SCORES = /Overall band|7[,.]5/;
 
 function seeded() {
   return {
@@ -402,50 +424,44 @@ function seeded() {
   };
 }
 
-test("results from an unlinked chat ask for the candidate number and leak nothing", async () => {
+test("results from an unknown chat ask for the Telegram number and leak nothing", async () => {
   const env = makeEnv(seeded());
-  const msgs = await botSays(env, 501, "/results");
-  const joined = msgs.join("\n");
-  assert.match(joined, /Candidate Number/i);
-  assert.doesNotMatch(joined, /Overall Band Score|7[,.]5/);
+  for (const text of ["/results", "111111", "/results 111111"]) {
+    const joined = (await botSays(env, 501, text)).join("\n");
+    assert.match(joined, /Confirm my phone number/i, text);
+    assert.doesNotMatch(joined, SCORES);
+    assert.equal(telegramCalls().filter((c) => c.method === "sendDocument").length, 0);
+  }
+  const ask = telegramCalls().find((c) => c.method === "sendMessage");
+  assert.equal(ask.payload.reply_markup.keyboard[0][0].request_contact, true);
 });
 
-test("a candidate-number request asks for the phone first", async () => {
-  const env = makeEnv(seeded());
-  const msgs = await botSays(env, 502, "111111");
-  const joined = msgs.join("\n");
-  assert.match(joined, /phone number you registered with/i);
-  assert.doesNotMatch(joined, /Overall Band Score/);
-  assert.equal(telegramCalls().filter((c) => c.method === "sendDocument").length, 0);
-});
-
-test("a wrong phone is rejected and no result is released", async () => {
+test("typing the right phone number no longer opens results", async () => {
   const env = makeEnv(seeded());
   await botSays(env, 503, "111111");
-  const msgs = await botSays(env, 503, "999999999");
-  assert.match(msgs.join("\n"), /does not match/i);
-  assert.equal(telegramCalls().filter((c) => c.method === "sendDocument").length, 0);
+  for (const typed of ["0901234567", "+998 90 123 45 67", "901234567"]) {
+    const joined = (await botSays(env, 503, typed)).join("\n");
+    assert.match(joined, /not enough/i);
+    assert.doesNotMatch(joined, SCORES);
+  }
+  assert.doesNotMatch((await botSays(env, 503, "/results")).join("\n"), SCORES);
 });
 
-test("three wrong attempts close the request", async () => {
+test("the number shared by Telegram opens the results at once", async () => {
   const env = makeEnv(seeded());
-  await botSays(env, 504, "111111");
-  await botSays(env, 504, "999999991");
-  await botSays(env, 504, "999999992");
-  const last = await botSays(env, 504, "999999993");
-  assert.match(last.join("\n"), /closed/i);
-  assert.equal(await env.MOCK_DB.get("verify:504"), null);
+  assert.match((await sharesPhone(env, 505, "998901234567")).join("\n"), SCORES);
+  assert.match((await botSays(env, 505, "/results")).join("\n"), SCORES);
+  assert.match((await botSays(env, 505, "111111")).join("\n"), SCORES);
 });
 
-test("the right phone releases the scores", async () => {
+test("somebody else's contact card, or a foreign number with the same ending, proves nothing", async () => {
   const env = makeEnv(seeded());
-  await botSays(env, 505, "111111");
-  const msgs = await botSays(env, 505, "0901234567");
-  assert.match(msgs.join("\n"), /Identity verified/i);
-  assert.match(msgs.join("\n"), /Overall Band Score/);
+  assert.doesNotMatch((await sharesPhone(env, 507, "998901234567", 999)).join("\n"), SCORES);
+  assert.doesNotMatch((await sharesPhone(env, 507, "447901234567")).join("\n"), SCORES);
+  assert.doesNotMatch((await botSays(env, 507, "111111")).join("\n"), SCORES);
 });
 
-test("another candidate's number cannot be unlocked with your own phone", async () => {
+test("another candidate's number stays closed, with the same answer as an unknown one", async () => {
   const env = makeEnv({
     ...seeded(),
     Registrations: [
@@ -453,10 +469,34 @@ test("another candidate's number cannot be unlocked with your own phone", async 
       { ...candidate({ name: "Bob B", phone: "902345678", speak: "13:00" }), CandidateNumber: "222222", Confirmed: true },
     ],
   });
-  await botSays(env, 506, "222222");
-  const msgs = await botSays(env, 506, "901234567");
-  assert.match(msgs.join("\n"), /does not match/i);
-  assert.doesNotMatch(msgs.join("\n"), /Overall Band Score/);
+  await sharesPhone(env, 506, "998902345678");
+  const other = (await botSays(env, 506, "111111")).join("\n");
+  const none = (await botSays(env, 506, "987654")).join("\n");
+  assert.doesNotMatch(other, SCORES);
+  assert.doesNotMatch(other, /Alice/);
+  assert.equal(other.replace("111111", "N"), none.replace("987654", "N"));
+  assert.doesNotMatch((await presses(env, 506, "res:111111")).join("\n"), SCORES, "a forged button press is refused too");
+});
+
+test("the test centre can allow a candidate whose Telegram number is different", async () => {
+  const env = makeEnv(seeded());
+  await sharesPhone(env, 508, "998909999999");
+  await botSays(env, 508, "111111");
+  await presses(env, 508, "ra:111111");
+  const ask = telegramCalls().find((c) => Number(c.payload.chat_id) === ADMIN_TELEGRAM_ID);
+  assert.match(ask.payload.text, /Alice A/);
+  assert.doesNotMatch((await presses(env, 508, "ga:111111:508")).join("\n"), SCORES, "only an admin can allow");
+  await presses(env, ADMIN_TELEGRAM_ID, "ga:111111:508");
+  assert.match(messagesTo(508).join("\n"), SCORES);
+});
+
+test("a one-time results link works once", async () => {
+  const env = makeEnv(seeded());
+  reset();
+  const res = await call(env, { method: "POST", path: "/api/admin/candidate", headers: { "X-Admin-Hash": ADMIN_HASH }, body: { cn: "111111", action: "results-link" } });
+  const code = res.json.link.split("start=")[1];
+  assert.match((await botSays(env, 509, "/start " + code)).join("\n"), SCORES);
+  assert.doesNotMatch((await botSays(env, 510, "/start " + code)).join("\n"), SCORES);
 });
 
 test("telegram-status never reveals a candidate number from a phone alone", async () => {
@@ -523,7 +563,7 @@ test("the cron sends the custom reminder once, then stays quiet", async () => {
       test_date: testDate,
       payment_reminder: JSON.stringify({ enabled: true, hoursBefore: 48, text: "REMINDER-TOKEN for you" }),
     }),
-    Registrations: [{ ...candidate({ name: "Alice A", phone: "901234567" }), CandidateNumber: "111111" }],
+    Registrations: [{ ...candidate({ name: "Alice A", phone: "901234567" }), CandidateNumber: "111111", Confirmed: true }],
     TelegramUsers: { 901234567: [777] },
   });
   reset();
@@ -546,7 +586,7 @@ test("no reminder goes out while the toggle is off", async () => {
       test_date: testDate,
       payment_reminder: JSON.stringify({ enabled: false, hoursBefore: 48, text: "SHOULD-NOT-SEND" }),
     }),
-    Registrations: [{ ...candidate({ name: "Alice A", phone: "901234567" }), CandidateNumber: "111111" }],
+    Registrations: [{ ...candidate({ name: "Alice A", phone: "901234567" }), CandidateNumber: "111111", Confirmed: true }],
     TelegramUsers: { 901234567: [778] },
   });
   reset();
@@ -837,17 +877,15 @@ test("changing the date before the old test day is over keeps registrations", as
   assert.equal((await env.MOCK_DB.get("Registrations", "json")).length, 1);
 });
 
-test("results can still be unlocked from the bot after the cleanup", async () => {
+test("results can still be opened from the bot after the cleanup", async () => {
   const env = makeEnv(pastTestSeed());
   reset();
   await call(env, {
     method: "PATCH", path: "/api/Key/test_date", query: "sheet=Settings",
     headers: { "X-Admin-Hash": ADMIN_HASH }, body: { Value: new Date(Date.now() + 9 * 864e5).toISOString() },
   });
-  await botSays(env, 909, "111111");
-  const msgs = await botSays(env, 909, "901234567");
-  assert.match(msgs.join("\n"), /Identity verified/i);
-  assert.match(msgs.join("\n"), /Overall Band Score/);
+  assert.doesNotMatch((await botSays(env, 909, "901234567")).join("\n"), SCORES);
+  assert.match((await sharesPhone(env, 909, "+998901234567")).join("\n"), SCORES);
 });
 
 test("candidate numbers from earlier tests are never issued again", async () => {
@@ -933,7 +971,7 @@ test("a phone or candidate-number link cannot take over a confirmed registration
   const users = await env.MOCK_DB.get("TelegramUsers", "json");
   assert.deepEqual(users["901414141"], [1111], "attacker chat not linked");
   const results = await botSays(env, 6666, "/results");
-  assert.doesNotMatch(results.join("\n"), /Overall Band Score/);
+  assert.doesNotMatch(results.join("\n"), SCORES);
 });
 
 test("link codes are never returned by roster reads", async () => {
@@ -942,7 +980,7 @@ test("link codes are never returned by roster reads", async () => {
     Registrations: [{ ...candidate({ name: "Hid Den", phone: "901515151" }), CandidateNumber: "515151", LinkToken: "k" + "B".repeat(20) }],
   });
   reset();
-  const scoped = await call(env, { path: "/api/search", query: "sheet=Registrations&Phone=901515151" });
+  const scoped = await call(env, { path: "/api/search", query: "sheet=Registrations&Phone=901515151", headers: { "X-Candidate-Name": "Hid Den" } });
   assert.equal(scoped.json[0].LinkToken, undefined);
   const all = await call(env, { query: "sheet=Registrations", headers: { "X-Admin-Hash": ADMIN_HASH } });
   assert.equal(all.json[0].LinkToken, undefined);
