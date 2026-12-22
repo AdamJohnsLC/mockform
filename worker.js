@@ -146,6 +146,129 @@ async function syncRegistrationsMirror(env, rows, version) {
   });
 }
 
+// ----------------------------------------------------
+// ROSTER: one copy of the lists that must never be stale
+// KV shows a write at once where it was made and up to a minute later everywhere
+// else. A booking from a phone was therefore missing on the website for a minute,
+// and a booking made on the website in that minute was saved over it. These keys
+// live in one Durable Object instead; KV keeps a copy as a backup.
+// Value: the fields that identify a row, or null for a plain {key: value} object.
+// ----------------------------------------------------
+const STRONG_KEYS = {
+  Registrations: ["CandidateNumber"], Results: ["CandidateNumber", "TestID"],
+  TestHistory: null, TestAssignments: null, LiveResults: null, TelegramUsers: null, CandidateLedger: null,
+};
+const PART = 400000; // characters; one stored value may hold 2 MB
+
+function rowsById(key, raw) {
+  const out = new Map();
+  let v = null;
+  try { v = JSON.parse(raw); } catch (e) {}
+  if (!v || typeof v !== "object") return out;
+  const fields = STRONG_KEYS[key];
+  if (!fields) { for (const k of Object.keys(v)) out.set(k, v[k]); return out; }
+  if (!Array.isArray(v)) return out;
+  for (const r of v) {
+    const id = fields.map((x) => String((r && (r[x] !== undefined ? r[x] : r[x.toLowerCase()])) || "").trim()).join("|");
+    let k = id;
+    for (let n = 2; out.has(k); n++) k = id + "#" + n;
+    out.set(k, r);
+  }
+  return out;
+}
+
+// Someone wrote `mine` after reading `seen` (every copy that request read) and saving
+// `wrote`, while the list became `now`. Only what they changed is applied to `now`.
+function mergeLists(key, seen, wrote, mine, now) {
+  const reads = seen.map((raw) => rowsById(key, raw)), own = wrote.map((raw) => rowsById(key, raw)), bases = reads.concat(own), m = rowsById(key, mine), cur = rowsById(key, now);
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  const plain = (o) => o && typeof o === "object" && !Array.isArray(o);
+  const out = new Map();
+  for (const [id, c] of cur) {
+    if (!m.has(id)) { if (!reads.every((b) => b.has(id)) && !own.some((b) => b.has(id))) out.set(id, c); continue; } // removed by them, or never seen
+    const v = m.get(id), was = bases.filter((b) => b.has(id)).map((b) => b.get(id));
+    if (was.some((b) => same(b, v))) { out.set(id, c); continue; } // they did not touch it
+    if (!plain(v) || !plain(c) || !was.length) { out.set(id, v); continue; }
+    const row = Object.assign({}, c);
+    for (const k of new Set([...Object.keys(v), ...was.flatMap(Object.keys)])) {
+      if (was.some((b) => same(b[k], v[k]))) continue;
+      if (v[k] === undefined) delete row[k]; else row[k] = v[k];
+    }
+    out.set(id, row);
+  }
+  for (const [id, v] of m) {
+    if (cur.has(id)) continue;
+    const was = bases.filter((b) => b.has(id)).map((b) => b.get(id));
+    if (!was.length || !was.some((b) => same(b, v))) out.set(id, v); // new, or changed while someone removed it
+  }
+  return JSON.stringify(STRONG_KEYS[key] ? [...out.values()] : Object.fromEntries(out));
+}
+
+export class Roster {
+  constructor(state, env) { this.state = state; this.env = env; this.mem = {}; }
+  async read(key) {
+    if (key in this.mem) return this.mem[key];
+    const st = this.state.storage, n = await st.get("n:" + key);
+    let raw;
+    if (n === undefined) { // first use: take over what KV has
+      raw = await this.env.MOCK_DB.get(key);
+      if (raw != null) await this.write(key, raw);
+      else raw = null;
+    } else {
+      const keys = Array.from({ length: n }, (_, i) => "v:" + key + ":" + i), parts = n ? await st.get(keys) : new Map();
+      raw = n ? keys.map((k) => parts.get(k)).join("") : null;
+    }
+    return (this.mem[key] = raw);
+  }
+  async write(key, raw) {
+    const st = this.state.storage, was = (await st.get("n:" + key)) || 0, all = {};
+    let n = 0;
+    if (raw !== null) for (let i = 0; i === 0 || i < raw.length; i += PART) all["v:" + key + ":" + n++] = raw.slice(i, i + PART);
+    all["n:" + key] = n;
+    await st.put(all);
+    if (was > n) await st.delete(Array.from({ length: was - n }, (_, i) => "v:" + key + ":" + (n + i)));
+    this.mem[key] = raw;
+  }
+  // One request at a time: reading, merging and writing can't interleave.
+  fetch(request) {
+    return this.state.blockConcurrencyWhile(async () => {
+      try {
+        const { op, key, value, seen, wrote = [] } = await request.json();
+        if (!(key in STRONG_KEYS)) return new Response("{}", { status: 400 });
+        let now = await this.read(key);
+        if (op !== "get") {
+          let next = op === "delete" ? null : value;
+          if (op === "put" && now !== null && seen && seen.length && !(seen.length === 1 && seen[0] === now)) next = mergeLists(key, seen, wrote, value, now);
+          if (next !== now) {
+            await this.write(key, next);
+            now = next;
+            await this.state.storage.put("dirty:" + key, 1);
+            if (!(await this.state.storage.getAlarm())) await this.state.storage.setAlarm(Date.now() + 5000);
+          }
+        }
+        return new Response(JSON.stringify({ value: now }));
+      } catch (e) {
+        console.error("Roster failed", String(e));
+        return new Response(JSON.stringify({ error: String(e) }), { status: 500 });
+      }
+    });
+  }
+  // The KV copy, a few seconds later (KV takes one write a second per key).
+  async alarm() {
+    for (const k of (await this.state.storage.list({ prefix: "dirty:" })).keys()) {
+      const key = k.slice(6), raw = await this.read(key);
+      if (raw === null) await this.env.MOCK_DB.delete(key); else await this.env.MOCK_DB.put(key, raw);
+      await this.state.storage.delete(k);
+    }
+  }
+}
+
+async function askRoster(env, body) {
+  const res = await env.ROSTER.get(env.ROSTER.idFromName("main")).fetch("https://roster/", { method: "POST", body: JSON.stringify(body) });
+  if (!res.ok) throw new Error("Roster answered " + res.status);
+  return (await res.json()).value;
+}
+
 // Wrap the KV binding so every put of "Registrations" schedules one mirror
 // sync for this request, carrying the exact snapshot that was written.
 function withRegistrationMirror(env, ctx) {
@@ -168,10 +291,35 @@ function withRegistrationMirror(env, ctx) {
     })();
     if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(job);
   }
+  const seen = {}, wrote = {}; // the copies of each strong key this request has read, and saved
+  const note = (list, key, raw) => { if (!(list[key] = list[key] || []).includes(String(raw))) list[key].push(String(raw)); }; // "null": it was empty
+  const strong = (key) => !!raw && !!env.ROSTER && key in STRONG_KEYS;
   wrapped.MOCK_DB = new Proxy(raw, {
     get(target, prop) {
+      if (prop === "get") {
+        return async function (key, type) {
+          if (!strong(key)) return target.get(key, type);
+          let v;
+          try { v = await askRoster(env, { op: "get", key }); }
+          catch (e) { console.error("Reading the KV copy instead", String(e)); v = await target.get(key); }
+          note(seen, key, v);
+          return v === null ? null : type === "json" || (type && type.type === "json") ? JSON.parse(v) : v;
+        };
+      }
+      if (prop === "delete") {
+        return async function (key) {
+          if (!strong(key)) return target.delete(key);
+          await askRoster(env, { op: "delete", key });
+        };
+      }
       if (prop === "put") {
         return async function (key, value, opts) {
+          if (strong(key)) {
+            const kept = await askRoster(env, { op: "put", key, value: String(value), seen: seen[key] || [], wrote: wrote[key] || [] });
+            note(wrote, key, String(value));
+            if (key === "Registrations") queue(kept);
+            return;
+          }
           const res = await target.put(key, value, opts);
           if (key === "Registrations") queue(value);
           return res;
@@ -621,10 +769,12 @@ async function handleTestAssign(env, body) {
   // this number has a result for it.
   const now = Date.now();
   const open = mine.slice().reverse().find((a) =>
-    a.cn === cn && now - Number(a.at) < ASSIGNMENT_REUSE_MS && titles[a.testId] &&
-    !rows.some((r) => String(r.CandidateNumber).trim() === cn && String(r.TestID) === a.testId));
+    a.cn === cn && now - Number(a.at) < ASSIGNMENT_REUSE_MS && titles[a.testId] && !a.done &&
+    (a.live || !rows.some((r) => String(r.CandidateNumber).trim() === cn && String(r.TestID) === a.testId)));
+  // The test page greets the candidate by the registered name.
+  const name = (dir[cn] && dir[cn].name) || "";
   if (open) {
-    return jsonResp({ ok: true, testId: open.testId, title: titles[open.testId], reused: true, known: !!dir[cn] }, 200);
+    return jsonResp({ ok: true, testId: open.testId, title: titles[open.testId], reused: true, known: !!dir[cn], name }, 200);
   }
 
   const window = await repeatWindow(db);
@@ -642,6 +792,7 @@ async function handleTestAssign(env, body) {
     taken: seen.length,
     bank: catalog.length,
     known: !!dir[cn],
+    name,
   }, 200);
 }
 
@@ -721,6 +872,32 @@ async function candidatesOverview(env) {
   return { ok: true, people: list, tests: perTest, window: await repeatWindow(db) };
 }
 
+// Results as they arrive: {"<cn>|<testId>": {…, stages: {listening, reading, done}}}.
+// The teacher's sheet follows a few seconds later, so whoever reads the sheet adds
+// what is newer here.
+const LIVE_KEEP_MS = 3 * 24 * 3600 * 1000;
+const LIVE_FRESH_MS = 15 * 60 * 1000;
+const liveTime = (e) => Math.max(0, ...Object.values((e && e.stages) || {}).map((t) => Date.parse(t) || 0));
+
+async function withLiveResults(db, rows) {
+  const live = Object.values((await db.get("LiveResults", "json")) || {}).filter((e) => Date.now() - liveTime(e) < LIVE_FRESH_MS);
+  if (!live.length) return rows;
+  const out = rows.slice();
+  for (const e of live) {
+    const i = out.findIndex((r) => String(r.CandidateNumber || "").trim() === e.CandidateNumber && String(r.TestID || "") === e.TestID);
+    const scores = {};
+    for (const f of ["Listening", "Reading"]) if (e[f] !== "-") scores[f] = e[f];
+    if (i >= 0) out[i] = Object.assign({}, out[i], scores);
+    else out.push({ CandidateNumber: e.CandidateNumber, Name: e.Name, Listening: e.Listening, Reading: e.Reading, TestID: e.TestID, Timestamp: e.Timestamp, Verified: e.Verified });
+  }
+  return out;
+}
+
+function rawScore(v) {
+  const n = Number(v);
+  return v !== undefined && v !== null && v !== "" && Number.isInteger(n) && n >= 0 && n <= 40 ? n : null;
+}
+
 async function handleResultSubmit(env, body, ctx) {
   const db = env.MOCK_DB;
   const b = body && body.data && typeof body.data === "object" ? body.data : (body || {});
@@ -763,6 +940,32 @@ async function handleResultSubmit(env, body, ctx) {
     record.RendererVersion = String(b.RendererVersion || "").replace(/[^\w.-]/g, "").slice(0, 20);
   }
 
+  // Listening and Reading are sent as soon as each is submitted, the whole test at the
+  // end. Parts may arrive in any order; a "-" never hides a score of the same attempt.
+  const stage = b.Stage === "listening" || b.Stage === "reading" ? b.Stage : "done";
+  const liveAll = (await db.get("LiveResults", "json")) || {};
+  for (const k in liveAll) if (Date.now() - liveTime(liveAll[k]) > LIVE_KEEP_MS) delete liveAll[k];
+  const liveKey = cn + "|" + testId;
+  const before = record.AttemptID && liveAll[liveKey] && liveAll[liveKey].AttemptID === record.AttemptID ? liveAll[liveKey] : null;
+  if (before) for (const f of ["Listening", "Reading"]) if (record[f] === "-") record[f] = before[f];
+  liveAll[liveKey] = {
+    CandidateNumber: cn, Name: name, TestID: testId, AttemptID: record.AttemptID || "", Timestamp: record.Timestamp, Verified: record.Verified,
+    Listening: record.Listening, Reading: record.Reading,
+    ListeningRaw: rawScore(b.ListeningRaw) ?? (before ? before.ListeningRaw : null), ReadingRaw: rawScore(b.ReadingRaw) ?? (before ? before.ReadingRaw : null),
+    stages: Object.assign({}, before && before.stages, { [stage]: new Date().toISOString() }),
+  };
+  await db.put("LiveResults", JSON.stringify(liveAll));
+  const finished = !!liveAll[liveKey].stages.done;
+
+  // The test handed out to this number stays theirs until the whole test is in.
+  const assigns = (await db.get("TestAssignments", "json")) || {};
+  let mark = null;
+  for (const p in assigns) for (const a of Array.isArray(assigns[p]) ? assigns[p] : []) if (a.cn === cn && a.testId === testId) mark = a;
+  if (mark && (finished ? !mark.done : !mark.live)) {
+    if (finished) mark.done = true; else mark.live = true;
+    await db.put("TestAssignments", JSON.stringify(assigns));
+  }
+
   let resultsList = (await db.get("Results", "json")) || [];
   if (!Array.isArray(resultsList)) resultsList = [];
   const idx = resultsList.findIndex((r) =>
@@ -781,14 +984,14 @@ async function handleResultSubmit(env, body, ctx) {
   });
   // The page uploads the result document at the same moment; fetch our copy so
   // the bot can send it instantly.
-  const warm = (async () => {
+  const warm = stage !== "done" ? null : (async () => {
     await new Promise((r) => setTimeout(r, env.__docDelay === undefined ? 8000 : env.__docDelay));
     await warmResultDoc(env, db, cn);
   })().catch((e) => console.error("result file not prepared", String(e)));
-  if (ctx && typeof ctx.waitUntil === "function") { ctx.waitUntil(sync); ctx.waitUntil(warm); }
+  if (ctx && typeof ctx.waitUntil === "function") { ctx.waitUntil(sync); if (warm) ctx.waitUntil(warm); }
   else await sync;
 
-  return jsonResp({ ok: true, verified: !!known, updated: idx >= 0 }, 200);
+  return jsonResp({ ok: true, verified: !!known, updated: idx >= 0, stage }, 200);
 }
 
 // ----------------------------------------------------
@@ -1194,7 +1397,7 @@ async function handleKV(request, env, subPath, qsParams, parsedBody, ctx) {
           if (gas.ok) {
             const freshData = gas.body;
             if (Array.isArray(freshData) && freshData.length > 0) {
-              resultsList = freshData;
+              resultsList = await withLiveResults(db, freshData);
               await db.put("Results", JSON.stringify(resultsList));
               // Teacher-typed Writing/Speaking/Overall reach the history too.
               await recordHistory(db, freshData);
@@ -2694,7 +2897,7 @@ async function pushResults(env, opts) {
   if (o.refresh && gasUrl(env)) {
     const gas = await gasCall(env, { method: "GET", sheet: "Results", path: "" });
     if (gas.ok && Array.isArray(gas.body) && gas.body.length) {
-      rows = gas.body.map((r) => Object.assign({}, r, normResultRow(r)));
+      rows = await withLiveResults(db, gas.body.map((r) => Object.assign({}, r, normResultRow(r))));
       await db.put("Results", JSON.stringify(rows));
       await recordHistory(db, rows);
     }
@@ -3183,6 +3386,13 @@ async function handleAdminRoute(request, env, url, subPath, qsParams, ctx) {
     return jsonResp(await pushResults(env, { all: b.all === true, since: b.since, refresh: b.refresh !== false }), 200);
   }
 
+  // Who has handed in what, the newest first. The console asks every few seconds.
+  if (subPath === "/admin/live" && method === "GET") {
+    const titles = Object.fromEntries((await loadCatalog(db)).map((t) => [String(t.id), String(t.title || t.id)]));
+    const live = Object.values((await db.get("LiveResults", "json")) || {}).sort((a, b) => liveTime(b) - liveTime(a)).slice(0, 80)
+      .map((e) => Object.assign({}, e, { test: titles[e.TestID] || e.TestID, at: new Date(liveTime(e)).toISOString() }));
+    return jsonResp({ ok: true, live }, 200);
+  }
   if (subPath === "/admin/roster" && method === "GET") return jsonResp(await adminRoster(env), 200);
   if (subPath === "/admin/candidate" && method === "POST") return adminCandidateAction(env, body);
 

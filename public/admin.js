@@ -224,7 +224,41 @@ var adminResultsStatus = "";
 var adminResultsQuery = "";
 var adminResultsUnreached = [];
 
+// Live: every part a candidate hands in shows up here within seconds.
+var adminLive = null;
+var adminLiveSeen = {};
+async function adminLiveTick() {
+  if (step !== 99 || adminActiveTab !== "results" || document.hidden || !adminAuthHash()) return;
+  try {
+    adminLive = (await adminApi("live")).live;
+    var box = document.getElementById("ro-live");
+    if (box) box.innerHTML = liveHTML();
+  } catch (e) {}
+}
+setInterval(adminLiveTick, 5000);
+document.addEventListener("visibilitychange", adminLiveTick);
+
+function liveHTML() {
+  if (!adminLive) return "";
+  var since = Date.now() - 12 * 3600 * 1000;
+  var list = adminLive.filter(function (e) { return Date.parse(e.at) > since; });
+  if (!list.length) return '<p class="live-none">Nobody has handed in a part in the last 12 hours. New results appear here by themselves.</p>';
+  var part = function (e, key, name, band, raw) {
+    var on = e.stages[key], t = on ? new Date(on).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" }) : "";
+    var got = key === "done" ? !!on : band && band !== "-";
+    return '<span class="live-part' + (got ? " on" : "") + '"><i></i><span>' + name + "</span><b>" + (key === "done" ? (on ? "Finished" : "\u2013") : got ? esc(band) : "\u2013") + "</b><small>" +
+      (key !== "done" && raw !== null && raw !== undefined ? raw + " of 40" : "") + (t ? (key !== "done" && raw !== null && raw !== undefined ? ", " : "") + t : "") + "</small></span>";
+  };
+  return '<ul class="live-list">' + list.map(function (e) {
+    var id = e.CandidateNumber + "|" + e.TestID, fresh = adminLiveSeen[id] !== e.at;
+    adminLiveSeen[id] = e.at;
+    return '<li class="live-row' + (fresh ? " fresh" : "") + '"><span class="live-who"><strong>' + esc(e.Name || "Not registered") + "</strong><small>" + esc(e.CandidateNumber) + " \u00b7 " + esc(e.test) + "</small></span>" +
+      part(e, "listening", "Listening", e.Listening, e.ListeningRaw) + part(e, "reading", "Reading", e.Reading, e.ReadingRaw) + part(e, "done", "Writing", "", null) + "</li>";
+  }).join("") + "</ul>";
+}
+
 async function adminLoadResults() {
+  adminLiveTick();
   adminResultsLoading = true;
   render();
   try {
@@ -282,6 +316,7 @@ function renderResultsTabHTML(tabs) {
     '<button class="ro-btn" onclick="adminLoadResults()"' + (adminResultsLoading ? " disabled" : "") + ">Refresh</button>" +
     '<input id="results-q" class="student-search" type="search" aria-label="Search results" placeholder="Name or number" value="' + esc(adminResultsQuery) + '" oninput="adminResultsQuery=this.value;render()"></div>';
   if (adminResultsStatus) html += '<p class="ro-status" role="status">' + esc(adminResultsStatus) + "</p>";
+  html += '<h2 class="live-head"><i></i>Today, live</h2><div id="ro-live">' + liveHTML() + "</div>";
   if (adminResultsUnreached.length) {
     html += '<details class="ro-note"><summary>' + adminResultsUnreached.length + " could not be reached: not on Telegram</summary><ul>" + adminResultsUnreached.map(function (x) {
       return "<li>" + esc(x.name) + " (" + esc(x.cn) + ')</li>';

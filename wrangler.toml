@@ -11,6 +11,16 @@ directory = "./public"
 binding = "MOCK_DB"
 id = "b50116de23d643fb81b0e1ba27de8923"
 
+# The roster and the results live in one Durable Object (class Roster in worker.js):
+# KV may answer with a list up to a minute old. KV keeps a backup copy.
+[[durable_objects.bindings]]
+name = "ROSTER"
+class_name = "Roster"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Roster"]
+
 [triggers]
 # Hourly cron — the schedule list in Settings (`bot_schedules`) decides
 # which reminder entries fire at any given hour. Also resumes in-flight

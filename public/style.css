@@ -1905,3 +1905,21 @@ textarea:focus-visible, [tabindex]:focus-visible, .time-card:focus-visible,
   .ro-time { grid-column:2; grid-row:2; text-align:right; }
   .ro-btn { min-height:44px; }
 }
+
+/* Results as they arrive (admin, Results tab) */
+.live-head { display:flex; align-items:center; gap:9px; margin:18px 0 10px; font-size:15px; font-weight:650; }
+.live-head i { width:8px; height:8px; border-radius:50%; background:#1b7a52; animation:livePulse 2.4s ease-out infinite; }
+@keyframes livePulse { from { box-shadow:0 0 0 0 rgba(27,122,82,.45); } 70%, to { box-shadow:0 0 0 9px rgba(27,122,82,0); } }
+.live-none { margin:0 0 20px; color:var(--muted); font-size:13.5px; }
+.live-list { list-style:none; margin:0 0 24px; padding:0; border-top:1px solid var(--border2); }
+.live-row { display:grid; grid-template-columns:minmax(150px,1.5fr) repeat(3,minmax(92px,1fr)); gap:14px; padding:12px 0 13px; border-bottom:1px solid var(--border2); position:relative; }
+.live-who strong, .live-who small { display:block; } .live-who small, .live-part small { color:var(--muted); font-size:12px; font-variant-numeric:tabular-nums; }
+.live-part { position:relative; display:grid; padding-top:9px; font-size:12.5px; color:var(--muted); }
+.live-part > i { position:absolute; inset:0 -14px auto 0; height:3px; background:var(--border2); overflow:hidden; } .live-part:last-child > i { right:0; }
+.live-part.on > i::after { content:""; position:absolute; inset:0; background:#1b7a52; }
+.live-part b { font-size:17px; color:var(--text); font-variant-numeric:tabular-nums; } .live-part:not(.on) b { color:var(--muted); font-weight:500; }
+.live-row.fresh { animation:liveIn .55s cubic-bezier(.2,.8,.2,1); } .live-row.fresh .on > i::after { animation:liveFill .7s .15s cubic-bezier(.65,0,.35,1) backwards; transform-origin:0 0; }
+@keyframes liveIn { from { opacity:0; transform:translateY(-10px); } }
+@keyframes liveFill { from { transform:scaleX(0); } }
+@media (max-width:640px) { .live-row { grid-template-columns:repeat(3,1fr); } .live-who { grid-column:1/-1; } }
+@media (prefers-reduced-motion:reduce) { .live-row.fresh, .live-row.fresh .on > i::after, .live-head i { animation:none; } }

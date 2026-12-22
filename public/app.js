@@ -513,6 +513,45 @@ async function fetchWithRetry(url, opts) {
   }
 }
 
+// Other people book too, on the website and in the bot: the numbers on screen follow.
+async function followSeats() {
+  if (registrationMode === "regular" || document.hidden || (step !== 1 && step !== 6)) return;
+  try {
+    var res = await fetch(API + "?sheet=Seats", { cache: "no-store" });
+    var rows = res.ok ? await res.json() : null;
+    if (!Array.isArray(rows)) return;
+    var before = JSON.stringify(seats);
+    applySeatRows(rows);
+    if (JSON.stringify(seats) === before || (step !== 1 && step !== 6)) return;
+    if (form.speak && speakPoolRemaining(speakPoolId(form.speak)) <= 0) form.speak = null;
+    render();
+  } catch (e) {}
+}
+setInterval(followSeats, 15000);
+document.addEventListener("visibilitychange", followSeats);
+
+function applySeatRows(rows) {
+  rows.forEach(function (row) {
+    var rawId = row["Slot"] || row["slot"];
+    if (!rawId) return;
+    var rem =
+      row["Remaining"] !== undefined ? row["Remaining"] : row["remaining"];
+    // Map legacy ids to new namespace on read so old KV/Sheets data keeps working.
+    var id = normalizeSlotId(rawId);
+    var isMain = VALID_SLOT_IDS.indexOf(id) !== -1;
+    var isSpeak = id.indexOf("speak_") === 0;
+    // Legacy speaking pool rows (`slot_NNNN_speaking`) — fold into main remaining as
+    // a sanity floor; the new flow doesn't use a per-session speaking pool.
+    var isLegacySpeak =
+      typeof rawId === "string" && rawId.indexOf(SPEAKING_SUFFIX) !== -1;
+    if ((isMain || isSpeak) && rem !== undefined) {
+      seats[id] = Math.max(0, Math.min(getMaxSeats(id), Number(rem)));
+    } else if (isLegacySpeak && rem !== undefined) {
+      seats[rawId] = Math.max(0, Number(rem));
+    }
+  });
+}
+
 async function loadSeats() {
   // Load session config FIRST so VALID_SLOT_IDS is correct before filtering seat rows
   await loadSessionConfig();
@@ -538,25 +577,7 @@ async function loadSeats() {
     var rows = await res.json();
     if (!Array.isArray(rows))
       throw new Error("Unexpected response from Seats sheet");
-    rows.forEach(function (row) {
-      var rawId = row["Slot"] || row["slot"];
-      if (!rawId) return;
-      var rem =
-        row["Remaining"] !== undefined ? row["Remaining"] : row["remaining"];
-      // Map legacy ids to new namespace on read so old KV/Sheets data keeps working.
-      var id = normalizeSlotId(rawId);
-      var isMain = VALID_SLOT_IDS.indexOf(id) !== -1;
-      var isSpeak = id.indexOf("speak_") === 0;
-      // Legacy speaking pool rows (`slot_NNNN_speaking`) — fold into main remaining as
-      // a sanity floor; the new flow doesn't use a per-session speaking pool.
-      var isLegacySpeak =
-        typeof rawId === "string" && rawId.indexOf(SPEAKING_SUFFIX) !== -1;
-      if ((isMain || isSpeak) && rem !== undefined) {
-        seats[id] = Math.max(0, Math.min(getMaxSeats(id), Number(rem)));
-      } else if (isLegacySpeak && rem !== undefined) {
-        seats[rawId] = Math.max(0, Number(rem));
-      }
-    });
+    applySeatRows(rows);
     loadError = false;
   } catch (e) {
     loadError = true;

@@ -220,7 +220,7 @@
         if (!list.length) return "";
         return "<h2>" + title + '</h2><div class="slots" role="radiogroup" aria-label="' + title + '">' + list.map(function (x) {
           var left = x.left + (own && own.speak === x.t ? 1 : 0);
-          return '<button role="radio" aria-checked="' + (draft.speak === x.t) + '" data-do="slot" data-id="' + x.t + '"' + (left ? "" : ' disabled aria-label="' + x.t + ', taken"') + ">" + x.t + "</button>";
+          return '<button role="radio" aria-checked="' + (draft.speak === x.t) + '" data-do="slot" data-id="' + x.t + '"' + (left ? "" : ' disabled aria-label="' + x.t + ', taken"') + ">" + x.t + "<small>" + (left ? left + " left" : "taken") + "</small></button>";
         }).join("") + "</div>";
       };
       html += '<div id="speaking">' + part("Speaking before the main test", s.slots.filter(function (x) { return min(x.t) < min(s.label); })) +
@@ -471,6 +471,21 @@
       draw();
     });
   }
+
+  // Other people book too: the seats on screen follow while the page is open.
+  function follow() {
+    if (!S || busy || document.hidden || (screen !== "home" && screen !== "time")) return;
+    api("state").then(function (r) {
+      if (!r.ok || busy || JSON.stringify(r) === JSON.stringify(S)) return;
+      S = r;
+      if (screen !== "home" && screen !== "time") return;
+      var s = sessionBy("id", draft.sessionId), x = s && s.slots.filter(function (t) { return t.t === draft.speak; })[0], own = held();
+      if (screen === "time" && x && !x.left && !(own && own.speak === x.t)) draft.speak = "";
+      draw(true);
+    });
+  }
+  setInterval(follow, 15000);
+  document.addEventListener("visibilitychange", follow);
 
   var script = document.getElementById("tgjs");
   onTelegram();

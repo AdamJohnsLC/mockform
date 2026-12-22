@@ -129,7 +129,8 @@ a.row { color: inherit; text-decoration: none; }
 .seatbar { grid-column: 1 / -1; height: 4px; border-radius: 2px; background: var(--line); margin-top: 10px; overflow: hidden; }
 .seatbar i { display: block; height: 100%; background: var(--act); border-radius: 2px; }
 .slots { display: grid; grid-template-columns: repeat(auto-fill, minmax(76px, 1fr)); gap: 8px; }
-.slots button { min-height: 46px; border-radius: 11px; background: var(--card); font-weight: 560; font-variant-numeric: tabular-nums; }
+.slots small { display: block; margin-top: 1px; font-size: 11px; font-weight: 450; opacity: .72; }
+.slots button { min-height: 52px; border-radius: 11px; background: var(--card); font-weight: 560; font-variant-numeric: tabular-nums; }
 .slots button[aria-checked="true"] { background: var(--act); color: #fff; }
 .slots button:disabled { background: none; box-shadow: inset 0 0 0 1px var(--line); color: var(--soft); text-decoration: line-through; opacity: .7; cursor: default; }
 h2 + .sub { margin: -6px 0 12px; font-size: 15px; }
