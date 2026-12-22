@@ -1,3 +1,7 @@
+// Step number of the result history page (#/history).
+var HISTORY_STEP = 20;
+// Startup renders rewrite the hash before init finishes, so keep the one the page opened with.
+var OPENED_ON_HISTORY = location.hash === "#/history";
 // All requests go through the Cloudflare proxy — token stays server-side
 var API = "/api";
 
@@ -641,6 +645,7 @@ async function loadSeats() {
     step = 1;
   }
   if (step === 1 || step === 10) restoreDraft();
+  if (OPENED_ON_HISTORY || location.hash === "#/history") step = HISTORY_STEP;
   if (location.hash === "#/admin") {
     step = 99;
     adminStatus = "";
@@ -1956,7 +1961,7 @@ function renderChangeSlot() {
 }
 
 function render() {
-  var targetHash = step === 99 ? "#/admin" : "#step" + step;
+  var targetHash = step === 99 ? "#/admin" : step === HISTORY_STEP ? "#/history" : "#step" + step;
   if (step !== 3) stopTgStatusPolling();
   // Push state to history so mobile back button works properly
   if (!history.state || history.state.step !== step) {
@@ -2002,6 +2007,7 @@ function render() {
   else if (step === 4) html = renderChangeSlot();
   else if (step === 7) html = renderChangeSpeak();
   else if (step === 10) html = renderCycleNotice();
+  else if (step === HISTORY_STEP) html = renderHistory();
   else if (step === 99) {
     html = adminAuthenticated
       ? renderAdminChrome(renderAdminPanelHTML())
@@ -3276,6 +3282,10 @@ function enterAdmin() {
 }
 function routeFromHash() {
   var hash = location.hash || "";
+  if (hash === "#/history") {
+    if (step !== HISTORY_STEP) { step = HISTORY_STEP; render(); }
+    return;
+  }
   if (hash === "#/admin") {
     if (step !== 99) {
       step = 99;
@@ -3311,6 +3321,7 @@ var ADMIN_TABS = [
   ["mode", "Mode"],
   ["students", "Students"],
   ["results", "Results"],
+  ["candidates", "Candidates"],
   ["bot", "Bot"],
 ];
 function renderAdminChrome(panelHtml) {
@@ -3581,6 +3592,9 @@ function renderAdminPanelHTML() {
     (adminActiveTab === "results" ? " active" : "") +
     '" onclick="adminSwitchTab(\'results\')">Results</button>' +
     '<button class="admin-tab' +
+    (adminActiveTab === "candidates" ? " active" : "") +
+    '" onclick="adminSwitchTab(\'candidates\')">Candidates</button>' +
+    '<button class="admin-tab' +
     (adminActiveTab === "bot" ? " active" : "") +
     '" onclick="adminSwitchTab(\'bot\')">Bot</button>' +
     "</div>";
@@ -3591,6 +3605,10 @@ function renderAdminPanelHTML() {
 
   if (adminActiveTab === "results") {
     return renderResultsTabHTML(tabs);
+  }
+
+  if (adminActiveTab === "candidates") {
+    return renderCandidatesTabHTML(tabs);
   }
 
   if (adminActiveTab === "students") {
@@ -4148,6 +4166,7 @@ function adminSwitchTab(tab) {
   }
   if (tab === "students") adminLoadStudents();
   if (tab === "results") adminLoadResults();
+  if (tab === "candidates") adminLoadCandidates();
   if (tab === "bot") {
     // Load whichever sub-tab is active so the user sees data immediately.
     if (adminBotSubtab === "texts" && !adminBotTexts) adminBotLoadTexts();
@@ -5391,3 +5410,183 @@ function renderBotStats() {
 
 initTheme();
 loadSeats();
+
+// ============================================================
+// RESULT HISTORY (#/history) — a candidate's own tests and scores across every
+// candidate number they have had. Number + phone, the same proof the bot asks for.
+// ============================================================
+var historyState = { cn: "", phone: "", loading: false, error: "", data: null };
+
+function historyScoreCell(v) {
+  return '<td style="padding:8px;text-align:center">' + esc(v == null || v === "" ? "-" : v) + "</td>";
+}
+
+function historyStatsHTML(stats, testsLeft) {
+  if (!stats || !stats.tests) return "";
+  var cards = [["Tests taken", String(stats.tests)]];
+  var names = [["Overall", "Overall"], ["Listening", "Listening"], ["Reading", "Reading"], ["Writing", "Writing"], ["Speaking", "Speaking"]];
+  for (var i = 0; i < names.length; i++) {
+    var st = stats[names[i][0]];
+    if (st) cards.push([names[i][1] + " average", String(st.average) + '<span style="font-size:11px;color:var(--muted)"> · best ' + esc(st.best) + "</span>"]);
+  }
+  if (typeof testsLeft === "number") cards.push(["New tests left", String(testsLeft)]);
+  var html = '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px;margin:16px 0">';
+  for (var c = 0; c < cards.length; c++) {
+    html += '<div style="border:1px solid var(--border);border-radius:10px;padding:10px 12px">' +
+      '<div style="font-size:11px;color:var(--muted)">' + esc(cards[c][0]) + "</div>" +
+      '<div style="font-size:20px;font-weight:700">' + cards[c][1] + "</div></div>";
+  }
+  return html + "</div>";
+}
+
+function historyTableHTML(rows, showNumber) {
+  var html = '<div style="overflow-x:auto"><table class="results-table" style="width:100%;border-collapse:collapse;font-size:13px">' +
+    '<thead><tr style="border-bottom:2px solid var(--border);text-align:left;color:var(--muted)">' +
+    '<th style="padding:8px">Date</th><th style="padding:8px">Test</th>' +
+    (showNumber ? '<th style="padding:8px">Candidate No</th>' : "") +
+    '<th style="padding:8px;text-align:center">L</th><th style="padding:8px;text-align:center">R</th>' +
+    '<th style="padding:8px;text-align:center">W</th><th style="padding:8px;text-align:center">S</th>' +
+    '<th style="padding:8px;text-align:center">Overall</th></tr></thead><tbody>';
+  for (var i = 0; i < rows.length; i++) {
+    var r = rows[i];
+    var d = Date.parse(r.date);
+    html += '<tr style="border-bottom:1px solid var(--border)">' +
+      '<td style="padding:8px;white-space:nowrap">' + esc(isFinite(d) ? new Date(d).toLocaleDateString() : r.date || "-") + "</td>" +
+      '<td style="padding:8px;font-weight:600">' + esc(r.test) + "</td>" +
+      (showNumber ? '<td style="padding:8px"><code>' + esc(r.candidateNumber) + "</code></td>" : "") +
+      historyScoreCell(r.listening) + historyScoreCell(r.reading) + historyScoreCell(r.writing) +
+      historyScoreCell(r.speaking) +
+      '<td style="padding:8px;text-align:center;font-weight:700;color:var(--accent)">' + esc(r.overall || "-") + "</td></tr>";
+  }
+  return html + "</tbody></table></div>";
+}
+
+function renderHistory() {
+  var h = historyState;
+  var html = '<div class="admin-panel" style="max-width:760px;margin:0 auto">' +
+    '<div class="admin-title">My results history</div>' +
+    '<p style="color:var(--muted);font-size:14px;margin:4px 0 16px">Enter your candidate number and the phone number you registered with. You will see every mock test you have taken here, including those under earlier candidate numbers.</p>' +
+    '<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">' +
+    '<label style="flex:1;min-width:160px;font-size:13px">Candidate number<input id="hist-cn" inputmode="numeric" autocomplete="off" value="' + esc(h.cn) + '" style="display:block;width:100%;margin-top:4px" /></label>' +
+    '<label style="flex:1;min-width:160px;font-size:13px">Phone<input id="hist-phone" inputmode="tel" autocomplete="tel" value="' + esc(h.phone) + '" placeholder="+998 90 123 45 67" style="display:block;width:100%;margin-top:4px" /></label>' +
+    '<button class="btn-primary" onclick="historyLookup()"' + (h.loading ? " disabled" : "") + ">" + (h.loading ? "Loading…" : "Show my results") + "</button>" +
+    "</div>";
+  if (h.error) html += '<div class="err-banner" style="margin-top:14px">' + esc(h.error) + "</div>";
+  if (h.data) {
+    if (h.data.name) html += '<div style="margin-top:18px;font-weight:700;font-size:16px">' + esc(h.data.name) + "</div>";
+    html += historyStatsHTML(h.data.stats, h.data.testsLeft);
+    html += h.data.results.length
+      ? historyTableHTML(h.data.results, false)
+      : '<div style="padding:18px;color:var(--muted)">No results recorded yet.</div>';
+  }
+  html += '<div style="margin-top:18px"><a href="#step1" onclick="step=homeStep();render();return false">← Back to registration</a></div>';
+  return html + "</div>";
+}
+
+async function historyLookup() {
+  var cnEl = document.getElementById("hist-cn");
+  var phEl = document.getElementById("hist-phone");
+  historyState.cn = cnEl ? cnEl.value.trim() : "";
+  historyState.phone = phEl ? phEl.value.trim() : "";
+  historyState.error = "";
+  historyState.data = null;
+  if (!historyState.cn || historyState.phone.replace(/\D/g, "").length < 9) {
+    historyState.error = "Enter your candidate number and full phone number.";
+    render();
+    return;
+  }
+  historyState.loading = true;
+  render();
+  try {
+    var res = await fetch("/api/history?cn=" + encodeURIComponent(historyState.cn) + "&phone=" + encodeURIComponent(historyState.phone));
+    var data = await res.json().catch(function () { return null; });
+    if (res.ok && data && data.ok) historyState.data = data;
+    else if (res.status === 404) historyState.error = "No candidate with this number and phone. Check both and try again.";
+    else historyState.error = "Could not load results. Please try again.";
+  } catch (e) {
+    historyState.error = "No connection. Please try again.";
+  }
+  historyState.loading = false;
+  render();
+}
+
+// ============================================================
+// ADMIN: CANDIDATES — who took which test, scores over time, tests left.
+// ============================================================
+var adminCandidates = null;
+var adminCandidatesLoading = false;
+var adminCandidatesError = "";
+var adminCandidatesFilter = "";
+var adminCandidatesOpen = {};
+
+async function adminLoadCandidates() {
+  adminCandidatesLoading = true;
+  adminCandidatesError = "";
+  render();
+  try {
+    var res = await fetch("/api/admin/candidates", { headers: { "X-Admin-Hash": adminAuthHash() } });
+    var data = await res.json().catch(function () { return null; });
+    if (res.ok && data && data.ok) adminCandidates = data;
+    else adminCandidatesError = "Could not load candidates (" + res.status + ").";
+  } catch (e) {
+    adminCandidatesError = "No connection.";
+  }
+  adminCandidatesLoading = false;
+  render();
+}
+
+function adminToggleCandidate(key) {
+  adminCandidatesOpen[key] = !adminCandidatesOpen[key];
+  render();
+}
+
+function renderCandidatesTabHTML(tabs) {
+  var html = '<div class="admin-panel" style="max-width:900px"><div class="admin-title">Candidates and tests taken</div>' + tabs;
+  html += '<div style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:12px">' +
+    '<input class="student-search" type="text" placeholder="Search by name, phone or candidate number..." value="' + esc(adminCandidatesFilter) + '" oninput="adminCandidatesFilter=this.value;render()" style="flex:1;min-width:220px" />' +
+    '<button class="btn-secondary" onclick="adminLoadCandidates()" style="padding:6px 12px;font-size:12px">🔄 Refresh</button></div>';
+  if (adminCandidatesLoading && !adminCandidates) return html + '<div style="padding:24px;color:var(--muted)">Loading…</div></div>';
+  if (adminCandidatesError) html += '<div class="err-banner">' + esc(adminCandidatesError) + "</div>";
+  if (!adminCandidates) return html + "</div>";
+
+  var d = adminCandidates;
+  html += '<div style="font-size:12px;color:var(--muted);margin-bottom:10px">Tests are handed out automatically: an unseen test while any remain, otherwise the one taken longest ago that is not among the candidate\'s last ' + esc(d.window) + " tests.</div>";
+  if (d.tests && d.tests.length) {
+    html += '<details style="margin-bottom:14px"><summary style="cursor:pointer;font-weight:600">Test bank (' + d.tests.length + " tests)</summary>" +
+      '<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px">';
+    for (var t = 0; t < d.tests.length; t++) {
+      html += '<span style="border:1px solid var(--border);border-radius:999px;padding:3px 10px;font-size:12px">' + esc(d.tests[t].title) + " · " + d.tests[t].taken + " taken</span>";
+    }
+    html += "</div></details>";
+  }
+  var q = adminCandidatesFilter.trim().toLowerCase();
+  var people = d.people.filter(function (p) {
+    if (!q) return true;
+    return (String(p.name).toLowerCase().indexOf(q) >= 0) || (String(p.phone).indexOf(q.replace(/\D/g, "") || "\u0000") >= 0) ||
+      p.numbers.some(function (n) { return n.indexOf(q) >= 0; });
+  });
+  if (!people.length) return html + '<div style="padding:18px;color:var(--muted)">No candidates found.</div></div>';
+  for (var i = 0; i < people.length; i++) {
+    var p = people[i];
+    var key = p.phone || p.numbers.join(",");
+    var open = !!adminCandidatesOpen[key];
+    var overall = p.stats && p.stats.Overall ? " · overall avg " + p.stats.Overall.average : "";
+    html += '<div style="border:1px solid var(--border);border-radius:10px;margin-bottom:8px">' +
+      '<button type="button" onclick="adminToggleCandidate(\'' + esc(key).replace(/'/g, "") + '\')" style="all:unset;cursor:pointer;display:flex;justify-content:space-between;gap:10px;width:100%;box-sizing:border-box;padding:10px 12px">' +
+      '<span><b>' + esc(p.name || "(no name)") + "</b> " +
+      '<span style="color:var(--muted);font-size:12px">' + esc(p.phone ? "+998 " + p.phone : "no phone") + " · No. " + esc(p.numbers.join(", ")) + "</span></span>" +
+      '<span style="font-size:12px;white-space:nowrap">' + p.results.length + " taken" +
+      (p.pending.length ? " · " + p.pending.length + " in progress" : "") + " · " + p.testsLeft + " new left" + esc(overall) + "</span></button>";
+    if (open) {
+      html += '<div style="padding:0 12px 12px">';
+      if (p.pending.length) {
+        html += '<div style="font-size:12px;margin:4px 0 8px">Handed out, no result yet: ' +
+          p.pending.map(function (a) { return esc(a.test) + " (No. " + esc(a.candidateNumber) + ", " + esc(new Date(a.assignedAt).toLocaleDateString()) + ")"; }).join("; ") + "</div>";
+      }
+      html += p.results.length ? historyTableHTML(p.results, true) : '<div style="color:var(--muted);font-size:13px">No results yet.</div>';
+      html += "</div>";
+    }
+    html += "</div>";
+  }
+  return html + "</div>";
+}

@@ -9,7 +9,7 @@ const APP_SCRIPT_URL="https://script.google.com/macros/s/AKfycbxRzENke9rtXj2GPdZ
 const GAS_ROUTE_CLEAR = "/" + "clear";
 
 const ALLOWED_PATH =
-  /^(\/?|\/search|\/change-speaking-slot|\/telegram-status|\/results\/submit|\/tests\/key|\/Slot\/[^/?]+|\/Phone\/[^/?]+|\/Key\/[^/?]+|\/admin\/.+)(\?.*)?$/;
+  /^(\/?|\/search|\/change-speaking-slot|\/telegram-status|\/results\/submit|\/tests\/key|\/tests\/assign|\/history|\/Slot\/[^/?]+|\/Phone\/[^/?]+|\/Key\/[^/?]+|\/admin\/.+)(\?.*)?$/;
 
 // The admin password hash lives in a Worker secret (ADMIN_PASSWORD_HASH), never
 // in source: the old hard-coded hash was readable from the live site, and the
@@ -366,6 +366,19 @@ async function handleApi(request, env, url, ctx) {
     return handleTestKey(env, parsedBody);
   }
 
+  // POST /tests/assign — which platform test this candidate sits next: never one
+  // they have already taken while unseen tests remain (see CANDIDATE HISTORY).
+  if (subPath === "/tests/assign" && request.method === "POST") {
+    return handleTestAssign(env, parsedBody);
+  }
+
+  // GET /history?cn=...&phone=... — a candidate's own result history across all
+  // their candidate numbers. Number and phone must belong to the same person,
+  // the same proof the Telegram bot asks for before it releases results.
+  if (subPath === "/history" && request.method === "GET") {
+    return handleCandidateHistory(env, qsParams);
+  }
+
   // GET /telegram-status?Phone=...&cn=... — is this registration confirmed in
   // the bot yet? The success page polls this while the student follows the link.
   // Both the candidate number AND the phone must match the same row: the pair is
@@ -468,6 +481,278 @@ async function handleTestKey(env, body) {
   return jsonResp({ ok: true, key: keys[module] }, 200);
 }
 
+// ------------------------------------------------------------
+// CANDIDATE HISTORY + TEST ASSIGNMENT
+// A person is followed by phone, not by candidate number: a returning student
+// gets a new number every test cycle, and CandidateLedger keeps old number ->
+// phone. Everything below reads from three KV keys:
+//   TestCatalog     [{id, title}] the platform tests, uploaded with the answer keys
+//   TestHistory     {"<cn>|<testId>": row} every result ever recorded; the Results
+//                   key mirrors the sheet and can shrink, this one only grows
+//   TestAssignments {"<person>": [{testId, cn, at}]} tests handed out, so a test
+//                   that was started but never submitted still counts as seen
+// Rule: a random unseen test while any remain (neighbours in a room get different
+// tests); once the bank is used up, the one taken longest ago that is not among
+// the last REPEAT_WINDOW tests; if the bank is too small for that, the oldest.
+// ------------------------------------------------------------
+const REPEAT_WINDOW = 10;
+const ASSIGNMENT_REUSE_MS = 12 * 60 * 60 * 1000;
+
+async function recordHistory(db, rows) {
+  if (!Array.isArray(rows) || rows.length === 0) return;
+  const hist = (await db.get("TestHistory", "json")) || {};
+  let dirty = false;
+  for (const r of rows) {
+    const cn = String((r && r.CandidateNumber) || "").trim();
+    if (!isCandidateNumber(cn)) continue;
+    const testId = String(r.TestID || "").trim();
+    const key = cn + "|" + testId;
+    const prev = hist[key] || {};
+    const next = Object.assign({}, prev);
+    for (const f of ["Name", "Listening", "Reading", "Writing", "Speaking", "Overall", "Timestamp", "AttemptID"]) {
+      const v = r[f];
+      if (v !== undefined && v !== null && String(v).trim() !== "") next[f] = String(v).slice(0, 120);
+    }
+    next.CandidateNumber = cn;
+    next.TestID = testId;
+    if (JSON.stringify(next) !== JSON.stringify(prev)) { hist[key] = next; dirty = true; }
+  }
+  if (dirty) await db.put("TestHistory", JSON.stringify(hist));
+}
+
+// Every result row known, history first, the live Results list on top of it.
+async function allResultRows(db) {
+  const hist = (await db.get("TestHistory", "json")) || {};
+  let live = (await db.get("Results", "json")) || [];
+  if (!Array.isArray(live)) live = [];
+  const byKey = Object.assign({}, hist);
+  for (const r of live) {
+    const cn = String((r && r.CandidateNumber) || "").trim();
+    if (!cn) continue;
+    const key = cn + "|" + String(r.TestID || "").trim();
+    byKey[key] = Object.assign({}, byKey[key] || {}, r);
+  }
+  return Object.values(byKey);
+}
+
+// candidate number -> {phone, name} from the current roster and the ledger.
+async function candidateDirectory(db) {
+  const dir = {};
+  const ledger = (await db.get("CandidateLedger", "json")) || {};
+  for (const cn in ledger) {
+    const e = ledger[cn] || {};
+    dir[cn] = { phone: normPhone9(e.p), name: String(e.n || "") };
+  }
+  let regs = (await db.get("Registrations", "json")) || [];
+  if (!Array.isArray(regs)) regs = [];
+  for (const r of regs) {
+    const cn = String((r && (r.CandidateNumber || r.candidatenumber)) || "").trim();
+    if (!cn) continue;
+    dir[cn] = { phone: normPhone9(r.Phone || r.phone), name: String(r.Name || r.name || "") };
+  }
+  return dir;
+}
+
+function personKeyFor(dir, cn) {
+  const e = dir[cn];
+  return e && e.phone ? "p:" + e.phone : "c:" + cn;
+}
+
+function cnsOfPerson(dir, person, cn) {
+  if (person.startsWith("c:")) return [cn];
+  const phone = person.slice(2);
+  return Object.keys(dir).filter((k) => dir[k].phone === phone);
+}
+
+function rowTime(r) {
+  const t = Date.parse(String((r && r.Timestamp) || ""));
+  return Number.isFinite(t) ? t : 0;
+}
+
+async function loadCatalog(db) {
+  const c = (await db.get("TestCatalog", "json")) || [];
+  return Array.isArray(c) ? c.filter((t) => t && /^[\w-]{1,80}$/.test(String(t.id || ""))) : [];
+}
+
+// The tests one person has seen: [{testId, at}], one entry per test, latest time.
+function seenTests(rows, assignments) {
+  const last = {};
+  const note = (id, at) => { if (id && (!(id in last) || at > last[id])) last[id] = at; };
+  for (const r of rows) note(String(r.TestID || "").trim(), rowTime(r));
+  for (const a of assignments) note(a.testId, Number(a.at) || 0);
+  return Object.keys(last).map((id) => ({ testId: id, at: last[id] })).sort((a, b) => a.at - b.at);
+}
+
+function pickTest(catalog, seen, window) {
+  const ids = catalog.map((t) => String(t.id));
+  const seenIds = new Set(seen.map((s) => s.testId));
+  const unseen = ids.filter((id) => !seenIds.has(id));
+  if (unseen.length > 0) {
+    const r = new Uint32Array(1);
+    crypto.getRandomValues(r);
+    return { testId: unseen[r[0] % unseen.length], repeat: false };
+  }
+  const recent = new Set(seen.slice(-window).map((s) => s.testId));
+  const order = seen.filter((s) => ids.includes(s.testId)); // oldest first
+  const allowed = order.find((s) => !recent.has(s.testId));
+  if (allowed) return { testId: allowed.testId, repeat: true };
+  return { testId: order.length ? order[0].testId : ids[0], repeat: true, windowTooLarge: true };
+}
+
+async function repeatWindow(db) {
+  try {
+    const settings = (await db.get("Settings", "json")) || {};
+    const n = Number(settings.test_repeat_window);
+    if (Number.isInteger(n) && n >= 1 && n <= 100) return n;
+  } catch (e) {}
+  return REPEAT_WINDOW;
+}
+
+async function handleTestAssign(env, body) {
+  const db = env.MOCK_DB;
+  const b = body || {};
+  const cn = String(b.candidateNumber || b.CandidateNumber || "").trim();
+  if (!isCandidateNumber(cn)) return jsonResp({ ok: false, error: "INVALID_CANDIDATE_NUMBER" }, 400);
+  const catalog = await loadCatalog(db);
+  if (catalog.length === 0) return jsonResp({ ok: false, error: "NO_TESTS_PUBLISHED" }, 503);
+  const titles = Object.fromEntries(catalog.map((t) => [String(t.id), String(t.title || t.id)]));
+
+  const dir = await candidateDirectory(db);
+  const person = personKeyFor(dir, cn);
+  const cns = new Set(cnsOfPerson(dir, person, cn));
+  const rows = (await allResultRows(db)).filter((r) => cns.has(String(r.CandidateNumber || "").trim()));
+  const all = (await db.get("TestAssignments", "json")) || {};
+  const mine = Array.isArray(all[person]) ? all[person] : [];
+
+  // A reload, or a second PC for the same number, gets the same test back until
+  // this number has a result for it.
+  const now = Date.now();
+  const open = mine.slice().reverse().find((a) =>
+    a.cn === cn && now - Number(a.at) < ASSIGNMENT_REUSE_MS && titles[a.testId] &&
+    !rows.some((r) => String(r.CandidateNumber).trim() === cn && String(r.TestID) === a.testId));
+  if (open) {
+    return jsonResp({ ok: true, testId: open.testId, title: titles[open.testId], reused: true, known: !!dir[cn] }, 200);
+  }
+
+  const window = await repeatWindow(db);
+  const seen = seenTests(rows, mine);
+  const pick = pickTest(catalog, seen, window);
+  mine.push({ testId: pick.testId, cn, at: now });
+  all[person] = mine.slice(-200);
+  await db.put("TestAssignments", JSON.stringify(all));
+  return jsonResp({
+    ok: true,
+    testId: pick.testId,
+    title: titles[pick.testId],
+    repeat: pick.repeat,
+    windowTooLarge: !!pick.windowTooLarge,
+    taken: seen.length,
+    bank: catalog.length,
+    known: !!dir[cn],
+  }, 200);
+}
+
+const SCORE_FIELDS = ["Listening", "Reading", "Writing", "Speaking", "Overall"];
+
+function scoreNum(v) {
+  const n = Number(String(v == null ? "" : v).replace(",", ".").replace(/^below\s+/i, ""));
+  return Number.isFinite(n) && n > 0 && n <= 9 ? n : null;
+}
+
+function historyStats(rows) {
+  const stats = { tests: rows.length };
+  for (const f of SCORE_FIELDS) {
+    const vals = rows.map((r) => scoreNum(r[f])).filter((n) => n !== null);
+    stats[f] = vals.length
+      ? { average: Math.round((vals.reduce((a, b) => a + b, 0) / vals.length) * 100) / 100, best: Math.max(...vals), latest: vals[vals.length - 1], count: vals.length }
+      : null;
+  }
+  return stats;
+}
+
+function publicRow(r, titles) {
+  const out = {
+    candidateNumber: String(r.CandidateNumber || ""),
+    testId: String(r.TestID || ""),
+    test: titles[String(r.TestID || "")] || (r.TestID ? String(r.TestID) : "Earlier test"),
+    date: String(r.Timestamp || ""),
+  };
+  for (const f of SCORE_FIELDS) out[f.toLowerCase()] = r[f] === undefined || r[f] === null || r[f] === "" ? "-" : String(r[f]);
+  return out;
+}
+
+async function handleCandidateHistory(env, qs) {
+  const db = env.MOCK_DB;
+  const cn = String((qs && qs.cn) || "").trim();
+  const phone = normPhone9(qs && (qs.phone || qs.Phone));
+  if (!isCandidateNumber(cn) || phone.length !== 9) {
+    return jsonResp({ ok: false, error: "candidate number and phone required" }, 400);
+  }
+  const dir = await candidateDirectory(db);
+  if (!dir[cn] || dir[cn].phone !== phone) return jsonResp({ ok: false, error: "NOT_FOUND" }, 404);
+  const cns = new Set(cnsOfPerson(dir, "p:" + phone, cn));
+  const catalog = await loadCatalog(db);
+  const titles = Object.fromEntries(catalog.map((t) => [String(t.id), String(t.title || t.id)]));
+  const rows = (await allResultRows(db))
+    .filter((r) => cns.has(String(r.CandidateNumber || "").trim()))
+    .sort((a, b) => rowTime(a) - rowTime(b));
+  const taken = new Set(rows.map((r) => String(r.TestID || "")).filter((id) => titles[id]));
+  return jsonResp({
+    ok: true,
+    name: dir[cn].name,
+    results: rows.map((r) => publicRow(r, titles)),
+    stats: historyStats(rows),
+    testsLeft: catalog.filter((t) => !taken.has(String(t.id))).length,
+  }, 200);
+}
+
+// Admin: every person, their numbers, tests taken (with scores), tests handed out
+// but not yet submitted, and how many tests of the bank they have not seen.
+async function candidatesOverview(env) {
+  const db = env.MOCK_DB;
+  const dir = await candidateDirectory(db);
+  const catalog = await loadCatalog(db);
+  const titles = Object.fromEntries(catalog.map((t) => [String(t.id), String(t.title || t.id)]));
+  const rows = await allResultRows(db);
+  const assigns = (await db.get("TestAssignments", "json")) || {};
+  const people = {};
+  const personOf = (cn) => personKeyFor(dir, cn);
+  const ensure = (key, cn) => {
+    if (!people[key]) people[key] = { phone: key.startsWith("p:") ? key.slice(2) : "", name: "", numbers: [], results: [], pending: [] };
+    const p = people[key];
+    if (cn && !p.numbers.includes(cn)) p.numbers.push(cn);
+    if (!p.name && dir[cn] && dir[cn].name) p.name = dir[cn].name;
+    return p;
+  };
+  for (const r of rows) {
+    const cn = String(r.CandidateNumber || "").trim();
+    if (!cn) continue;
+    const p = ensure(personOf(cn), cn);
+    if (!p.name && r.Name) p.name = String(r.Name);
+    p.results.push(publicRow(r, titles));
+  }
+  for (const key in assigns) {
+    for (const a of assigns[key] || []) {
+      const p = ensure(key, a.cn);
+      const done = p.results.some((r) => r.candidateNumber === a.cn && r.testId === a.testId);
+      if (!done) p.pending.push({ candidateNumber: a.cn, testId: a.testId, test: titles[a.testId] || a.testId, assignedAt: new Date(Number(a.at)).toISOString() });
+    }
+  }
+  const list = Object.values(people).map((p) => {
+    p.results.sort((a, b) => (Date.parse(a.date) || 0) - (Date.parse(b.date) || 0));
+    const seen = new Set(p.results.map((r) => r.testId).concat(p.pending.map((a) => a.testId)));
+    p.testsLeft = catalog.filter((t) => !seen.has(String(t.id))).length;
+    p.stats = historyStats(p.results.map((r) => ({ Listening: r.listening, Reading: r.reading, Writing: r.writing, Speaking: r.speaking, Overall: r.overall })));
+    return p;
+  }).sort((a, b) => String(a.name).localeCompare(String(b.name)));
+  const perTest = catalog.map((t) => ({
+    id: String(t.id),
+    title: String(t.title || t.id),
+    taken: list.filter((p) => p.results.some((r) => r.testId === String(t.id))).length,
+  }));
+  return { ok: true, people: list, tests: perTest, window: await repeatWindow(db) };
+}
+
 async function handleResultSubmit(env, body, ctx) {
   const db = env.MOCK_DB;
   const b = body && body.data && typeof body.data === "object" ? body.data : (body || {});
@@ -517,6 +802,7 @@ async function handleResultSubmit(env, body, ctx) {
   if (idx >= 0) resultsList[idx] = Object.assign({}, resultsList[idx], record);
   else resultsList.push(record);
   await db.put("Results", JSON.stringify(resultsList));
+  await recordHistory(db, [idx >= 0 ? resultsList[idx] : record]);
 
   // Update-or-insert one row in the Results sheet; Writing/Speaking/Overall that
   // teachers typed are never touched.
@@ -1011,6 +1297,8 @@ async function handleKV(request, env, subPath, qsParams, parsedBody, ctx) {
             if (Array.isArray(freshData) && freshData.length > 0) {
               resultsList = freshData;
               await db.put("Results", JSON.stringify(resultsList));
+              // Teacher-typed Writing/Speaking/Overall reach the history too.
+              await recordHistory(db, freshData);
             }
           }
         } catch (gasErr) {
@@ -2812,6 +3100,10 @@ async function handleAdminRoute(request, env, url, subPath, qsParams, ctx) {
   }
 
   // GET /api/admin/bot-stats
+  if (subPath === "/admin/candidates" && method === "GET") {
+    return jsonResp(await candidatesOverview(env), 200);
+  }
+
   if (subPath === "/admin/bot-stats" && method === "GET") {
     return jsonResp(await computeBotStats(db), 200);
   }
