@@ -198,7 +198,7 @@
       all.map(function (x, k) { return "<i" + (k <= all.indexOf(screen) ? ' class="on"' : "") + "></i>"; }).join("") + "</div>";
   }
 
-  // The seat someone already holds stays selectable while they change it.
+  // While someone changes their seat, the one they hold is marked as theirs, not counted as free.
   function held() { return draft.cn ? S.mine.filter(function (t) { return t.cn === draft.cn; })[0] : null; }
 
   function time() {
@@ -207,11 +207,11 @@
       '<p class="sub">' + esc(own ? own.name + ", now " + own.session + (own.speak ? " with speaking at " + own.speak : "") : (S.weekday ? S.weekday + ", " : "") + S.testDate) + "</p>" +
       '<div class="pick" role="radiogroup" aria-label="Session">';
     S.sessions.forEach(function (s) {
-      var left = s.left + (own && own.session === s.label ? 1 : 0);
-      html += '<button class="sess" role="radio" aria-checked="' + (draft.sessionId === s.id) + '" data-do="session" data-id="' + esc(s.id) + '"' + (left ? "" : " disabled") + ">" +
-        "<strong>" + esc(s.label) + "\u2013" + esc(s.end) + '</strong><span class="left num' + (left && left <= 3 ? " few" : "") + '">' + (left ? left + (left === 1 ? " seat left" : " seats left") : "Full") + "</span>" +
+      var left = s.left, yours = !!own && own.session === s.label;
+      html += '<button class="sess' + (yours ? " yours" : "") + '" role="radio" aria-checked="' + (draft.sessionId === s.id) + '" data-do="session" data-id="' + esc(s.id) + '"' + (left || yours ? "" : " disabled") + ">" +
+        "<strong>" + esc(s.label) + "\u2013" + esc(s.end) + '</strong><span class="left num' + (!yours && left && left <= 3 ? " few" : "") + '">' + (yours ? "Your session, " + (left ? left + " left" : "now full") : left ? left + (left === 1 ? " seat left" : " seats left") : "Full") + "</span>" +
         "<span class=\"what\">" + (s.speaking ? "Listening, Reading, Writing, Speaking" : "Listening, Reading, Writing") + "</span>" +
-        '<div class="seatbar" aria-hidden="true"><i style="width:' + Math.round((s.seats - Math.min(left, s.seats)) / s.seats * 100) + '%"></i></div></button>';
+        '<div class="seatbar" aria-hidden="true"><i style="width:' + Math.round((s.seats - left) / s.seats * 100) + '%"></i></div></button>';
     });
     html += "</div>";
     var s = sessionBy("id", draft.sessionId);
@@ -219,8 +219,8 @@
       var part = function (title, list) {
         if (!list.length) return "";
         return "<h2>" + title + '</h2><div class="slots" role="radiogroup" aria-label="' + title + '">' + list.map(function (x) {
-          var left = x.left + (own && own.speak === x.t ? 1 : 0);
-          return '<button role="radio" aria-checked="' + (draft.speak === x.t) + '" data-do="slot" data-id="' + x.t + '"' + (left ? "" : ' disabled aria-label="' + x.t + ', taken"') + ">" + x.t + "<small>" + (left ? left + " left" : "taken") + "</small></button>";
+          var left = x.left, yours = !!own && own.speak === x.t;
+          return '<button role="radio" aria-checked="' + (draft.speak === x.t) + '" data-do="slot" data-id="' + x.t + '"' + (yours ? ' class="yours"' : left ? "" : ' disabled aria-label="' + x.t + ', taken"') + ">" + x.t + "<small>" + (yours ? "your time" : left ? left + " left" : "taken") + "</small></button>";
         }).join("") + "</div>";
       };
       html += '<div id="speaking">' + part("Speaking before the main test", s.slots.filter(function (x) { return min(x.t) < min(s.label); })) +
@@ -230,7 +230,7 @@
     app.innerHTML = html;
     var done = s && (!s.speaking || draft.speak);
     var same = own && s && own.session === s.label && own.speak === (s.speaking ? draft.speak : "");
-    action(!s ? "Choose a session" : !done ? "Choose a speaking time" : own ? "Save the new time" : "Continue", own ? "save" : "to-details", !done || same);
+    action(!s ? "Choose a session" : !done ? "Choose a speaking time" : same ? "This is your time now" : own ? "Save the new time" : "Continue", own ? "save" : "to-details", !done || same);
   }
 
   function details() {
@@ -295,8 +295,10 @@
   }
 
   // ---- actions -----------------------------------------------------------
+  var turn = 0; // an answer asked for before a change must not bring the old state back
   function work(promise) {
     busy = true;
+    turn++;
     var b = bar.querySelector(".main");
     if (b) b.classList.add("busy");
     return promise.then(function (r) {
@@ -312,7 +314,8 @@
     work(api("register", body)).then(function (r) {
       if (r.ok) {
         buzz("success");
-        toast(change ? "The new time is saved" : "Your seat is booked");
+        var t = S.mine.filter(function (x) { return x.cn === r.cn; })[0];
+        toast(!change ? "Your seat is booked" : "Saved: " + (t ? t.session + (t.speak ? ", speaking at " + t.speak : "") : "the new time"));
         draft.cn = "";
         return go("home");
       }
@@ -475,8 +478,9 @@
   // Other people book too: the seats on screen follow while the page is open.
   function follow() {
     if (!S || busy || document.hidden || (screen !== "home" && screen !== "time")) return;
+    var mine = turn;
     api("state").then(function (r) {
-      if (!r.ok || busy || JSON.stringify(r) === JSON.stringify(S)) return;
+      if (!r.ok || busy || mine !== turn || JSON.stringify(r) === JSON.stringify(S)) return;
       S = r;
       if (screen !== "home" && screen !== "time") return;
       var s = sessionBy("id", draft.sessionId), x = s && s.slots.filter(function (t) { return t.t === draft.speak; })[0], own = held();
