@@ -310,7 +310,8 @@ async function adminResultAct(cn, action) {
 
 function renderResultsTabHTML(tabs) {
   var html = '<div class="admin-panel" style="max-width:none"><div class="admin-title">Results</div>' + tabs +
-    '<p class="ro-note">Candidates see scores only in a chat that has confirmed the registered phone number. For someone who changed their number, copy a results link and send it to them yourself.</p>' +
+    '<p style="margin:4px 0 16px"><a class="ro-btn strong" style="display:inline-flex;align-items:center;text-decoration:none" href="/results">Open the results page</a></p>' +
+    '<p class="ro-note">Candidates see scores on the results page with their number and phone, or in a chat that has confirmed the registered phone number. For someone who changed their number, copy a results link and send it to them yourself.</p>' +
     '<div class="ro-tools"><button class="ro-btn strong" onclick="adminSendResults(false)"' + (adminResultsLoading ? " disabled" : "") + ">Send new results</button>" +
     '<button class="ro-btn" onclick="adminSendResults(true)"' + (adminResultsLoading ? " disabled" : "") + ">Send all again</button>" +
     '<button class="ro-btn" onclick="adminLoadResults()"' + (adminResultsLoading ? " disabled" : "") + ">Refresh</button>" +

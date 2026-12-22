@@ -130,3 +130,11 @@ Registrations, results, test history, assignments and Telegram links are kept in
 the Durable Object `Roster`. It copies itself into KV about 5 seconds after a
 change. KV is only a backup now: **an edit made directly in KV is overwritten.**
 Use the admin console. The first request after the update fills the object from KV.
+
+## The results page (`/results`)
+
+`public/results.html`, `results.css`, `results.js`. It updates by itself every few seconds.
+
+- **A candidate** enters the candidate number and the phone they registered with: the same proof the bot asks for. After 8 wrong tries for a number the page waits 15 minutes.
+- **The test computer** opens it with the secret id of the test just finished. That shows this one test only.
+- **Staff** signed in on the admin page (same tab) see everybody, live. "Get teacher's marks" brings Writing, Speaking and Overall over from the Google Sheet.

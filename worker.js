@@ -9,7 +9,7 @@ const APP_SCRIPT_URL="https://script.google.com/macros/s/AKfycbxRzENke9rtXj2GPdZ
 const GAS_ROUTE_CLEAR = "/" + "clear";
 
 const ALLOWED_PATH =
-  /^(\/?|\/search|\/change-speaking-slot|\/telegram-status|\/results\/submit|\/tests\/key|\/tests\/assign|\/tg\/[a-z]+|\/Slot\/[^/?]+|\/Phone\/[^/?]+|\/Key\/[^/?]+|\/admin\/.+)(\?.*)?$/;
+  /^(\/?|\/search|\/change-speaking-slot|\/telegram-status|\/results\/submit|\/results\/view|\/tests\/key|\/tests\/assign|\/tg\/[a-z]+|\/Slot\/[^/?]+|\/Phone\/[^/?]+|\/Key\/[^/?]+|\/admin\/.+)(\?.*)?$/;
 
 // The admin password hash lives in a Worker secret (ADMIN_PASSWORD_HASH), never
 // in source: the old hard-coded hash was readable from the live site, and the
@@ -158,6 +158,7 @@ const STRONG_KEYS = {
   Registrations: ["CandidateNumber"], Results: ["CandidateNumber", "TestID"],
   TestHistory: null, TestAssignments: null, LiveResults: null, TelegramUsers: null, CandidateLedger: null,
 };
+const GATE_MS = 15 * 60 * 1000, GATE_ONE = 8, GATE_ALL = 400;
 const PART = 400000; // characters; one stored value may hold 2 MB
 
 function rowsById(key, raw) {
@@ -234,7 +235,8 @@ export class Roster {
   fetch(request) {
     return this.state.blockConcurrencyWhile(async () => {
       try {
-        const { op, key, value, seen, wrote = [] } = await request.json();
+        const { op, key, value, seen, wrote = [], miss } = await request.json();
+        if (op === "gate") return new Response(JSON.stringify({ value: await this.gate(key, !!miss) }));
         if (!(key in STRONG_KEYS)) return new Response("{}", { status: 400 });
         let now = await this.read(key);
         if (op !== "get") {
@@ -252,6 +254,15 @@ export class Roster {
         return new Response(JSON.stringify({ error: String(e) }), { status: 500 });
       }
     });
+  }
+  // Wrong guesses on the results page, per candidate number and in all. true = wait.
+  async gate(key, miss) {
+    const now = Date.now(), all = (await this.state.storage.get("gate")) || {};
+    for (const k in all) { all[k] = all[k].filter((t) => now - t < GATE_MS); if (!all[k].length) delete all[k]; }
+    const n = (all[key] || []).length, total = Object.values(all).reduce((a, l) => a + l.length, 0);
+    if (n >= GATE_ONE || total >= GATE_ALL) return true;
+    if (miss) { (all[key] = all[key] || []).push(now); await this.state.storage.put("gate", all); }
+    return false;
   }
   // The KV copy, a few seconds later (KV takes one write a second per key).
   async alarm() {
@@ -502,6 +513,11 @@ async function handleApi(request, env, url, ctx) {
     return handleResultSubmit(env, parsedBody, ctx);
   }
 
+  // POST /results/view — one candidate's own results, for the page at /results.
+  if (subPath === "/results/view" && request.method === "POST") {
+    return handleResultView(env, parsedBody);
+  }
+
   // POST /tests/key — answer key for one module of a platform test, handed to the
   // test page only when the student submits (the page itself never contains it).
   // Keys live in KV under "testkey:<testId>" and are uploaded by the teacher with
@@ -657,7 +673,7 @@ async function recordHistory(db, rows) {
     const key = cn + "|" + testId;
     const prev = hist[key] || {};
     const next = Object.assign({}, prev);
-    for (const f of ["Name", "Listening", "Reading", "Writing", "Speaking", "Overall", "Timestamp", "AttemptID"]) {
+    for (const f of ["Name", "Listening", "Reading", "Writing", "Speaking", "Overall", "Timestamp", "AttemptID", "At", "ListeningRaw", "ReadingRaw"]) {
       const v = r[f];
       if (v !== undefined && v !== null && String(v).trim() !== "") next[f] = String(v).slice(0, 120);
     }
@@ -713,7 +729,12 @@ function cnsOfPerson(dir, person, cn) {
 }
 
 function rowTime(r) {
-  const t = Date.parse(String((r && r.Timestamp) || ""));
+  const s = String((r && r.Timestamp) || ""), at = Date.parse(String((r && r.At) || ""));
+  if (Number.isFinite(at)) return at;
+  // A Windows PC set to Russian or Uzbek writes 22.12.2026, 23:47:10. No zone means
+  // the clock of that PC, which is Tashkent time.
+  const d = /^(\d{1,2})\.(\d{1,2})\.(\d{4}),?\s+(\d{1,2}):(\d{2})/.exec(s);
+  const t = d ? Date.UTC(+d[3], d[2] - 1, +d[1], +d[4], +d[5]) - UZT_OFFSET_MS : /Z$|GMT|UTC|[+-]\d{2}:?\d{2}$/.test(s) ? Date.parse(s) : Date.parse(s + " UTC") - UZT_OFFSET_MS;
   return Number.isFinite(t) ? t : 0;
 }
 
@@ -900,6 +921,64 @@ async function withLiveResults(db, rows) {
   return out;
 }
 
+// Every result known, with what has just come in on top, and who is taking a test now.
+// The page at /results shows these: all of them to the staff, their own to a candidate.
+const TAKING_MS = 5 * 3600 * 1000;
+async function resultEntries(db) {
+  const titles = Object.fromEntries((await loadCatalog(db)).map((t) => [String(t.id), String(t.title || t.id)]));
+  const live = (await db.get("LiveResults", "json")) || {}, out = {};
+  const band = (v) => { const s = formatCommaScore(v); return /^\d/.test(s) ? s : "-"; };
+  const raw = (v, b) => (b === "-" ? null : rawScore(v));
+  const add = (cn, testId, r, stages) => {
+    const e = { cn, testId, test: titles[testId] || testId || "Earlier test", name: String(r.Name || ""), at: Math.max(rowTime(r), liveTime({ stages })), attempt: String(r.AttemptID || ""), stages: stages || null };
+    for (const f of SCORE_FIELDS) e[f.toLowerCase()] = band(r[f]);
+    e.listeningRaw = raw(r.ListeningRaw, e.listening); e.readingRaw = raw(r.ReadingRaw, e.reading);
+    e.state = stages && !stages.done && Date.now() - e.at < TAKING_MS ? "taking" : "in";
+    out[cn + "|" + testId] = e;
+  };
+  for (const r of await allResultRows(db)) {
+    const cn = String(r.CandidateNumber || "").trim(), testId = String(r.TestID || "").trim();
+    const l = live[cn + "|" + testId], fresh = l && (l.AttemptID === String(r.AttemptID || "") || liveTime(l) >= rowTime(r));
+    const row = Object.assign({}, r);
+    if (fresh) for (const f of ["Listening", "Reading", "ListeningRaw", "ReadingRaw", "AttemptID"]) if (l[f] !== undefined && l[f] !== null && l[f] !== "-" && l[f] !== "") row[f] = l[f];
+    if (cn) add(cn, testId, row, fresh ? l.stages : null);
+  }
+  const assigns = (await db.get("TestAssignments", "json")) || {};
+  for (const p in assigns) for (const a of Array.isArray(assigns[p]) ? assigns[p] : []) {
+    const k = a.cn + "|" + a.testId, at = Number(a.at) || 0;
+    if (a.done || Date.now() - at > TAKING_MS || (out[k] && (out[k].state === "taking" || out[k].at > at))) continue;
+    add(String(a.cn), String(a.testId), { At: new Date(at).toISOString() }, null);
+    out[k].state = "taking"; out[k].stages = {};
+  }
+  return Object.values(out).sort((a, b) => b.at - a.at);
+}
+
+const forPage = (e) => { const o = Object.assign({}, e, { at: e.at ? new Date(e.at).toISOString() : "" }); delete o.attempt; return o; };
+
+// Two ways in, both of them proof: the candidate number with the phone number it was
+// registered with (what the bot asks for too), or the secret id of one finished test,
+// which only the computer it was taken on knows and which opens that test alone.
+async function handleResultView(env, body) {
+  const db = env.MOCK_DB, b = body || {}, dir = await candidateDirectory(db);
+  const attempt = String(b.attempt || "").trim();
+  const nameOf = (e) => (dir[e.cn] && dir[e.cn].name) || e.name || "";
+  if (attempt) {
+    if (!/^[\w-]{16,64}$/.test(attempt)) return jsonResp({ ok: false, error: "NOT_FOUND" }, 404);
+    const e = (await resultEntries(db)).find((x) => x.attempt === attempt);
+    if (!e) return jsonResp({ ok: false, error: "NOT_FOUND" }, 404);
+    return jsonResp({ ok: true, name: nameOf(e), cn: e.cn, results: [forPage(e)] }, 200);
+  }
+  const cn = String(b.cn || "").trim(), phone = normPhone9(b.phone);
+  if (!isCandidateNumber(cn) || !/^\d{9}$/.test(phone)) return jsonResp({ ok: false, error: "BAD_REQUEST" }, 400);
+  const right = !!dir[cn] && dir[cn].phone === phone;
+  if (await askRoster(env, { op: "gate", key: cn, miss: !right })) return jsonResp({ ok: false, error: "TOO_MANY" }, 429);
+  if (!right) return jsonResp({ ok: false, error: "NO_MATCH" }, 404);
+  // Earlier numbers of the same person; somebody else on a shared phone keeps their own.
+  const same = (x) => dir[x] && dir[x].phone === phone && dir[x].name.trim().toLowerCase() === dir[cn].name.trim().toLowerCase();
+  const list = (await resultEntries(db)).filter((e) => e.cn === cn || same(e.cn));
+  return jsonResp({ ok: true, name: dir[cn].name, cn, results: list.slice(0, 40).map(forPage) }, 200);
+}
+
 function rawScore(v) {
   const n = Number(v);
   return v !== undefined && v !== null && v !== "" && Number.isInteger(n) && n >= 0 && n <= 40 ? n : null;
@@ -980,7 +1059,8 @@ async function handleResultSubmit(env, body, ctx) {
   if (idx >= 0) resultsList[idx] = Object.assign({}, resultsList[idx], record);
   else resultsList.push(record);
   await db.put("Results", JSON.stringify(resultsList));
-  await recordHistory(db, [idx >= 0 ? resultsList[idx] : record]);
+  const got = liveAll[liveKey];
+  await recordHistory(db, [Object.assign({}, idx >= 0 ? resultsList[idx] : record, { At: new Date().toISOString(), ListeningRaw: got.ListeningRaw, ReadingRaw: got.ReadingRaw })]);
 
   // Update-or-insert one row in the Results sheet; Writing/Speaking/Overall that
   // teachers typed are never touched.
@@ -3399,6 +3479,10 @@ async function handleAdminRoute(request, env, url, subPath, qsParams, ctx) {
     const live = Object.values((await db.get("LiveResults", "json")) || {}).sort((a, b) => liveTime(b) - liveTime(a)).slice(0, 80)
       .map((e) => Object.assign({}, e, { test: titles[e.TestID] || e.TestID, at: new Date(liveTime(e)).toISOString() }));
     return jsonResp({ ok: true, live }, 200);
+  }
+  if (subPath === "/admin/results" && method === "GET") {
+    const dir = await candidateDirectory(db);
+    return jsonResp({ ok: true, results: (await resultEntries(db)).slice(0, 2000).map((e) => Object.assign(forPage(e), { name: (dir[e.cn] && dir[e.cn].name) || e.name || "", known: !!dir[e.cn] })) }, 200);
   }
   if (subPath === "/admin/roster" && method === "GET") return jsonResp(await adminRoster(env), 200);
   if (subPath === "/admin/candidate" && method === "POST") return adminCandidateAction(env, body);

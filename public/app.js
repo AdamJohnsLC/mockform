@@ -5191,7 +5191,7 @@ initTheme();
 loadSeats();
 
 // ============================================================
-// RESULTS (#/history) — shown in the Telegram bot, which knows whose phone
+// RESULTS (#/history) — an old address. The page is /results; the bot knows whose phone
 // number it is talking to. A number and phone typed here could be anybody's.
 // ============================================================
 function historyScoreCell(v) {
@@ -5223,8 +5223,9 @@ function historyTableHTML(rows, showNumber) {
 function renderHistory() {
   return '<div class="admin-panel" style="max-width:560px;margin:0 auto">' +
     '<div class="admin-title">My results</div>' +
-    '<p style="color:var(--muted);font-size:15px;margin:6px 0 18px">Your scores and result documents are in our Telegram bot. Confirm your phone number there once, and nobody else can open them.</p>' +
-    '<a class="btn-primary" style="display:block;text-align:center;text-decoration:none" href="https://t.me/ajmockbot?start=results" target="_blank" rel="noopener">Open my results in Telegram</a>' +
+    '<p style="color:var(--muted);font-size:15px;margin:6px 0 18px">See your bands with your candidate number and phone. The result document is in our Telegram bot.</p>' +
+    '<a class="btn-primary" style="display:block;text-align:center;text-decoration:none" href="/results">Open the results page</a>' +
+    '<p style="margin-top:14px;text-align:center"><a href="https://t.me/ajmockbot?start=results" target="_blank" rel="noopener">Open Telegram instead</a></p>' +
     '<div style="margin-top:18px"><a href="#step1" onclick="step=homeStep();render();return false">← Back to registration</a></div></div>';
 }
 
