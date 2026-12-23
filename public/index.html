@@ -10,8 +10,8 @@
   <script>
     // Links from before this page existed led here for registration and for the staff.
     if (/^#(\/admin|\/history|step\d)/.test(location.hash)) location.replace("/register" + location.hash);
-    // Whoever has an account goes to their own page; this one is for newcomers.
-    else try { if (localStorage.getItem("mf-in")) location.replace("/me"); } catch (e) {}
+    // Whoever has an account goes to "My test"; this page is for newcomers.
+    else try { if (localStorage.getItem("mf-in")) location.replace("/register"); } catch (e) {}
     // Phones and small tablets get a short page of its own kind (see "phone" in home.css and home.js).
     document.documentElement.className = matchMedia("(max-width: 900px), (max-height: 500px)").matches ? "js phone" : "js";
   </script>
@@ -24,7 +24,7 @@
   <a class="skip" href="#book">Skip to the next test</a>
   <header class="bar">
     <a class="mark" href="/">Mock Test</a>
-    <nav><a href="/me" data-signin="/me" id="mine">Sign in</a><a class="solid" href="/register">Register</a></nav>
+    <nav><a href="/register" data-signin="/register" id="mine">Sign in</a><a class="solid" href="/register" data-signin="/register">Register</a></nav>
   </header>
 
   <main>
@@ -32,7 +32,7 @@
       <div class="hold"><div class="open">
         <h1>Sit the whole IELTS before the day it counts</h1>
         <p>A full mock test on a computer, with a real Speaking examiner. Then see exactly which questions cost you the band.</p>
-        <p class="acts"><a class="btn" href="/register">Register for the next test</a><a class="btn line" href="/me" data-signin="/me">Create your account</a></p>
+        <p class="acts"><a class="btn" href="/register" data-signin="/register">Register with Telegram</a></p>
         <p class="when" data-when hidden></p>
       </div><p class="down" aria-hidden="true">Scroll<i></i></p></div>
     </section>
@@ -117,8 +117,7 @@
       <div class="hold"><div class="copy">
         <h2>Then see what went wrong</h2>
         <p>Your Listening and Reading bands are ready when you finish. Your own page keeps every question of every test, sorted by type, with the hardest first.</p>
-        <p class="acts"><a class="btn" href="/me" data-signin="/me">Create your account</a></p>
-      </div>
+              </div>
       <div class="demo sheetdemo" aria-hidden="true"><div class="sample"><p class="tag">An example, not a real candidate</p>
         <div class="row" data-row=".04" data-m="nynenynynn"><b>30%</b><span>Matching headings<small>Reading</small></span></div>
         <div class="row" data-row=".2" data-m="ynyynnyeyn"><b>50%</b><span>Map and plan<small>Listening</small></span></div>
@@ -138,16 +137,16 @@
     <section class="place last" id="book" data-tone="dark">
       <div class="hold"><div class="copy wide">
         <h2 id="book-h">Take a seat</h2>
-        <p id="book-p">Choose a session and a speaking time. Our Telegram bot confirms the seat, reminds you the evening before, and brings your results.</p>
+        <p id="book-p">Continue with Telegram, then choose a session and a speaking time. The bot reminds you the evening before and brings your results.</p>
         <div class="sessions" id="sessions"></div>
-        <p class="acts"><a class="btn" href="/register">Choose your seat</a><a class="btn line" data-telegram href="https://t.me/ajmockbot?start=register" target="_blank" rel="noopener">Register in Telegram</a></p>
+        <p class="acts"><a class="btn" href="/register" data-signin="/register">Register with Telegram</a></p>
         <p class="foot"><a href="https://maps.app.goo.gl/TTibuZHDg4HzDf4E8" target="_blank" rel="noopener">24th School Branch, open the map</a><a href="/results">Find a result</a><a href="/register#/admin">Staff</a></p>
       </div></div>
     </section>
   </main>
 
   <nav class="rail" id="rail" aria-label="Parts of this page"></nav>
-  <div class="dock" id="dock" hidden><span id="dock-when">The next mock test</span><a class="btn" href="/register">Register</a></div>
+  <div class="dock" id="dock" hidden><span id="dock-when">The next mock test</span><a class="btn" href="/register" data-signin="/register">Register</a></div>
   <script src="/account.js"></script>
   <script src="/world.js"></script>
   <script src="/home.js"></script>

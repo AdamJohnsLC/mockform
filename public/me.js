@@ -1,8 +1,9 @@
 // One person's own page, three quiet places: Results (each test, press Listening or Reading for
-// its stats), Progress (all tests together, one graph at a time) and Account.
+// its stats), Progress (all tests together, one graph at a time) and Account. The seat for the
+// next test is "My test" (/register).
 (function () {
   "use strict";
-  var page = document.getElementById("page"), tabs = document.getElementById("tabs"), esc = Breakdown.esc, band = Breakdown.band, NAME = { listening: "Listening", reading: "Reading", writing: "Writing", speaking: "Speaking", overall: "Overall" }, ALL = ["listening", "reading", "writing", "speaking", "overall"];
+  var page = document.getElementById("page"), esc = Breakdown.esc, band = Breakdown.band, NAME = { listening: "Listening", reading: "Reading", writing: "Writing", speaking: "Speaking", overall: "Overall" }, ALL = ["listening", "reading", "writing", "speaking", "overall"];
   var data = null, who = "", skill = "listening", open = "", every = false, places = {}, here = location.hash;
   if ("scrollRestoration" in history) history.scrollRestoration = "manual";
   function day(at, short) { var d = new Date(at); return isNaN(d) || !at ? "" : d.toLocaleDateString("en-GB", short ? { day: "numeric", month: "short" } : { day: "numeric", month: "long", year: "numeric" }); }
@@ -13,15 +14,15 @@
   // ---------- Results ----------
   function results() {
     var t = data.test, seat = data.seats[0], list = tests(), date = esc((t.weekday ? t.weekday + ", " : "") + t.date);
-    var next = seat ? '<p class="next"><span>Your next test is on <b>' + date + "</b> at <b>" + esc(seat.session) + "</b>" + (seat.speak ? ", speaking at <b>" + esc(seat.speak) + "</b>" : "") + '.</span><a href="/register">See your seat</a></p>'
-      : !t.closed && t.date ? '<p class="next"><span>The next test is on <b>' + date + '</b>.</span><a href="/register">Book a seat</a></p>' : "";
-    return "<h1>Your results</h1>" + next + people() + (list.length ? '<ul class="tests">' + list.map(function (x) {
+    var book = seat ? "<p>Your test is on <b>" + date + "</b> at <b>" + esc(seat.session) + "</b>. The bands for Listening and Reading appear here as soon as you finish.</p>"
+      : "<p>The bands for Listening and Reading appear here as soon as you finish a test.</p>" + (!t.closed && t.date ? '<p><a class="go" href="/register">Register for ' + date + "</a></p>" : "");
+    return "<h1>Your results</h1>" + people() + (list.length ? '<ul class="tests">' + list.map(function (x) {
       return "<li><h2>" + esc(x.test) + "<small>" + esc(x.state === "taking" ? "Being taken now" : day(x.at)) + "</small></h2>" + ALL.map(function (s) {
         var in1 = "<span>" + NAME[s] + "</span><b>" + band(x[s]) + "</b>";
         return Breakdown.has(x, s) ? '<a class="cell" href="#' + [x.cn, x.testId, s].map(encodeURIComponent).join("/") + '" aria-label="' + NAME[s] + " " + band(x[s]) + ', see the stats">' + in1 + "<em>See stats</em></a>" : '<div class="cell">' + in1 + "</div>";
       }).join("") + "</li>";
     }).join("") + "</ul>" + (list.some(function (x) { return !x.marks && x.state !== "taking"; }) ? '<p class="quiet">Tests without “See stats” were taken before question stats existed. Only their bands were kept.</p>' : "")
-      : '<div class="empty"><h2>No results yet</h2><p>Your Listening and Reading bands appear here as soon as you finish a test.' + (data.phone ? "" : ' Took one before? <a data-telegram href="https://t.me/ajmockbot?start=results" target="_blank" rel="noopener">Confirm your phone number in the bot</a> to find it.') + "</p></div>");
+      : '<div class="empty"><h2>No results yet</h2>' + book + (data.phone ? "" : '<p class="quiet">Took a test before? <a data-telegram href="https://t.me/ajmockbot?start=results" target="_blank" rel="noopener">Confirm your phone number in the bot</a> to find it.</p>') + "</div>");
   }
 
   // ---------- Progress ----------
@@ -66,7 +67,7 @@
   function account() {
     var d = data;
     Account.ask("devices").then(function (r) { var e = document.getElementById("dev"); if (e && r.ok) e.innerHTML = r.devices.map(function (x) { return "<span>" + esc(x.device) + (x.here ? " <b>this one</b>" : ", last used " + esc(day(x.seen))) + "</span>"; }).join(""); });
-    return "<h1>Your account</h1><dl><div><dt>Telegram</dt><dd>" + esc(d.user.name) + (d.user.username ? " (@" + esc(d.user.username) + ")" : "") + "</dd></div><div><dt>Phone</dt><dd>" + (d.phone ? esc(d.phone) : 'Not confirmed. <a data-telegram href="https://t.me/ajmockbot?start=results" target="_blank" rel="noopener">Confirm it in the bot</a> to find tests you took earlier.') + '</dd></div><div><dt>Signed in on</dt><dd id="dev">…</dd></div></dl><p class="acts"><button type="button" id="out">Sign out</button><button type="button" id="outall">Sign out everywhere</button><button type="button" id="gone" class="bad">Delete my account</button></p>';
+    return "<h1>Your account</h1><dl><div><dt>Telegram</dt><dd>" + esc(d.user.name) + (d.user.username ? " (@" + esc(d.user.username) + ")" : "") + "</dd></div><div><dt>Phone</dt><dd>" + (d.phone ? esc(d.phone) : 'Not confirmed. <a data-telegram href="https://t.me/ajmockbot?start=results" target="_blank" rel="noopener">Confirm it in the bot</a> to find tests you took earlier.') + '</dd></div><div><dt>Signed in on</dt><dd id="dev">…</dd></div></dl><p class="acts"><button type="button" id="out">Sign out</button></p><details class="rare"><summary>More</summary><p class="acts"><button type="button" id="outall">Sign out on every device</button><button type="button" id="gone" class="bad">Delete my account</button></p></details>';
   }
 
   // ---------- moving between them; every place has its own address, so Back works ----------
@@ -77,8 +78,7 @@
     if (t && t.name && n.length > 1) who = t.name;
     page.className = still ? "" : "enter";
     page.innerHTML = t && Breakdown.has(t, m[2]) ? Breakdown.html(t, m[2], { back: "All results", sub: t.test + ", " + day(t.at) }) : tab === "progress" ? progress() : tab === "account" ? account() : results();
-    tabs.hidden = false;
-    Array.prototype.forEach.call(tabs.querySelectorAll("a"), function (a) { if (a.getAttribute("data-tab") === tab) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current"); });
+    Shell.at(tab);
     page.setAttribute("aria-busy", "false"); plot(still ? moving : "all");
   }
   window.addEventListener("hashchange", function () { var to = location.hash; draw(); scrollTo(0, places[to] || 0); here = to; page.focus({ preventScroll: true }); });
@@ -94,14 +94,17 @@
     if (b.id === "every") { every = !every; again("#every"); }
     if (b.hasAttribute("data-back")) location.hash = "";
     if (b.dataset.part) { var p = location.hash.split("/"); places[p[0] + "/" + p[1] + "/" + b.dataset.part] = 0; location.replace(p[0] + "/" + p[1] + "/" + b.dataset.part); }
-    if (b.id === "theme") { var n = document.documentElement.dataset.theme === "dark" ? "light" : "dark"; document.documentElement.dataset.theme = n; try { localStorage.setItem("theme", n); } catch (x) {} label(); }
+    if (b.id === "theme-toggle-btn") { var n = document.documentElement.dataset.theme === "dark" ? "light" : "dark"; document.documentElement.dataset.theme = n; try { localStorage.setItem("theme", n); } catch (x) {} label(); }
     if (b.id === "out" || b.id === "outall") Account.ask("out", { all: b.id === "outall" }).then(function () { location.href = "/"; });
     if (b.id === "gone") {
       if (!b.dataset.sure) { b.dataset.sure = 1; b.textContent = "Press again to delete it"; b.insertAdjacentHTML("afterend", '<span class="quiet" role="status">Your sign-in and your name are removed. Your results stay with the test centre.</span>'); return; }
       Account.ask("remove", {}).then(function () { location.href = "/"; });
     }
   });
-  function label() { document.getElementById("theme").textContent = document.documentElement.dataset.theme === "dark" ? "Light" : "Dark"; }
+  function label() {
+    document.getElementById("theme-toggle-btn").innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + (document.documentElement.dataset.theme === "dark"
+      ? '<circle cx="12" cy="12" r="5"/><path d="M12 1v2M12 21v2M4.2 4.2l1.4 1.4M18.4 18.4l1.4 1.4M1 12h2M21 12h2M4.2 19.8l1.4-1.4M18.4 5.6l1.4-1.4"/>' : '<path d="M21 12.8A9 9 0 1 1 11.2 3 7 7 0 0 0 21 12.8z"/>') + "</svg>";
+  }
   label();
 
   function load() {

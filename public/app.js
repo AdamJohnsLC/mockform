@@ -262,6 +262,7 @@ function restoreDraft() {
   form.name = typeof d.form.name === "string" ? d.form.name : "";
   form.phone = typeof d.form.phone === "string" ? d.form.phone : "";
   form.school = d.form.school || form.school;
+  fillFromAccount();
   if (d.newSlotChoice) newSlotChoice = d.newSlotChoice;
   step = d.step;
   if (step === 6 && !form.slot) step = 1;
@@ -554,11 +555,60 @@ function applySeatRows(rows) {
   });
 }
 
+// ---------- who is here ----------
+// person: the account's own answer (name, phone, seats, tests). knowsPerson: the server could say.
+var person = null, knowsPerson = false;
+var personAsked = !window.Account ? Promise.resolve() : Account.info.then(function (i) {
+  knowsPerson = i.ok === true;
+  if (i.user) return Account.ask("me").then(function (r) { if (r.ok) person = r; else knowsPerson = false; });
+}).catch(function () {});
+// Newcomers connect their Telegram first. Staff at the desk, and seats taken before accounts
+// existed, go on without it; so does everybody when the sign-in cannot be reached.
+function needsTelegram() {
+  return knowsPerson && !person && !adminAuthenticated && !getRegistration() && !isRegistrationClosed();
+}
+function phoneDashes(p) { return String(p || "").replace(/\D/g, "").slice(-9).replace(/^(\d\d)(\d{3})(\d\d)(\d\d)$/, "$1-$2-$3-$4"); }
+// The test time was changed, but a new speaking time was not chosen yet.
+function lacksSpeaking(reg) {
+  return !!reg && !reg.regular && !reg.speakTime && isMSSession(reg.slotId) && !isRegistrationClosed();
+}
+function seatToReg(s) {
+  var slot = SLOTS.find(function (x) { return x.label === s.session || sheetTime(x.label) === s.session; });
+  var reg = { name: s.name, phone: phoneDashes(s.phone), slotLabel: slot ? slot.label : s.session, school: s.school, candidateNumber: s.cn, linkToken: "", confirmed: s.confirmed };
+  if (slot) reg.slotId = slot.id;
+  if (registrationMode === "regular") reg.regular = true;
+  if (s.speak) { reg.speakTime = s.speak; reg.mainTime = reg.slotLabel; reg.examType = toMin(s.speak) < toMin(reg.slotLabel) ? "speaking" : "main"; }
+  return reg;
+}
+// The seat belongs to the person, not to the browser it was booked in.
+function adoptSeat() {
+  if (!person || !person.seats.length) return;
+  var kept = getRegistration();
+  if (!kept || isStaleRegistration(kept)) saveRegistration(seatToReg(person.seats[0]));
+}
+async function showSeat(cn) {
+  var now = await Account.ask("me"); // it may have been changed in the bot meanwhile
+  if (now.ok) person = now;
+  var s = person && person.seats.find(function (x) { return x.cn === cn; });
+  if (!s) return;
+  saveRegistration(seatToReg(s));
+  render();
+}
+// What the account knows already does not have to be typed again.
+function fillFromAccount() {
+  if (!person) return;
+  var last = person.tests.find(function (t) { return t.name; });
+  if (!form.name && last) form.name = last.name;
+  if (!form.phone) form.phone = phoneDashes(person.phone);
+}
+
 async function loadSeats() {
   // Load session config FIRST so VALID_SLOT_IDS is correct before filtering seat rows
-  await loadSessionConfig();
+  await Promise.all([loadSessionConfig(), personAsked]);
   await loadDeadline();
   normalizeDayConfig();
+  adoptSeat();
+  fillFromAccount();
 
   // Regular mode skips the entire Seats infrastructure — no pools, no caps.
   if (registrationMode === "regular") {
@@ -628,7 +678,9 @@ async function loadSeats() {
           var verifyRows = await verifyRes.json();
           if (!Array.isArray(verifyRows) || verifyRows.length === 0) {
             // Keep local registration active so code updates never wipe student registrations!
-            step = 3;
+            // Only when the account knows of no seat either was it cancelled somewhere else.
+            if (person && !person.seats.length && existing.confirmed === true) { clearRegistration(); existing = null; step = 1; }
+            else step = 3;
           } else {
             // Update local storage with the latest data from server to keep them in sync
             var serverReg = verifyRows.find(function (r) {
@@ -971,10 +1023,23 @@ function getDoorsOpenTime(label) {
 // registration, so the mandatory bot step is announced before the student
 // commits instead of surprising them on the next screen.
 function tgNextStepNote() {
+  if (person) return '<p class="next-step-note">Your seat is confirmed at once. We remind you in Telegram the evening before.</p>';
   return '<p class="next-step-note">This holds your seat. To keep it, press <strong>Start</strong> in our Telegram bot on the next screen.</p>';
 }
 
 // --- Render functions ---
+// The first screen for a newcomer: the test, and one button.
+function renderTelegramFirst() {
+  var rows = registrationMode === "regular" ? "" : SLOTS.map(function (s) {
+    var max = getMaxSeats(s.id), rem = seats[s.id] !== undefined ? Number(seats[s.id]) : max;
+    return "<li><b>" + esc(s.label) + " to " + toHHMM(toMin(s.label) + (Number(s.mainDuration) || MAIN_DURATION_DEFAULT)) + "</b><span>" + (rem > 0 ? rem + (rem === 1 ? " seat" : " seats") + " free" : "Full") + "</span></li>";
+  }).join("");
+  return '<section class="tg-first"><ol><li><b>Connect your Telegram</b><span>Press Start in our bot, then come back here.</span></li>' +
+    "<li><b>Choose your time</b><span>" + (registrationMode === "regular" ? "And write your name." : "For the test and for Speaking.") + "</span></li>" +
+    "<li><b>Your seat is confirmed</b><span>Reminders and results come to Telegram and to this site.</span></li></ol>" +
+    '<div class="actions"><button type="button" class="btn-primary" data-signin="/register">Continue with Telegram</button></div>' +
+    (rows ? '<h2>Sessions on this day</h2><ul class="tg-times">' + rows + "</ul>" : "") + "</section>";
+}
 function cycleNoticeDismissed() {
   try {
     return sessionStorage.getItem("cycleNoticeDismissed") === currentCycleId();
@@ -1124,18 +1189,17 @@ function sessionCard(s, selected, mine, action) {
   );
 }
 
-// Speaking times, before and after the test, with a dot for every free place.
+// Speaking times, before and after the test.
 function speakTimes(si, chosen, current, action) {
   var mainStart = toMin(si.label), before = "", after = "", open = false;
   buildSpeakingGrid(SLOTS, dayConfig).forEach(function (g) {
     if (g.blockedByMain.indexOf(si.id) !== -1) return; // it would overlap this candidate's test
     var rem = seats[g.poolId] !== undefined ? Number(seats[g.poolId]) : g.capacity, mine = g.label === current;
-    var off = mine || rem <= 0 || g.capacity <= 0, dots = "";
+    var off = mine || rem <= 0 || g.capacity <= 0;
     if (!off) open = true;
-    for (var i = 0; i < Math.min(g.capacity, 8); i++) dots += '<i class="' + (i < g.capacity - rem ? "taken" : "") + '"></i>';
     var cell = '<div class="speak-cell' + (off ? " disabled" : "") + (mine ? " mine" : rem <= 0 ? " full" : "") + (chosen === g.label ? " selected" : "") +
       '" data-key="' + g.label + '" data-speak="' + g.label + '"' + (off ? "" : " onclick=\"" + action + "('" + g.label + "')\"") + ' aria-label="' + g.label + ", " + (mine ? "your time" : off ? "full" : rem + " free") + '">' +
-      '<span class="speak-time">' + g.label + '</span><span class="seats" aria-hidden="true">' + (mine ? "Yours" : off ? "Full" : dots) + "</span></div>";
+      '<span class="speak-time">' + g.label + '</span><span class="seats" aria-hidden="true">' + (mine ? "Yours" : off ? "Full" : rem === 1 && g.capacity > 1 ? "1 left" : "") + "</span></div>";
     if (toMin(g.label) < mainStart) before += cell; else after += cell;
   });
   var group = function (title, cells) { return cells ? '<h2 class="speak-head">' + title + '</h2><div class="speak-grid">' + cells + "</div>" : ""; };
@@ -1381,6 +1445,12 @@ function claimWithAccount(reg) {
   claimed[reg.linkToken] = true;
   return Account.info.then(function (i) { return i.user ? Account.ask("claim", { token: reg.linkToken }) : null; }).catch(function () {});
 }
+// Signed in: the seat is confirmed before the ticket is shown, no second trip to the bot.
+async function confirmSignedIn(reg) {
+  if (!person) return;
+  var r = await claimWithAccount(reg);
+  if (r && r.ok) { reg.confirmed = true; saveRegistration(reg); }
+}
 // The button in the bot opened the site in another tab: this one follows at once.
 document.addEventListener("account-in", function () { if (tgStatusTimer && tgStatusNow) tgStatusNow(); });
 
@@ -1463,8 +1533,12 @@ function renderManage() {
   var cnText = String(reg.candidateNumber || reg.CandidateNumber || reg.candidatenumber || "");
   var held = pending && reg.heldUntil > Date.now() ? new Date(reg.heldUntil).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" }) : "";
   var row = function (label, value) { return value ? "<div><dt>" + label + "</dt><dd>" + value + "</dd></div>" : ""; };
+  var others = person && person.seats.length > 1 ? '<div class="whose" role="group" aria-label="Whose seat">' + person.seats.map(function (s) {
+    return '<button type="button" aria-pressed="' + (s.cn === cnText) + '" onclick="showSeat(\'' + esc(s.cn) + '\')">' + esc(s.name) + "</button>";
+  }).join("") + "</div>" : "";
   return (
-    '<div class="success-screen">' +
+    '<div class="success-screen">' + others +
+    (!pending && lacksSpeaking(reg) ? '<div class="actions"><button type="button" class="btn-primary" onclick="goChangeSpeakSlot()">Choose your speaking time</button></div>' : "") +
     '<section class="ticket' + (pending ? " held" : " sure") + '" aria-label="Your seat">' +
       '<div class="ticket-main"><p>Candidate number</p><div class="ticket-no" aria-label="' + esc(cnText) + '">' +
       cnText.split("").map(function (d, i) { return '<span style="--n:' + i + '">' + esc(d) + "</span>"; }).join("") + "</div>" +
@@ -1473,7 +1547,9 @@ function renderManage() {
         ? "<span>Held" + (held ? " <br>until " + held : "") + "</span>"
         : '<svg viewBox="0 0 48 48" fill="none" aria-hidden="true"><circle cx="24" cy="24" r="21"/><path d="M14 25l7 7 14-16"/></svg><span>Confirmed</span>') + "</div>" +
       "<dl>" +
-        row(reg.regular ? "Arrival" : "Test", esc(slotLabel)) + row("Speaking", esc(speakTime)) + row("Phone", "+998 " + esc(reg.phone)) + row("School", esc(reg.school)) +
+        row(reg.regular ? "Arrival" : "Test", esc(slotLabel)) + row("Speaking", esc(speakTime)) +
+        '<div class="wide"><dt>Where</dt><dd><a href="https://maps.app.goo.gl/TTibuZHDg4HzDf4E8" target="_blank" rel="noopener">24th School Branch, open the map</a></dd></div>' +
+        '<div class="wide"><dt>Phone</dt><dd>+998 ' + esc(reg.phone) + "</dd></div>" +
         (reg.regular && (reg.instructions || regularConfig.instructions) ? '<div class="wide"><dt>Instructions</dt><dd>' + esc(reg.instructions || regularConfig.instructions) + "</dd></div>" : "") +
       "</dl>" +
     "</section>" +
@@ -1481,8 +1557,8 @@ function renderManage() {
       ? '<div class="actions"><a class="btn-primary tg-required-btn" data-telegram href="' + tgLink + '" target="_blank" rel="noopener">Confirm in Telegram</a></div>' +
         '<p class="tg-pending" role="status"><span class="tg-pending-dot" aria-hidden="true"></span>Press <strong>Start</strong> in the bot, then <strong>Back to the website</strong>. The Telegram tab closes by itself.</p>'
       : "") +
-    (pending
-      ? ""
+    (pending || person
+      ? "" // whoever is signed in has the bot already
       : '<div class="tg-card">' +
         '<div class="tg-card-copy">' +
         '<div class="tg-card-title">Reminders and results come in Telegram</div>' +
@@ -1497,7 +1573,7 @@ function renderManage() {
         ? ""
         : '<button class="btn-secondary" onclick="goChangeSpeakSlot()" ' +
           (submitting ? "disabled" : "") +
-          ">Change speaking time</button>") +
+          ">Change speaking</button>") +
     (reg.regular
       ? "" // Regular mode has no session-picking → no Change button
       : isRegistrationClosed()
@@ -1509,7 +1585,7 @@ function renderManage() {
           ''
         : '<button class="btn-secondary" onclick="goChangeSlot()" ' +
           (submitting ? "disabled" : "") +
-          ">Change session</button>") +
+          ">Change test time</button>") +
     "" +
     (isRegistrationClosed()
       ? ''
@@ -1531,7 +1607,7 @@ function goChangeSpeakSlot() {
 }
 
 function selectNewSpeak(label) {
-  newSpeakChoice = newSpeakChoice === label ? null : label;
+  newSpeakChoice = label;
   changeSpeakError = null;
   render();
 }
@@ -1560,12 +1636,12 @@ function renderChangeSpeak() {
 
   return (
     errCard +
-    '<div class="selected-slot-recap"><div class="recap-time">Test at ' + esc(plainTime(reg.slotLabel)) + ", speaking now at " + esc(currentSpeak) + "</div></div>" +
+    '<div class="selected-slot-recap"><div class="recap-time">Test at ' + esc(plainTime(reg.slotLabel)) + (currentSpeak ? ", speaking now at " + esc(currentSpeak) : "") + "</div></div>" +
     times.html +
     '<div class="actions"><button class="btn-primary" onclick="confirmChangeSpeakSlot()" ' + (canConfirm && !submitting ? "" : "disabled") + '>' +
-    (submitting ? "Updating speaking time…" : "Confirm new speaking time") +
+    (submitting ? "Updating speaking time…" : newSpeakChoice ? "Speak at " + esc(newSpeakChoice) : "Choose a time") +
     '</button>' +
-    '<button class="btn-secondary" onclick="step=3;render()">Keep my time</button></div>'
+    '<button class="btn-secondary" onclick="step=3;render()">' + (currentSpeak ? "Keep my time" : "Later") + '</button></div>'
   );
 }
 
@@ -1660,9 +1736,14 @@ function render() {
     }
   }
 
+  document.body.classList.toggle("is-admin", step === 99);
+
   var el = document.getElementById("main");
-  var html = "";
-  if (step === 1) {
+  var html = "", gate = [1, 2, 5, 6].indexOf(step) !== -1 && needsTelegram();
+  if (gate) {
+    step = homeStep();
+    html = renderTelegramFirst();
+  } else if (step === 1) {
     html = renderStep1();
   }
   else if (step === 5) html = renderExamType();
@@ -1684,14 +1765,14 @@ function render() {
   }
 
   prevStep = step;
-  var fresh = showScreen(el, html, step === 99 ? "admin " + adminAuthenticated + " " + adminActiveTab + " " + adminBotSubtab : String(step));
+  var fresh = showScreen(el, html, step === 99 ? "admin " + adminAuthenticated + " " + adminActiveTab + " " + adminBotSubtab : gate ? "telegram" : String(step));
   makeCardsAccessible();
   var here = fresh && document.querySelector(".admin-nav [aria-current]");
   if (here) here.closest(".admin-nav").scrollLeft = here.offsetLeft - 24; // on a phone the menu is a row
   updateSide();
   updateSteps();
 
-  if (step === 2) {
+  if (step === 2 && !gate) {
     attachNameHandler();
     attachPhoneHandler();
   } else if (step === 99 && !adminAuthenticated) {
@@ -1837,7 +1918,7 @@ function showToast(message, type) {
 // --- Actions ---
 function selectSlot(id) {
   if (VALID_SLOT_IDS.indexOf(id) === -1) return;
-  form.slot = form.slot === id ? null : id;
+  form.slot = id; // pressing it again keeps it
   render();
 }
 
@@ -1863,7 +1944,7 @@ function goNext() {
 }
 
 function selectSpeak(label) {
-  form.speak = form.speak === label ? null : label;
+  form.speak = label;
   render();
 }
 
@@ -2145,6 +2226,7 @@ async function submitForm() {
         heldUntil: Date.now() + (Number(rResp && rResp.holdMinutes) || 45) * MS_PER_MINUTE,
       };
       saveRegistration(rReg);
+      await confirmSignedIn(rReg);
       renewalAttempted = false;
       submitting = false;
       step = 3;
@@ -2236,6 +2318,7 @@ async function submitForm() {
       regData.mainTime = slotInfo.label;
     }
     saveRegistration(regData);
+    await confirmSignedIn(regData);
     renewalAttempted = false;
     clearDraft();
     await loadSessionConfig(); // Refresh authoritative seats map
@@ -2348,9 +2431,10 @@ async function cancelRegistration() {
     clearDraft();
     form = { slot: null, speak: null, name: "", phone: "", school: "" };
     examType = null;
+    if (person) { person.seats = person.seats.filter(function (s) { return s.cn !== String(reg.candidateNumber); }); adoptSeat(); fillFromAccount(); }
     // Regular mode has no step 1 — bounce to the details form so the student
     // can register again immediately if they want.
-    step = registrationMode === "regular" ? 2 : 1;
+    step = homeStep();
     render();
   } catch (err) {
     if (cancelBtn) {

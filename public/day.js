@@ -167,15 +167,17 @@ function headline() {
   if (step === 3 && reg) {
     if (reg.expired === true) return ["Your seat was released", "It was not confirmed in time."];
     if (reg.confirmed !== true) return ["One tap left", "Your seat is held. Confirm it in Telegram to keep it."];
+    if (lacksSpeaking(reg)) return ["One thing is missing", "Your seat is safe, but you have no speaking time yet."];
     var n = daysToTest();
     return [n === 0 ? "Your test is today" : dayDate() ? "See you on " + dayDate() : "You are registered", "Come 10 minutes early and bring your ID."];
   }
   if (step === 4) return ["Move to another session", "Your seat stays yours until you confirm a new one."];
-  if (step === 7) return ["Choose another speaking time", ""];
+  if (step === 7) return [lacksSpeaking(reg) ? "When will you speak?" : "Choose another speaking time", ""];
   if (isRegistrationClosed()) return ["Registration is closed", "The next test will open on this page."];
-  if (step === 2) return ["Who is taking the test?", registrationMode === "regular" ? "We will confirm your seat in Telegram." : ""];
+  if (needsTelegram() && [1, 2, 5, 6].indexOf(step) !== -1) return ["Register for the mock test", ""];
+  if (step === 2) return ["Who is taking the test?", registrationMode === "regular" && !person ? "We will confirm your seat in Telegram." : ""];
   if (step === 6) return ["When will you speak?", "A 15-minute talk with a teacher, on the same day."];
-  return ["Choose your test time", "It takes about two minutes. You confirm it in Telegram at the end."];
+  return ["Choose your test time", person ? "" : "It takes about two minutes. You confirm it in Telegram at the end."];
 }
 
 function updateSide() {
@@ -188,7 +190,8 @@ function updateSide() {
   }
   sub.textContent = h[1];
   document.title = h[0] + " · Mock Test";
-  document.getElementById("day-date").innerHTML = dayDate() ? "<b>" + esc(dayDate()) + "</b> " + esc(daysText()) : "";
+  var said = h[0].indexOf(dayDate()) !== -1; // the title names the day already
+  document.getElementById("day-date").innerHTML = !dayDate() ? "" : said ? "<b>" + esc(daysText().replace(/^./, function (c) { return c.toUpperCase(); })) + "</b>" : "<b>" + esc(dayDate()) + "</b> " + esc(daysText());
   var day = document.getElementById("day"), t = document.createElement("template");
   t.innerHTML = dayHTML();
   day.hidden = !t.innerHTML;
@@ -210,13 +213,15 @@ setInterval(function () { if (!document.hidden && daysToTest() === 0) updateSide
 function updateSteps() {
   var el = document.getElementById("steps");
   if (!el) return;
-  var reg = getRegistration(), show = [1, 2, 5, 6].indexOf(step) !== -1 && !isRegistrationClosed() || (step === 3 && reg && reg.confirmed !== true && reg.expired !== true);
+  var reg = getRegistration(), show = [1, 2, 5, 6].indexOf(step) !== -1 && !isRegistrationClosed() || (step === 3 && !person && reg && reg.confirmed !== true && reg.expired !== true);
+  if (needsTelegram()) show = false;
   el.hidden = !show;
   if (!show) return;
   var speaks = form.slot ? isMSSession(form.slot) : SLOTS.some(function (s) { return isMSSession(s.id); });
   if (step === 3) speaks = !!reg.speakTime;
   var names = registrationMode === "regular" ? ["Details", "Telegram"] : speaks ? ["Session", "Speaking", "Details", "Telegram"] : ["Session", "Details", "Telegram"];
-  var now = step === 3 ? names.length - 1 : step === 1 ? 0 : step === 2 ? names.length - 2 : 1;
+  if (person) names.pop(); // connected already
+  var now = step === 3 ? names.length - 1 : step === 1 ? 0 : step === 2 ? names.indexOf("Details") : 1;
   var t = document.createElement("template");
   t.innerHTML = names.map(function (n, i) {
     return '<li data-key="' + n + '" class="' + (i < now ? "done" : i === now ? "now" : "") + '"' + (i === now ? ' aria-current="step"' : "") + "><span>" + n + "</span></li>";

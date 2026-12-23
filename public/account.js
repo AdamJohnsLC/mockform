@@ -7,8 +7,11 @@ var Account = (function () {
   // A small mark in this browser: the front page then opens the person's own page at once.
   function remember(yes) {
     try { if (yes) localStorage.setItem("mf-in", "1"); else localStorage.removeItem("mf-in"); } catch (e) {}
-    Array.prototype.forEach.call(document.querySelectorAll("a.mark"), function (a) { a.setAttribute("href", yes ? "/me" : "/"); });
+    Array.prototype.forEach.call(document.querySelectorAll("a.mark"), function (a) { a.setAttribute("href", yes ? "/register" : "/"); });
   }
+
+  // Signed out, perhaps on a shared computer: the seat and the half-filled form go too.
+  function forget() { try { localStorage.removeItem("mock_reg"); localStorage.removeItem("mock_draft_v1"); } catch (e) {} }
 
   function ask(op, body) {
     var o = body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {};
@@ -71,7 +74,7 @@ var Account = (function () {
     if (box) return;
     next = to || "";
     box = make("dialog", "acc"); box.setAttribute("aria-labelledby", "acc-h");
-    var card = make("div", "acc-card"), h = make("h2", "", "Sign in with Telegram"); h.id = "acc-h";
+    var card = make("div", "acc-card"), h = make("h2", "", to === "/register" ? "Continue with Telegram" : "Sign in with Telegram"); h.id = "acc-h";
     var x = make("button", "acc-x", "Close"); x.type = "button"; x.onclick = close;
     var steps = make("ol", "acc-steps");
     ["Open our bot", "Press Start", "Press “Back to the website”"].forEach(function (t) { steps.appendChild(make("li", "", t)); });
@@ -108,7 +111,7 @@ var Account = (function () {
 
   api.info = ask("info");
   api.info.then(function (i) { if (i.ok) remember(!!i.user); });
-  api.ask = function (op, body) { return ask(op, body).then(function (r) { if (r.ok && (op === "out" || op === "remove")) remember(false); return r; }); };
+  api.ask = function (op, body) { return ask(op, body).then(function (r) { if (r.ok && (op === "out" || op === "remove")) { remember(false); forget(); } return r; }); };
   api.signIn = signIn; api.openTelegram = openTelegram; api.closeTelegram = closeTelegram;
   api.tell = function () { if (wire) wire.postMessage("in"); };
   // Buttons and links anywhere: data-signin="/me", data-telegram.

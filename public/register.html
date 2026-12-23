@@ -24,6 +24,7 @@
   <link rel="stylesheet" href="style.css">
   <link rel="stylesheet" href="site.css">
   <link rel="stylesheet" href="account.css">
+  <link rel="stylesheet" href="shell.css">
   <script>
     // Telegram's in-app browser is slow and drops sessions. Hand the page to
     // Chrome once per tab session on Android, and offer a manual button.
@@ -74,12 +75,13 @@
   </script>
 </head>
 <body>
+  <header class="bar">
+    <a class="mark" href="/">Mock Test</a>
+    <nav id="tabs" aria-label="Your pages" hidden></nav>
+    <div class="bar-side"><button type="button" id="bar-in" data-signin="/register" hidden>Sign in</button><button id="theme-toggle-btn" type="button" aria-label="Light or dark"></button></div>
+  </header>
   <div id="app">
     <header class="side" id="side">
-      <div class="side-top">
-        <a class="mark" href="/">Mock Test</a>
-        <nav><a href="/me" data-signin="/me">My page</a><button id="theme-toggle-btn" type="button" aria-label="Toggle theme"></button></nav>
-      </div>
       <div class="side-head">
         <h1 id="app-title" tabindex="-1" onclick="onHeaderClick()">Choose your test time</h1>
         <p id="header-subtitle"></p>
@@ -99,12 +101,12 @@
       </main>
       <footer class="site-footer">
         <a href="https://maps.app.goo.gl/TTibuZHDg4HzDf4E8" target="_blank" rel="noopener">24th School Branch, open the map</a>
-        <a href="https://t.me/ajmockbot?start=register" target="_blank" rel="noopener">Register in Telegram</a>
-        <a id="adminFab" href="#/admin">Admin</a>
+        <a id="adminFab" href="#/admin">Staff</a>
       </footer>
     </div>
   </div>
   <script src="account.js"></script>
+  <script src="shell.js"></script>
   <script src="day.js"></script>
   <script src="nav.js"></script>
   <script src="overview.js"></script>

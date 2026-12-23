@@ -148,7 +148,7 @@
   // ---------- the next test, live ----------
   Account.info.then(function (i) {
     var t = i && i.test, box = D.getElementById("sessions");
-    if (i && i.user) return location.replace("/me"); // this page is for people without an account
+    if (i && i.user) return location.replace("/register"); // this page is for people without an account
     if (!t) return;
     var date = (t.weekday ? t.weekday + ", " : "") + t.date, left = t.sessions.reduce(function (n, s) { return n + s.left; }, 0);
     if (t.closed || !t.date) {
@@ -166,6 +166,6 @@
     });
     measure();
   });
-  document.addEventListener("account-in", function () { location.href = "/me"; });
+  document.addEventListener("account-in", function () { location.href = "/register"; });
   window.__home = { where: function () { return where(scrollY); } };
 })();
