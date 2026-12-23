@@ -73,10 +73,12 @@
     });
     var s = places[near], t = s.dataset.tone, q = tryBox.getBoundingClientRect(); if (q.top < VH * .6 && q.bottom > VH * .5) t = "light";
     if (t !== tone) D.body.dataset.tone = tone = t;
+    var top = q.top < 36 && q.bottom > 36 ? "light" : t; // the line at the top reads against what is right behind it
+    if (top !== bar.dataset.tone) bar.dataset.tone = top;
     if (s !== here) { if (here && here.link) here.link.removeAttribute("aria-current"); if (s.link) s.link.setAttribute("aria-current", "true"); here = s; }
     return w;
   }
-  var tryBox = D.getElementById("try"), slow = 0, seen = 0, last = 0, t0 = performance.now();
+  var tryBox = D.getElementById("try"), bar = D.querySelector(".bar"), slow = 0, seen = 0, last = 0, t0 = performance.now();
   function frame(now) {
     requestAnimationFrame(frame);
     if (D.hidden) { last = 0; return; }

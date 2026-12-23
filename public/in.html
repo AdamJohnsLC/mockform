@@ -43,6 +43,8 @@
           });
         });
       }
+      // A second button pressed while this page is still open changes only the end of the address.
+      window.addEventListener("hashchange", function () { if (/^#k=/.test(location.hash)) location.reload(); });
       if (!key) return location.replace("/me");
       // Telegram's own browser on Android forgets sign-ins, so the page moves to Chrome first.
       var ua = navigator.userAgent;
