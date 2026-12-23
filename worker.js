@@ -2470,13 +2470,14 @@ async function warmResultDocs(env, db, limit) {
 async function deliverResult(db, token, chatId, env, cn) {
   const known = latestRowOf(await allResultRows(db), cn);
   let text = known ? resultMessage(known) : "⏳ Looking for your result…";
-  const first = await sendTelegram(token, "sendMessage", { chat_id: chatId, text, parse_mode: "HTML", reply_markup: { inline_keyboard: [] } });
+  const more = { inline_keyboard: await pageButton(env, "📈 Stats and progress") };
+  const first = await sendTelegram(token, "sendMessage", { chat_id: chatId, text, parse_mode: "HTML", reply_markup: known ? more : { inline_keyboard: [] } });
   const msgId = first && first.result && first.result.message_id;
   const change = async (next) => {
     if (next === text) return;
     text = next;
-    const r = msgId && (await sendTelegram(token, "editMessageText", { chat_id: chatId, message_id: msgId, text, parse_mode: "HTML" }));
-    if (!r || !r.ok) await sendTelegram(token, "sendMessage", { chat_id: chatId, text, parse_mode: "HTML" });
+    const r = msgId && (await sendTelegram(token, "editMessageText", { chat_id: chatId, message_id: msgId, text, parse_mode: "HTML", reply_markup: more }));
+    if (!r || !r.ok) await sendTelegram(token, "sendMessage", { chat_id: chatId, text, parse_mode: "HTML", reply_markup: more });
   };
   let fresh = null;
   const [, doc] = await Promise.all([
@@ -2704,6 +2705,12 @@ function registrationText(reg, settings, botTexts, prefix) {
 async function appButton(env, text, query) {
   const origin = await appOrigin(env);
   return origin ? { text, web_app: { url: origin + "/mini" + (query || "") } } : null;
+}
+// The person's own page (stats, progress) in Telegram's window: it opens on mobile networks that
+// cut the browser's way to the site.
+async function pageButton(env, text) {
+  const origin = await appOrigin(env);
+  return origin ? [[{ text, web_app: { url: origin + "/me" } }]] : [];
 }
 
 async function seatsOfChat(db, chatId) {
@@ -3147,7 +3154,7 @@ async function pushResults(env, opts) {
       try {
         const res = await sendTelegram(token, "sendMessage", it.proven.length
           ? { chat_id: c, text: resultMessage(it.r, it.changed ? "Your results were updated" : "Your results are ready"), parse_mode: "HTML",
-              reply_markup: { inline_keyboard: [[{ text: "📄 Get my result document", callback_data: "res:" + it.cn }]] } }
+              reply_markup: { inline_keyboard: [[{ text: "📄 Get my result document", callback_data: "res:" + it.cn }]].concat(await pageButton(env, "📈 Stats and progress")) } }
           : { chat_id: c, text: "📊 <b>Results are ready</b> for candidate <code>" + it.cn + "</code>.\n\nThey are private: press the button and confirm your phone number to open them.", parse_mode: "HTML",
               reply_markup: { inline_keyboard: [[{ text: "🔒 Open my results", callback_data: "vp" }]] } });
         if (res && res.ok) ok = true; else console.error("Result message refused for candidate " + it.cn, res && res.description);
@@ -5209,7 +5216,7 @@ async function botSignin(db, token, chatId, env, from, signin) {
     text: "👋 <b>" + (signin ? "Almost there" : "Sign in to the website") + "</b>\n\nPress the button to go back to the website. You will be signed in there.\n\n" +
       "Is the website open on another device? Type this code there:\n<code>" + s.code + "</code>\n\n" +
       "Both work once, for 10 minutes. Nobody from the test centre will ask you for the code.",
-    reply_markup: { inline_keyboard: [[{ text: "↩️ Back to the website", url: origin + "/in#k=" + s.key }]] },
+    reply_markup: { inline_keyboard: [[{ text: "↩️ Back to the website", url: origin + "/in#k=" + s.key }]].concat(await pageButton(env, "Open my page here in Telegram")) },
   });
 }
 
@@ -5221,7 +5228,7 @@ async function botWayBack(token, chatId, env, from) {
   if (!origin) return;
   await sendTelegram(token, "sendMessage", {
     chat_id: chatId, text: "Your seat is waiting on the website too, together with your account.",
-    reply_markup: { inline_keyboard: [[{ text: "↩️ Back to the website", url: origin + (s && s.key ? "/in#k=" + s.key : "/register") }]] },
+    reply_markup: { inline_keyboard: [[{ text: "↩️ Back to the website", url: origin + (s && s.key ? "/in#k=" + s.key : "/register") }]].concat(await pageButton(env, "Open my page here in Telegram")) },
   });
 }
 
@@ -5230,6 +5237,14 @@ function sessionToken(request) {
   return m ? m[1] : "";
 }
 async function sessionUser(request, env) {
+  // The page is open in Telegram's own window: Telegram says who it is, nothing is stored.
+  const signed = request.headers.get("X-Telegram-Init-Data");
+  if (signed) {
+    const p = await verifyTelegramData(signed, env.BOT_TOKEN);
+    let u = null;
+    try { u = JSON.parse(p.get("user")); } catch (e) {}
+    return u && Number.isSafeInteger(u.id) ? accountUser(u) : null;
+  }
   const t = sessionToken(request);
   return t ? askAccounts(env, { op: "who", h: await sha256Text(t) }) : null;
 }

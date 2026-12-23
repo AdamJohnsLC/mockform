@@ -43,3 +43,6 @@ dl { margin: 28px 0 0; } dl div { display: grid; grid-template-columns: 160px 1f
   .kinds li > button, .flat { grid-template-columns: 1fr auto 92px; gap: 8px 12px; } .kinds .bd-bar { grid-column: 1 / -1; grid-row: 2; } dl div { grid-template-columns: 1fr; gap: 2px; }
 }
 @media (prefers-reduced-motion: reduce) { *, ::after { animation: none !important; transition: none !important; } }
+
+/* Telegram's own window: there is no signing out, closing the window is enough */
+.in-tg #out, .in-tg #outall { display: none; }

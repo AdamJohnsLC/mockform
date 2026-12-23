@@ -17,6 +17,11 @@
   // wait for Telegram's own script.
   var launch = new URLSearchParams(location.hash.slice(1));
   var initData = launch.get("tgWebAppData") || "";
+  // Between here and the person's own page (/me, tg.js) the launch data travels in this tab.
+  try {
+    if (initData) sessionStorage.setItem("tg-data", initData); else initData = sessionStorage.getItem("tg-data") || "";
+    if (!launch.get("tgWebAppThemeParams")) launch = new URLSearchParams(JSON.parse(sessionStorage.getItem("__telegram__initParams") || "{}"));
+  } catch (e) {}
   function tg() { return window.Telegram && window.Telegram.WebApp; }
   function applyTheme(t) {
     var root = document.documentElement;
@@ -151,7 +156,7 @@
         (r.overall !== "-" ? '<div class="band" aria-label="Overall band ' + esc(r.overall) + '">' + esc(r.overall) + "</div>" : "") + "</div>" +
         '<div class="skills">' + cell("Listening", r.listening) + cell("Reading", r.reading) + cell("Writing", r.writing) + cell("Speaking", r.speaking) + "</div>" +
         '<button class="link" data-do="document" data-cn="' + esc(r.candidateNumber) + '">Send the full report to my chat</button></div>';
-    }).join("") + "</div>";
+    }).join("") + '<button class="row" data-do="stats"><span class="grow">Stats and progress<small>Every question type, and how your bands change</small></span>' + CHEV + "</button></div>";
   }
 
   var CHEV = '<svg class="chev" width="8" height="14" viewBox="0 0 8 14" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M1 1l6 6-6 6"/></svg>';
@@ -430,6 +435,7 @@
       if (again) again.focus({ preventScroll: true });
     },
     map: function (el, e) { if (has("6.1")) { e.preventDefault(); tg().openLink(el.href); } },
+    stats: function () { location.href = "/me"; },
     reload: function () { load(); },
   };
 

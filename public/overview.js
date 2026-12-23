@@ -29,7 +29,8 @@ function renderAdminChrome(panelHtml) {
 // ---------- search: people, pages and things to do ----------
 var adminFindText = "";
 var ADMIN_ACTIONS = [
-  ["Copy the registration link", "adminCopy(location.origin + '/register', 'Registration link copied')"],
+  ["Copy the registration link", "adminCopy('https://t.me/ajmockbot', 'Bot link copied. It works on mobile data too')"],
+  ["Copy the website address", "adminCopy(location.origin, 'Website address copied')"],
   ["Download the list of candidates", "adminFindGo('students');rosterDownload()"],
   ["Copy all phone numbers", "roster.filter='all';adminStudentFilter='';rosterCopyPhones()"],
   ["Write to everyone in Telegram", "adminBotSubtab='broadcast';adminFindGo('bot')"],
@@ -173,7 +174,7 @@ function renderHomeHTML() {
     }).join("") + "</ul></section>";
   }
   return html + '<section><h2>Often needed</h2><div class="home-acts">' +
-    '<button type="button" class="ro-btn" onclick="adminCopy(location.origin + \'/register\', \'Registration link copied\')">Copy the registration link</button>' +
+    '<button type="button" class="ro-btn" onclick="adminCopy(\'https://t.me/ajmockbot\', \'Bot link copied. It works on mobile data too\')">Copy the registration link</button>' +
     '<button type="button" class="ro-btn" onclick="rosterDownload()"' + (adminStudents && adminStudents.length ? "" : " disabled") + ">Download the list</button>" +
     '<button type="button" class="ro-btn" onclick="adminBotSubtab=\'broadcast\';adminSwitchTab(\'bot\')">Write to everyone</button>' +
     '<button type="button" class="ro-btn" onclick="adminSwitchTab(\'results\')">Send results</button></div></section></div>';

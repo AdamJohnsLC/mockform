@@ -66,7 +66,7 @@
   // ---------- Account ----------
   function account() {
     var d = data;
-    Account.ask("devices").then(function (r) { var e = document.getElementById("dev"); if (e && r.ok) e.innerHTML = r.devices.map(function (x) { return "<span>" + esc(x.device) + (x.here ? " <b>this one</b>" : ", last used " + esc(day(x.seen))) + "</span>"; }).join(""); });
+    Account.ask("devices").then(function (r) { var e = document.getElementById("dev"); if (e && r.ok) e.innerHTML = (window.TgWindow ? "<span>Telegram <b>this window</b></span>" : "") + r.devices.map(function (x) { return "<span>" + esc(x.device) + (x.here ? " <b>this one</b>" : ", last used " + esc(day(x.seen))) + "</span>"; }).join(""); });
     return "<h1>Your account</h1><dl><div><dt>Telegram</dt><dd>" + esc(d.user.name) + (d.user.username ? " (@" + esc(d.user.username) + ")" : "") + "</dd></div><div><dt>Phone</dt><dd>" + (d.phone ? esc(d.phone) : 'Not confirmed. <a data-telegram href="https://t.me/ajmockbot?start=results" target="_blank" rel="noopener">Confirm it in the bot</a> to find tests you took earlier.') + '</dd></div><div><dt>Signed in on</dt><dd id="dev">…</dd></div></dl><p class="acts"><button type="button" id="out">Sign out</button></p><details class="rare"><summary>More</summary><p class="acts"><button type="button" id="outall">Sign out on every device</button><button type="button" id="gone" class="bad">Delete my account</button></p></details>';
   }
 
@@ -111,6 +111,7 @@
     Account.ask("me").then(function (r) {
       if (r.ok) { r.tests = Stats.newest(r.tests); data = r; return draw(); }
       var out = r.error === "SIGN_IN";
+      if (out && window.TgWindow) { page.innerHTML = '<div class="empty"><h1>This window is too old</h1><p>Close it and open it again from the bot.</p></div>'; page.setAttribute("aria-busy", "false"); return; }
       page.innerHTML = '<div class="empty"><h1>' + (out ? "Your own page" : "The page could not be loaded") + "</h1><p>" + (out ? "Sign in to see your results and your progress." : "Check your internet connection and try again.") + "</p>" + (out ? '<button type="button" class="go" data-signin="/me">Sign in with Telegram</button>' : '<button type="button" class="go" onclick="location.reload()">Try again</button>') + "</div>";
       if (out) Account.signIn("/me");
     });

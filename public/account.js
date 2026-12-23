@@ -7,7 +7,7 @@ var Account = (function () {
   // A small mark in this browser: the front page then opens the person's own page at once.
   function remember(yes) {
     try { if (yes) localStorage.setItem("mf-in", "1"); else localStorage.removeItem("mf-in"); } catch (e) {}
-    Array.prototype.forEach.call(document.querySelectorAll("a.mark"), function (a) { a.setAttribute("href", yes ? "/register" : "/"); });
+    Array.prototype.forEach.call(document.querySelectorAll("a.mark"), function (a) { a.setAttribute("href", window.TgWindow ? "/mini" : yes ? "/register" : "/"); });
   }
 
   // Signed out, perhaps on a shared computer: the seat and the half-filled form go too.
@@ -15,6 +15,7 @@ var Account = (function () {
 
   function ask(op, body) {
     var o = body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {};
+    if (window.TgWindow) (o.headers = o.headers || {})["X-Telegram-Init-Data"] = TgWindow.data;
     return fetch("/api/account/" + op, o).then(function (r) { return r.json(); }, function () { return { ok: false, error: "OFFLINE" }; });
   }
   function make(tag, cls, text) { var e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
@@ -71,7 +72,7 @@ var Account = (function () {
   function close() { if (!box) return; stop(); var b = box; box = null; b.close(); b.remove(); }
 
   function signIn(to) {
-    if (box) return;
+    if (box || window.TgWindow) return; // in Telegram's window everybody is signed in already
     next = to || "";
     box = make("dialog", "acc"); box.setAttribute("aria-labelledby", "acc-h");
     var card = make("div", "acc-card"), h = make("h2", "", to === "/register" ? "Continue with Telegram" : "Sign in with Telegram"); h.id = "acc-h";

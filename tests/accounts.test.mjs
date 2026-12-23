@@ -120,3 +120,25 @@ test("the landing page gets the date and free seats, and no names", async () => 
   const s = site(), r = (await s.call("GET", "/api/account/info")).json;
   assert.equal(r.user, null); assert.ok(!/Valiyev|Karimov|99890|10000/.test(JSON.stringify(r)));
 });
+
+// ---------------------------------------------------------------- Telegram's own window
+import { createHmac as mac } from "node:crypto";
+function launchData(user, token, at = Date.now()) {
+  const p = new URLSearchParams({ auth_date: String(Math.floor(at / 1000)), query_id: "x", user: JSON.stringify(user) });
+  const check = [...p].sort(([a], [b]) => (a < b ? -1 : 1)).map(([k, v]) => k + "=" + v).join("\n");
+  p.set("hash", mac("sha256", mac("sha256", "WebAppData").update(token).digest()).update(check).digest("hex"));
+  return p.toString();
+}
+test("Telegram's window opens the own page without signing in, and only the own page", async () => {
+  const s = site(), token = s.env.BOT_TOKEN, me = (h) => s.call("GET", "/api/account/me", null, h);
+  const ali = await me({ "X-Telegram-Init-Data": launchData(ALI, token) });
+  assert.equal(ali.status, 200); assert.equal(ali.json.seats[0].cn, "100001");
+  const olim = await me({ "X-Telegram-Init-Data": launchData(OLIM, token) });
+  assert.equal(olim.status, 200); assert.ok(!JSON.stringify(olim.json).includes("Valiyev"));
+  assert.equal((await me({ "X-Telegram-Init-Data": launchData(ALI, "another-bot") })).status, 401, "signed by another bot");
+  assert.equal((await me({ "X-Telegram-Init-Data": launchData(OLIM, token).replace("502", "501") })).status, 401, "somebody else's number put in");
+  assert.equal((await me({ "X-Telegram-Init-Data": launchData(ALI, token, Date.now() - 25 * 36e5) })).status, 401, "older than a day");
+  // Bad launch data never falls back to whoever is signed in on this device.
+  const Cookie = await s.signIn(ALI);
+  assert.equal((await me({ Cookie, "X-Telegram-Init-Data": "nonsense" })).status, 401);
+});
