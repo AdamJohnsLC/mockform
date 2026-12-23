@@ -2,7 +2,7 @@
    wrong, hollow is empty, so colour is never the only sign. */
 :root { --yes: #1f5fbf; --no: #b3362a; --none: #93a1b8; }
 [data-theme="dark"] { --yes: #5a91de; --no: #dd7468; --none: #64748f; }
-body { overflow-x: clip; } .bd { max-width: 760px; margin: 0 auto; padding: 34px 0 80px; animation: bd-in .4s cubic-bezier(.2, .8, .2, 1); } @keyframes bd-in { from { opacity: 0; transform: translateX(26px); } }
+.bd { max-width: 760px; margin: 0 auto; padding: 34px 0 80px; animation: bd-in .4s cubic-bezier(.2, .8, .2, 1); } @keyframes bd-in { from { opacity: 0; transform: translateY(18px); } }
 .bd-back { position: relative; padding: 8px 0 8px 20px; border: 0; background: none; color: var(--act); font: inherit; font-weight: 560; cursor: pointer; } .bd-back::before { content: ""; position: absolute; left: 2px; top: 50%; width: 9px; height: 9px; margin-top: -5px; border: solid; border-width: 0 0 2px 2px; transform: rotate(45deg); transition: left .2s; } .bd-back:hover::before { left: -2px; }
 .bd-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 24px; margin-top: 16px; } .bd-head h1 { color: var(--ink); font-size: clamp(36px, 5vw, 50px); font-weight: 640; letter-spacing: -.032em; line-height: 1.05; } .bd-head p { color: var(--soft); } .bd-band { flex: none; text-align: right; } .bd-band b { display: block; color: var(--ink); font-size: clamp(44px, 6vw, 62px); font-weight: 620; letter-spacing: -.04em; line-height: 1; font-variant-numeric: tabular-nums; }
 .bd-first { margin-top: 26px; padding: 18px 22px; background: var(--card); border: 1px solid var(--line); border-radius: 6px; line-height: 1.6; } .bd section { margin-top: 42px; } .bd h2 { font-size: 21px; font-weight: 630; letter-spacing: -.015em; }
