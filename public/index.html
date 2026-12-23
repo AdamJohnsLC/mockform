@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; font-src 'self'; connect-src 'self'; img-src 'self' data:;">
   <meta name="description" content="Sit a full IELTS mock test on a computer: Listening, Reading, Writing and Speaking. See your bands, and the kinds of questions you get wrong.">
   <meta name="theme-color" content="#0a1428">
@@ -10,7 +10,10 @@
   <script>
     // Links from before this page existed led here for registration and for the staff.
     if (/^#(\/admin|\/history|step\d)/.test(location.hash)) location.replace("/register" + location.hash);
-    document.documentElement.className = "js";
+    // Whoever has an account goes to their own page; this one is for newcomers.
+    else try { if (localStorage.getItem("mf-in")) location.replace("/me"); } catch (e) {}
+    // Phones and small tablets get a short page of its own kind (see "phone" in home.css and home.js).
+    document.documentElement.className = matchMedia("(max-width: 900px), (max-height: 500px)").matches ? "js phone" : "js";
   </script>
   <link rel="preload" href="/fonts/geist-variable.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="/account.css">
@@ -34,6 +37,9 @@
       </div><p class="down" aria-hidden="true">Scroll<i></i></p></div>
     </section>
 
+    <div class="parts" id="parts">
+    <div class="parts-top"><h2>Four parts, as on the day</h2><nav class="tabs" id="tabs" aria-label="Parts of the test"></nav></div>
+    <div class="reel" id="reel">
     <section class="place" id="listening" data-tone="dark">
       <div class="hold"><div class="copy">
         <h2>Listening</h2>
@@ -104,6 +110,9 @@
         <div class="two"><div><span>Examiner</span><b data-count="60,0">1:00</b><small>to prepare</small></div><div><span>You</span><b data-count="0,120" data-from=".4">0:00</b><small>speaking</small></div></div></div></div>
     </section>
 
+    </div>
+    </div>
+
     <section class="place" id="results" data-tone="light">
       <div class="hold"><div class="copy">
         <h2>Then see what went wrong</h2>
@@ -138,6 +147,7 @@
   </main>
 
   <nav class="rail" id="rail" aria-label="Parts of this page"></nav>
+  <div class="dock" id="dock" hidden><span id="dock-when">The next mock test</span><a class="btn" href="/register">Register</a></div>
   <script src="/account.js"></script>
   <script src="/world.js"></script>
   <script src="/home.js"></script>

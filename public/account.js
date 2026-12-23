@@ -4,6 +4,11 @@ var Account = (function () {
   var tab = null, start = null, startedAt = 0, timer = null, box = null, next = "", busy = false;
   var wire = "BroadcastChannel" in window ? new BroadcastChannel("mock-account") : null;
   var api = {};
+  // A small mark in this browser: the front page then opens the person's own page at once.
+  function remember(yes) {
+    try { if (yes) localStorage.setItem("mf-in", "1"); else localStorage.removeItem("mf-in"); } catch (e) {}
+    Array.prototype.forEach.call(document.querySelectorAll("a.mark"), function (a) { a.setAttribute("href", yes ? "/me" : "/"); });
+  }
 
   function ask(op, body) {
     var o = body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {};
@@ -30,7 +35,7 @@ var Account = (function () {
 
   // ---- the window ----
   function done() {
-    stop(); closeTelegram();
+    stop(); closeTelegram(); remember(true);
     box.classList.add("in"); say("You are signed in");
     setTimeout(function () { if (next && next !== location.pathname) location.href = next; else location.reload(); }, 650);
   }
@@ -102,7 +107,9 @@ var Account = (function () {
   }
 
   api.info = ask("info");
-  api.ask = ask; api.signIn = signIn; api.openTelegram = openTelegram; api.closeTelegram = closeTelegram;
+  api.info.then(function (i) { if (i.ok) remember(!!i.user); });
+  api.ask = function (op, body) { return ask(op, body).then(function (r) { if (r.ok && (op === "out" || op === "remove")) remember(false); return r; }); };
+  api.signIn = signIn; api.openTelegram = openTelegram; api.closeTelegram = closeTelegram;
   api.tell = function () { if (wire) wire.postMessage("in"); };
   // Buttons and links anywhere: data-signin="/me", data-telegram.
   document.addEventListener("click", function (e) {

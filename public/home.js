@@ -3,7 +3,7 @@
 (function () {
   "use strict";
   var D = document, all = function (s, r) { return Array.prototype.slice.call((r || D).querySelectorAll(s)); };
-  var still = matchMedia("(prefers-reduced-motion: reduce)").matches, places = all(".place"), world = still ? null : World.start(D.getElementById("world"));
+  var still = matchMedia("(prefers-reduced-motion: reduce)").matches, places = all(".place"), phone = D.documentElement.classList.contains("phone"), world = still && !phone ? null : World.start(D.getElementById("world"));
   var clamp = function (x) { return x < 0 ? 0 : x > 1 ? 1 : x; }, seg = function (p, a, b) { return clamp((p - a) / (b - a)); }, ease = function (t) { return t * t * (3 - 2 * t); };
   var two = function (n) { return (n < 10 ? "0" : "") + n; }, clock = function (s, long) { return (long ? two(Math.floor(s / 60)) : Math.floor(s / 60)) + ":" + two(Math.floor(s % 60)); };
   if (!world) D.documentElement.classList.add("flat");
@@ -90,11 +90,52 @@
     // Two seconds of slow frames: a lighter picture.
     if (world && gap < 250) { seen++; if (gap > 26) slow++; if (seen >= 90) { if (slow > 40) world.ease(); seen = slow = 0; } }
   }
+  if (phone) small(); else {
   measure(); addEventListener("resize", measure); addEventListener("load", measure);
   if (D.fonts && D.fonts.ready) D.fonts.ready.then(measure);
   if (matchMedia("(hover: hover)").matches) addEventListener("pointermove", function (e) { aim = [e.clientX / innerWidth * 2 - 1, e.clientY / innerHeight * 2 - 1]; }, { passive: true });
   if (still) { paint(); speak(1); addEventListener("scroll", paint, { passive: true }); places.forEach(function (s) { s.inner.style.visibility = ""; s.shown = true; steps[s.id].forEach(function (f) { f(1); }); }); }
   else requestAnimationFrame(frame);
+  }
+  matchMedia("(max-width: 900px), (max-height: 500px)").addEventListener("change", function () { location.reload(); });
+
+  // ---------- phones: a short page. Nothing hangs on scrolling; the four parts stand side by
+  // side under tabs, and a screen plays once when it comes into view. ----------
+  function small() {
+    var reel = D.getElementById("reel"), tabs = D.getElementById("tabs"), parts = all(".place", reel), runs = {}, active = -1, inView = false, sheet = D.getElementById("results");
+    var LONG = { listening: 11000, reading: 10000, writing: 8000, speaking: 8000, results: 1600 };
+    function still0() { if (world) world.draw(0, 6, [0, 0]); }
+    still0(); addEventListener("resize", still0);
+    function set(s, p) { steps[s.id].forEach(function (f) { f(p); }); }
+    function play(s) {
+      if (runs[s.id]) return; runs[s.id] = 1;
+      if (still) return;
+      var t = 0, was = 0;
+      requestAnimationFrame(function tick(now) {
+        t += was ? Math.min(100, now - was) : 0; was = now; // a tab in the background just waits
+        var p = Math.min(1, t / LONG[s.id]); set(s, p); if (s.id === "listening") speak(now / 1000);
+        if (p < 1) requestAnimationFrame(tick);
+      });
+    }
+    parts.concat(sheet).forEach(function (s) { set(s, still ? 1 : 0); }); speak(1);
+    parts.forEach(function (s, i) {
+      var b = D.createElement("button"); b.type = "button"; b.textContent = NAMES[s.id]; tabs.appendChild(b);
+      b.onclick = function () { reel.scrollTo({ left: s.offsetLeft - reel.offsetLeft - (reel.clientWidth - s.offsetWidth) / 2, behavior: still ? "auto" : "smooth" }); };
+    });
+    function where() {
+      var mid = reel.scrollLeft + reel.clientWidth / 2, best = 0, far = 1e9;
+      parts.forEach(function (s, i) { var d = Math.abs(s.offsetLeft - reel.offsetLeft + s.offsetWidth / 2 - mid); if (d < far) { far = d; best = i; } });
+      if (best !== active) { active = best; all("button", tabs).forEach(function (b, i) { if (i === best) b.setAttribute("aria-current", "true"); else b.removeAttribute("aria-current"); }); }
+      if (inView) play(parts[active]);
+    }
+    where(); reel.addEventListener("scroll", where, { passive: true });
+    var watch = function (e, share, f) { new IntersectionObserver(function (l) { f(l[l.length - 1].isIntersecting); }, { threshold: share }).observe(e); };
+    watch(reel, .55, function (on) { inView = on; if (on) where(); });
+    watch(sheet.querySelector(".sample"), .4, function (on) { if (on) play(sheet); });
+    // The button at the thumb, whenever no other register button is on the screen.
+    var dock = D.getElementById("dock"), open = {};
+    [D.querySelector("#start .btn"), D.querySelector("#book .acts")].forEach(function (e, i) { open[i] = true; watch(e, 0, function (on) { open[i] = on; dock.hidden = open[0] || open[1]; }); });
+  }
 
   // ---------- one question to try ----------
   D.getElementById("q").addEventListener("change", function (e) {
@@ -107,7 +148,7 @@
   // ---------- the next test, live ----------
   Account.info.then(function (i) {
     var t = i && i.test, box = D.getElementById("sessions");
-    if (i && i.user) { D.getElementById("mine").textContent = "My page"; all("main [data-signin]").forEach(function (a) { a.textContent = "Open your page"; }); }
+    if (i && i.user) return location.replace("/me"); // this page is for people without an account
     if (!t) return;
     var date = (t.weekday ? t.weekday + ", " : "") + t.date, left = t.sessions.reduce(function (n, s) { return n + s.left; }, 0);
     if (t.closed || !t.date) {
@@ -115,6 +156,7 @@
       D.getElementById("book-p").textContent = "Registration is closed right now. Open our Telegram bot and you will hear about the next test first.";
       return measure();
     }
+    var dw = D.getElementById("dock-when"), db = D.createElement("b"); db.textContent = date; dw.textContent = t.sessions.length ? left ? left + (left === 1 ? " seat" : " seats") + " left" : "All seats are taken" : "The next mock test"; dw.insertBefore(db, dw.firstChild);
     var when = D.querySelector("[data-when]"); when.hidden = false; when.textContent = "Next test: " + date + (t.sessions.length ? left ? ", " + left + (left === 1 ? " seat" : " seats") + " left" : ", all seats are taken" : "");
     D.getElementById("book-h").textContent = "Take a seat on " + date;
     t.sessions.forEach(function (s) {
