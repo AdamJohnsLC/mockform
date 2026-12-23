@@ -85,7 +85,7 @@ const REG_COLUMN_ORDER = [
 ];
 // Old sync artefacts and lowercase mirrors that must not show as columns.
 const REG_HIDDEN_KEYS = [
-  "data", "PhoneText", "PendingSince", "LinkToken", "TgChats", "Fresh", "speakingtime", "maintime",
+  "data", "PhoneText", "PendingSince", "LinkToken", "TgChats", "Fresh", "Before", "speakingtime", "maintime",
   "candidatenumber", "phone", "name", "session", "examtype", "school",
   "confirmed", "timestamp",
 ];
@@ -264,13 +264,15 @@ export class Roster {
   fetch(request) {
     return this.state.blockConcurrencyWhile(async () => {
       try {
-        const { op, key, value, seen, wrote = [], miss } = await request.json();
+        const { op, key, value, seen, wrote = [], miss, guard } = await request.json();
         if (op === "gate") return new Response(JSON.stringify({ value: await this.gate(key, !!miss) }));
         if (!(key in STRONG_KEYS)) return new Response("{}", { status: 400 });
         let now = await this.read(key);
         if (op !== "get") {
           let next = op === "delete" ? null : value;
           if (op === "put" && now !== null && seen && seen.length && !(seen.length === 1 && seen[0] === now)) next = mergeLists(key, seen, wrote, value, now);
+          const full = guard && op === "put" ? seatTaken(next, now, guard) : "";
+          if (full) return new Response(JSON.stringify({ value: now, full }));
           if (next !== now) {
             await this.write(key, next, true);
             now = next;
@@ -305,10 +307,35 @@ export class Roster {
   }
 }
 
-async function askRoster(env, body) {
+async function askRosterAll(env, body) {
   const res = await env.ROSTER.get(env.ROSTER.idFromName("main")).fetch("https://roster/", { method: "POST", body: JSON.stringify(body) });
   if (!res.ok) throw new Error("Roster answered " + res.status);
-  return (await res.json()).value;
+  return res.json();
+}
+async function askRoster(env, body) { return (await askRosterAll(env, body)).value; }
+
+// Asked inside the store, on the list as it is about to be saved: does this candidate's
+// new session or speaking time still have room? Whoever arrives second is refused, and
+// nothing is written. A time the candidate already had is never taken away.
+// guard: { cn, main, speak }: how many people a session and a speaking time hold.
+function seatTaken(next, now, guard) {
+  const list = (raw) => { try { const l = JSON.parse(raw); return Array.isArray(l) ? l : []; } catch (e) { return []; } };
+  const rows = list(next), row = rows.find((r) => cnOf(r) === guard.cn), was = list(now).find((r) => cnOf(r) === guard.cn);
+  if (!row) return "";
+  const others = rows.filter((r) => r !== row);
+  const session = (r) => (r ? plainLabel(r.Session || r.session) : ""), speak = (r) => (r ? normalizeTimeLabel(r.SpeakingTime || r.speakingtime) || "" : "");
+  if (guard.main && session(row) && session(row) !== session(was) && others.filter((r) => session(r) === session(row)).length >= guard.main) return "SESSION_FULL";
+  if (guard.speak && speak(row) && speak(row) !== speak(was) && others.filter((r) => speak(r) === speak(row)).length >= guard.speak) return "SPEAKING_SLOT_FULL";
+  return "";
+}
+function plainLabel(v) { return String(v || "").replace(/ \(est\.\)$/, "").trim(); }
+function seatGuard(settings, row) {
+  if (String((settings && settings.registration_mode) || "").trim() === "regular") return null;
+  let sessions = settings && settings.session_config;
+  try { if (typeof sessions === "string") sessions = JSON.parse(sessions); } catch (e) { return null; }
+  if (!Array.isArray(sessions) || !sessions.length) return null;
+  const s = sessions.find((x) => String(x.label).trim() === plainLabel(row.Session));
+  return { cn: cnOf(row), main: s ? Number(s.mainSeats) || Number(s.maxSeats) || 10 : 0, speak: speakingSlotTeachers(sessions) || 0 };
 }
 
 // Wrap the KV binding so every put of "Registrations" schedules one mirror
@@ -357,12 +384,14 @@ function withRegistrationMirror(env, ctx) {
       if (prop === "put") {
         return async function (key, value, opts) {
           if (strong(key)) {
-            const kept = await askRoster(env, { op: "put", key, value: String(value), seen: seen[key] || [], wrote: wrote[key] || [] });
+            const guard = (opts && opts.guard) || undefined;
+            const { value: kept, full } = await askRosterAll(env, { op: "put", key, value: String(value), seen: seen[key] || [], wrote: wrote[key] || [], guard });
+            if (full) return full;
             note(wrote, key, String(value));
             if (key === "Registrations") queue(kept);
-            return;
+            return guard ? "" : undefined; // "": there was room
           }
-          const res = await target.put(key, value, opts);
+          const res = await target.put(key, value, opts && opts.guard !== undefined ? undefined : opts);
           if (key === "Registrations") queue(value);
           return res;
         };
@@ -1153,6 +1182,21 @@ async function pendingHoldMinutes(db) {
   return PENDING_HOLD_MINUTES;
 }
 
+// Somebody repeated a confirmed registration on the website: until the bot confirms the
+// new time, the confirmed one is kept beside it and comes back when nobody confirms.
+const SEAT_FIELDS = ["Session", "SpeakingTime", "MainTime", "ExamType", "School", "Timestamp", "speakingtime", "maintime"];
+function seatBefore(r) {
+  const o = {};
+  SEAT_FIELDS.forEach((k) => { if (r[k] !== undefined) o[k] = r[k]; });
+  return o;
+}
+function seatBack(r) {
+  SEAT_FIELDS.forEach((k) => { if (r.Before[k] !== undefined) r[k] = r.Before[k]; else delete r[k]; });
+  r.Confirmed = true;
+  delete r.Before;
+  delete r.PendingSince;
+}
+
 async function purgeExpiredPending(db) {
   const rows = await db.get("Registrations", "json");
   if (!Array.isArray(rows) || rows.length === 0) return 0;
@@ -1169,7 +1213,11 @@ async function purgeExpiredPending(db) {
     }
     // A row without a readable timestamp is kept; it cannot be aged out safely.
     const ts = Date.parse((r && (r.PendingSince || "")) || "");
-    return !Number.isFinite(ts) ? true : ts >= cutoff;
+    if (!Number.isFinite(ts) || ts >= cutoff) return true;
+    if (!r.Before) return false;
+    seatBack(r);
+    dirty = true;
+    return true;
   });
   const removed = rows.length - kept.length;
   if (removed > 0 || dirty) {
@@ -1244,6 +1292,7 @@ async function handleKV(request, env, subPath, qsParams, parsedBody, ctx) {
         // answer, and nobody gets the candidate number from here.
         const admin = isAdminRequest(request, env);
         const askedName = String(request.headers.get("x-candidate-name") || "").trim().toLowerCase();
+        const askedCn = String(request.headers.get("x-candidate-number") || "").trim();
         const searchPhone = qsParams.Phone || qsParams.phone;
         const cleanSearchPhone = searchPhone ? String(searchPhone).replace(/\D/g, "").slice(-9) : null;
         const filtered = rows.map(correctRegistration).map(withoutLinkToken).filter((r) => {
@@ -1251,6 +1300,7 @@ async function handleKV(request, env, subPath, qsParams, parsedBody, ctx) {
             const rPhone = String(r.Phone || r.phone || "").replace(/\D/g, "").slice(-9);
             if (rPhone !== cleanSearchPhone) return false;
           }
+          if (!admin && cleanSearchPhone && askedCn && cnOf(r) === askedCn) return true; // the number stays right when staff correct the name
           if (!admin && (!askedName || String(r.Name || r.name || "").trim().toLowerCase() !== askedName)) return false;
           for (const key in qsParams) {
             if (key === "sheet" || key === "Phone" || key === "phone") continue;
@@ -1444,6 +1494,8 @@ async function handleKV(request, env, subPath, qsParams, parsedBody, ctx) {
         // An admin may edit any row; a candidate must prove the row is theirs
         // with the name on it (a guessed phone number alone is not enough).
         const isAdmin = isAdminRequest(request, env);
+        const reqNumber = String(request.headers.get("X-Candidate-Number") || "").trim();
+        let ownCn = "", guard = null;
         if (!isAdmin) {
           if (!reqName) {
             return new Response(
@@ -1451,26 +1503,25 @@ async function handleKV(request, env, subPath, qsParams, parsedBody, ctx) {
               { status: 403, headers: corsHeaders },
             );
           }
-          const owns = rows.some((r) => {
-            const rp = String(r.Phone || r.phone || "").replace(/\D/g, "").slice(-9);
-            const nm = String(r.Name || r.name || "").trim().toLowerCase();
-            return rp === cleanPhoneToUpdate && nm === reqName;
-          });
-          if (!owns) {
+          const mine = rows.find((r) => normPhone9(r.Phone || r.phone) === cleanPhoneToUpdate && !!reqNumber && cnOf(r) === reqNumber) ||
+            rows.find((r) => normPhone9(r.Phone || r.phone) === cleanPhoneToUpdate && String(r.Name || r.name || "").trim().toLowerCase() === reqName);
+          if (!mine) {
             return new Response(
               JSON.stringify({ error: "Unauthorized: name does not match this registration" }),
               { status: 403, headers: corsHeaders },
             );
           }
-          // Identity and confirmation stay server-controlled: a candidate cannot
-          // rename, move the row to another phone, claim another candidate
-          // number or confirm themselves.
-          for (const protectedKey of [
-            "Name", "name", "Phone", "phone",
-            "CandidateNumber", "candidatenumber",
-            "Confirmed", "confirmed", "LinkToken", "PendingSince", "TgChats", "Fresh", "Attending",
-          ]) {
-            delete payload[protectedKey];
+          // A candidate changes the time (and the school), nothing else: no renaming,
+          // no other phone or number, no confirming themselves.
+          for (const k of Object.keys(payload)) if (!["Session", "SpeakingTime", "MainTime", "ExamType", "School"].includes(k)) delete payload[k];
+          ownCn = cnOf(mine);
+          const next = Object.assign({}, mine, payload);
+          if (plainLabel(next.Session) !== plainLabel(mine.Session) || normalizeTimeLabel(next.SpeakingTime) !== normalizeTimeLabel(mine.SpeakingTime)) {
+            const settings = await readSettings(db);
+            if (registrationClosed(settings)) return jsonResp({ error: "REGISTRATION_CLOSED", message: "Registration for this test is closed." }, 403);
+            const conflict = await validateScheduling(db, rows.filter((r) => r !== mine), next);
+            if (conflict) return jsonResp({ error: conflict }, 409);
+            guard = seatGuard(settings, next);
           }
         }
         const reqCn = isAdmin
@@ -1483,7 +1534,7 @@ async function handleKV(request, env, subPath, qsParams, parsedBody, ctx) {
           if (rp === cleanPhoneToUpdate) {
             const rowCn = String(r.CandidateNumber || r.candidatenumber || "").trim();
             const rowName = String(r.Name || r.name || "").trim().toLowerCase();
-            const targeted = reqName ? rowName === reqName : reqCn ? rowCn === reqCn : isAdmin;
+            const targeted = ownCn ? rowCn === ownCn : reqName ? rowName === reqName : reqCn ? rowCn === reqCn : isAdmin;
             if (!targeted) return correctRegistration(r);
             updated++;
             var correctedRow = correctRegistration(r);
@@ -1496,14 +1547,15 @@ async function handleKV(request, env, subPath, qsParams, parsedBody, ctx) {
             // keep them in step with the PascalCase fields, as POST does.
             if (merged.SpeakingTime !== undefined) merged.speakingtime = merged.SpeakingTime;
             if (merged.MainTime !== undefined) merged.maintime = merged.MainTime;
+            if (merged.Confirmed === true) delete merged.Before;
             changedRows.push(merged);
             return merged;
           }
           return correctRegistration(r);
         });
         if (updated > 0) {
-          await db.put("Registrations", JSON.stringify(rows));
-          bgSync();
+          const full = await db.put("Registrations", JSON.stringify(rows), guard ? { guard } : undefined);
+          if (full) return jsonResp({ error: full }, 409);
 
           if (token) {
             try {
@@ -2148,6 +2200,7 @@ async function linkRowToChat(db, cn, chatId) {
   row.TgChats = [chatId].concat(others).slice(0, 3);
   row.Confirmed = true;
   delete row.Fresh;
+  delete row.Before;
   await db.put("Registrations", JSON.stringify(regs));
   const users = (await db.get("TelegramUsers", "json")) || {};
   await db.put("TelegramUsers", JSON.stringify(tgLinkPhone(users, row.Phone || row.phone, chatId)));
@@ -2249,7 +2302,7 @@ async function askToConfirmRow(token, chatId, r, changed) {
     parse_mode: "HTML",
     reply_markup: { inline_keyboard: [[
       { text: "✅ Yes, confirm", callback_data: "cf:" + cnOf(r) },
-      changed ? { text: "Cancel my seat", callback_data: "cx:" + cnOf(r) } : { text: "Not mine", callback_data: "nm:" + cnOf(r) },
+      r.Before ? { text: "Keep my earlier time", callback_data: "nm:" + cnOf(r) } : changed ? { text: "Cancel my seat", callback_data: "cx:" + cnOf(r) } : { text: "Not mine", callback_data: "nm:" + cnOf(r) },
     ]] },
   });
 }
@@ -2809,6 +2862,11 @@ async function handleCallback(db, token, env, q) {
     return sendTelegram(token, "editMessageReplyMarkup", { chat_id: chatId, message_id: msgId, reply_markup: { inline_keyboard: [] } });
   }
   if (act === "nm") {
+    if (row.Confirmed !== true && row.Before) {
+      const regs = await readRegistrations(db), mine = regs.find((r) => cnOf(r) === arg);
+      if (mine && mine.Before) { seatBack(mine); await db.put("Registrations", JSON.stringify(regs)); }
+      return replace("Done. Nothing was changed, the seat you confirmed earlier stays yours.");
+    }
     if (row.Confirmed !== true) await removeRegistration(db, arg);
     return replace("Removed. The seat is free again.");
   }
@@ -3008,6 +3066,7 @@ async function adminCandidateAction(env, body) {
 
   if (action === "confirm") {
     row.Confirmed = true;
+    delete row.Before;
     await db.put("Registrations", JSON.stringify(regs));
     return jsonResp({ ok: true }, 200);
   }
@@ -4189,6 +4248,7 @@ function withoutLinkToken(reg) {
   delete copy.LinkToken;
   delete copy.TgChats;
   delete copy.Fresh;
+  delete copy.Before;
   return copy;
 }
 
@@ -4614,22 +4674,22 @@ async function handleChangeSpeakingSlot(request, env, parsedBody, ctx) {
   } catch (e) {}
   const capacity = speakingSlotTeachers(sessions) || 1;
   const held = countSpeakingHolders(rows, newTime, String(reg.CandidateNumber || reg.candidatenumber || "").trim());
+  const taken = () => new Response(
+    JSON.stringify({ error: "SPEAKING_SLOT_FULL", message: "That speaking slot was just taken by another candidate. Please choose another slot." }),
+    { status: 409, headers: corsHeaders }
+  );
 
-  if (held >= capacity) {
-    return new Response(
-      JSON.stringify({
-        error: "SPEAKING_SLOT_FULL",
-        message: "That speaking slot was just taken by another candidate. Please choose another slot.",
-      }),
-      { status: 409, headers: corsHeaders }
-    );
-  }
+  if (registrationClosed(settings) && !isAdminRequest(request, env)) return jsonResp({ error: "REGISTRATION_CLOSED", message: "Registration for this test is closed. Please ask the staff." }, 403);
+  if (held >= capacity) return taken();
+  // Its own seat always counts as free here: only the overlap with the test is new.
+  if ((await validateScheduling(db, [], { Session: reg.Session, SpeakingTime: newTime })) === "SPEAKING_OVERLAPS_MAIN")
+    return jsonResp({ error: "SPEAKING_OVERLAPS_MAIN", message: "That time is during your own test. Please choose another." }, 409);
 
   // Format speaking time to match Google Sheets standard format
   const formattedNewTime = newTime.indexOf("(est.)") !== -1 ? newTime : (newTime + " (est.)");
   rows[regIndex].SpeakingTime = formattedNewTime;
   rows[regIndex].speakingtime = formattedNewTime;
-  await db.put("Registrations", JSON.stringify(rows));
+  if (await db.put("Registrations", JSON.stringify(rows), { guard: seatGuard(settings, rows[regIndex]) })) return taken();
 
   // Update Seats KV map
   let seatsObj = (await db.get("Seats", "json")) || {};
@@ -4841,6 +4901,7 @@ async function saveRegistration(db, rows, usedNumbers, payload, existingRow, own
     existingRow.CandidateNumber = cn;
     if (!existingRow.LinkToken) existingRow.LinkToken = newLinkToken();
     if (!owner) {
+      if (existingRow.Confirmed === true) existingRow.Before = seatBefore(JSON.parse(before));
       existingRow.Confirmed = false; // slots changed → confirm in the bot again
       existingRow.PendingSince = new Date().toISOString(); // server clock: the hold starts now
       delete existingRow.Fresh; // whoever repeats a registration gets no results with it
@@ -4848,7 +4909,7 @@ async function saveRegistration(db, rows, usedNumbers, payload, existingRow, own
   } else {
     cn = generateUniqueCandidateNumber(rows, usedNumbers);
     // Only the server decides these, whatever the request says.
-    ["TgChats", "Attending", "candidatenumber", "confirmed"].forEach((k) => { delete payload[k]; });
+    ["TgChats", "Attending", "Before", "candidatenumber", "confirmed"].forEach((k) => { delete payload[k]; });
     payload.CandidateNumber = cn;
     payload.Confirmed = false; // from the website: complete only after the bot link
     payload.PendingSince = new Date().toISOString();
@@ -4859,12 +4920,14 @@ async function saveRegistration(db, rows, usedNumbers, payload, existingRow, own
   const row = existingRow || payload;
   if (owner) {
     row.Confirmed = true;
+    delete row.Before;
     row.TgChats = [owner].concat((row.TgChats || []).filter((c) => c !== owner)).slice(0, 3);
   }
-  await db.put("Registrations", JSON.stringify(rows));
+  // The store refuses the seat when somebody else took the last one a moment ago.
+  const full = await db.put("Registrations", JSON.stringify(rows), { guard: seatGuard(await readSettings(db), row) });
+  if (full !== undefined) return { cn, row, lost: full };
 
-  // Race guard: if two requests claimed the last seat at the same moment, the
-  // later one loses it and is told the slot is full.
+  // Without the store (KV alone) the later of two requests gives the seat back afterwards.
   let lost = "";
   try { lost = (await releaseOverbookedSlot(db, cn)) ? "SPEAKING_SLOT_FULL" : ""; } catch (e) { console.warn("Slot convergence check skipped:", e); }
   if (lost && before) {

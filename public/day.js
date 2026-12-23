@@ -110,6 +110,7 @@ function dayChoice() {
     var s = SLOTS.find(function (x) { return x.id === reg.slotId || x.label === label; });
     c = { slot: s ? s.id : null, speak: plainTime(reg.speakTime) || null };
     if (step === 4 && newSlotChoice) c = { slot: newSlotChoice, speak: null };
+    if (step === 7 && moveTo) c = { slot: moveTo, speak: null };
     if (step === 7 && newSpeakChoice) c.speak = newSpeakChoice;
   }
   if (step === 1) c.speak = null;
@@ -171,8 +172,8 @@ function headline() {
     var n = daysToTest();
     return [n === 0 ? "Your test is today" : dayDate() ? "See you on " + dayDate() : "You are registered", "Come 10 minutes early and bring your ID."];
   }
-  if (step === 4) return ["Move to another session", "Your seat stays yours until you confirm a new one."];
-  if (step === 7) return [lacksSpeaking(reg) ? "When will you speak?" : "Choose another speaking time", ""];
+  if (step === 4) return ["Choose another test time", "Your seat stays yours until the new one is saved."];
+  if (step === 7) return [moveTo || lacksSpeaking(reg) ? "When will you speak?" : "Choose another speaking time", ""];
   if (isRegistrationClosed()) return ["Registration is closed", "The next test will open on this page."];
   if (needsTelegram() && [1, 2, 5, 6].indexOf(step) !== -1) return ["Register for the mock test", ""];
   if (step === 2) return ["Who is taking the test?", registrationMode === "regular" && !person ? "We will confirm your seat in Telegram." : ""];

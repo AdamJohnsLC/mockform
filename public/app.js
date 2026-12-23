@@ -518,15 +518,18 @@ async function fetchWithRetry(url, opts) {
 
 // Other people book too, on the website and in the bot: the numbers on screen follow.
 async function followSeats(admin) {
-  if (registrationMode === "regular" || document.hidden || (admin !== true && step !== 1 && step !== 6)) return;
+  if (registrationMode === "regular" || document.hidden || (admin !== true && [1, 4, 6, 7].indexOf(step) === -1) || submitting && admin !== true) return;
   try {
     var res = await fetch(API + "?sheet=Seats", { cache: "no-store" });
     var rows = res.ok ? await res.json() : null;
     if (!Array.isArray(rows)) return;
     var before = JSON.stringify(seats);
     applySeatRows(rows);
-    if (JSON.stringify(seats) === before || (step !== 1 && step !== 6)) return; // the admin page draws itself
+    if (JSON.stringify(seats) === before || [1, 4, 6, 7].indexOf(step) === -1 || submitting) return; // the admin page draws itself
     if (form.speak && speakPoolRemaining(speakPoolId(form.speak)) <= 0) form.speak = null;
+    var own = String((getRegistration() || {}).speakTime || "").replace(/ \(est\.\)$/, "").trim();
+    if (newSpeakChoice && newSpeakChoice !== own && speakPoolRemaining(speakPoolId(newSpeakChoice)) <= 0) newSpeakChoice = null;
+    if (newSlotChoice && step === 4 && seats[newSlotChoice] <= 0) newSlotChoice = null;
     render();
   } catch (e) {}
 }
@@ -709,7 +712,8 @@ async function loadSeats() {
               updatedRegData.examType = existing.examType;
             }
             var serverSpeak = serverReg.SpeakingTime || serverReg.speakingtime;
-            if (serverSpeak) updatedRegData.speakTime = serverSpeak;
+            if (serverSpeak) updatedRegData.speakTime = serverSpeak; else delete updatedRegData.speakTime;
+            updatedRegData.confirmed = serverReg.Confirmed === true; // it may wait for the bot again
             var serverMain = serverReg.MainTime || serverReg.maintime;
             if (serverMain) updatedRegData.mainTime = serverMain;
 
@@ -848,6 +852,7 @@ function registrationAuthHeaders() {
   var name = (reg && reg.name) || (typeof form !== "undefined" && form.name) || "";
   var headers = { "Content-Type": "application/json" };
   if (String(name).trim()) headers["X-Candidate-Name"] = String(name).trim();
+  if (reg && reg.candidateNumber) headers["X-Candidate-Number"] = String(reg.candidateNumber).trim();
   return headers;
 }
 
@@ -862,30 +867,6 @@ async function updateRegistrationRecord(phone, fields) {
     },
   );
   if (!res.ok) throw new Error("Update record error " + res.status);
-}
-
-async function updateRegistrationSlot(
-  phone,
-  newSlotLabel,
-  newExamType,
-  newSpeakTime,
-  newMainTime,
-) {
-  var payload = { Session: sheetTime(newSlotLabel) };
-  if (newExamType)
-    payload.ExamType = newExamType === "speaking" ? "Speaking" : "Main";
-  if (newSpeakTime !== undefined) payload.SpeakingTime = newSpeakTime || "";
-  if (newMainTime !== undefined) payload.MainTime = newMainTime || "";
-  var res = await fetch(
-    API + "/Phone/" + phonePathSeg(phone) + "?sheet=Registrations",
-    {
-      method: "PATCH",
-      headers: registrationAuthHeaders(),
-      body: JSON.stringify({ data: payload }),
-    },
-  );
-  if (!res.ok) throw new Error("Update API error " + res.status);
-  return res;
 }
 
 // A phone can hold only one registration. Releasing the row from an earlier test
@@ -1194,12 +1175,12 @@ function sessionCard(s, selected, mine, action) {
 }
 
 // Speaking times, before and after the test.
-function speakTimes(si, chosen, current, action) {
+function speakTimes(si, chosen, current, action, moving) { // moving: the time the student has now may be kept
   var mainStart = toMin(si.label), before = "", after = "", open = false;
   buildSpeakingGrid(SLOTS, dayConfig).forEach(function (g) {
     if (g.blockedByMain.indexOf(si.id) !== -1) return; // it would overlap this candidate's test
     var rem = seats[g.poolId] !== undefined ? Number(seats[g.poolId]) : g.capacity, mine = g.label === current;
-    var off = mine || rem <= 0 || g.capacity <= 0;
+    var off = g.capacity <= 0 || (mine ? !moving : rem <= 0);
     if (!off) open = true;
     var cell = '<div class="speak-cell' + (off ? " disabled" : "") + (mine ? " mine" : rem <= 0 ? " full" : "") + (chosen === g.label ? " selected" : "") +
       '" data-key="' + g.label + '" data-speak="' + g.label + '"' + (off ? "" : " onclick=\"" + action + "('" + g.label + "')\"") + ' aria-label="' + g.label + ", " + (mine ? "your time" : off ? "full" : rem + " free") + '">' +
@@ -1602,14 +1583,17 @@ function renderManage() {
 }
 
 var newSpeakChoice = null;
+var moveTo = null; // the new session, while its speaking time is being chosen
 var changeSpeakError = null;
 
 function goChangeSpeakSlot() {
   newSpeakChoice = null;
+  moveTo = null;
   changeSpeakError = null;
   step = 7;
   render();
 }
+function keepSeat() { moveTo = newSlotChoice = newSpeakChoice = null; step = 3; render(); }
 
 function selectNewSpeak(label) {
   newSpeakChoice = label;
@@ -1624,7 +1608,7 @@ function renderChangeSpeak() {
     return renderStep1();
   }
   var si = SLOTS.find(function (s) {
-    return s.id === reg.slotId || s.label === reg.slotLabel;
+    return moveTo ? s.id === moveTo : s.id === reg.slotId || s.label === reg.slotLabel;
   });
   if (!si) {
     step = 3;
@@ -1633,20 +1617,21 @@ function renderChangeSpeak() {
 
   var currentSpeak = String(reg.speakTime || "").replace(/ \(est\.\)$/, "").trim();
 
-  var times = speakTimes(si, newSpeakChoice, currentSpeak, "selectNewSpeak");
-  var canConfirm = !!newSpeakChoice && newSpeakChoice !== currentSpeak;
+  var times = speakTimes(si, newSpeakChoice, currentSpeak, "selectNewSpeak", !!moveTo);
+  var canConfirm = !!newSpeakChoice && (!!moveTo || newSpeakChoice !== currentSpeak);
   var errCard = changeSpeakError
     ? '<div class="err-banner" style="margin-bottom:14px"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg><span>' + esc(changeSpeakError) + '</span></div>'
     : "";
 
   return (
     errCard +
-    '<div class="selected-slot-recap"><div class="recap-time">Test at ' + esc(plainTime(reg.slotLabel)) + (currentSpeak ? ", speaking now at " + esc(currentSpeak) : "") + "</div></div>" +
+    '<div class="selected-slot-recap"><div class="recap-time">Test at ' + esc(moveTo ? si.label : plainTime(reg.slotLabel)) + (moveTo ? "" : currentSpeak ? ", speaking now at " + esc(currentSpeak) : "") + "</div></div>" +
     times.html +
+    (times.open ? "" : '<div class="err-banner" role="status">No other speaking times are left for this session.</div>') +
     '<div class="actions"><button class="btn-primary" onclick="confirmChangeSpeakSlot()" ' + (canConfirm && !submitting ? "" : "disabled") + '>' +
-    (submitting ? "Updating speaking time…" : newSpeakChoice ? "Speak at " + esc(newSpeakChoice) : "Choose a time") +
+    (submitting ? "Saving…" : newSpeakChoice ? "Speak at " + esc(newSpeakChoice) : "Choose a time") +
     '</button>' +
-    '<button class="btn-secondary" onclick="step=3;render()">' + (currentSpeak ? "Keep my time" : "Later") + '</button></div>'
+    '<button class="btn-secondary" onclick="keepSeat()">' + (moveTo ? "Keep my seat" : currentSpeak ? "Keep my time" : "Later") + '</button></div>'
   );
 }
 
@@ -1654,6 +1639,7 @@ async function confirmChangeSpeakSlot() {
   if (!newSpeakChoice || submitting) return;
   var reg = getRegistration();
   if (!reg) return;
+  if (moveTo) return saveMove(moveTo, newSpeakChoice);
 
   var currentSpeak = String(reg.speakTime || "").replace(/ \(est\.\)$/, "").trim();
   if (newSpeakChoice === currentSpeak) return;
@@ -1722,9 +1708,9 @@ function renderChangeSlot() {
     '<div class="actions"><button class="btn-primary" onclick="confirmChangeSlot()" ' +
     (canConfirm && !submitting ? "" : "disabled") +
     ">" +
-    (submitting ? "Saving\u2026" : "Confirm new session") +
+    (submitting ? "Saving\u2026" : newSlotChoice ? "Continue" : "Choose a time") +
     "</button>" +
-    '<button class="btn-secondary" onclick="step=3;newSlotChoice=null;render()">Keep my session</button></div>'
+    '<button class="btn-secondary" onclick="keepSeat()">Keep my seat</button></div>'
   );
 }
 
@@ -2141,6 +2127,7 @@ function goChangeSlot() {
     return;
   }
   newSlotChoice = null;
+  moveTo = null;
   step = 4;
   render();
 }
@@ -2382,26 +2369,7 @@ async function seatGone(reg) {
 
 async function performCancellationLogic(reg) {
   if (!reg) return;
-  // Always free main seat (if the session still exists).
-  if (VALID_SLOT_IDS.indexOf(reg.slotId) !== -1) {
-    try {
-      await restoreOldSeat(reg.slotId);
-    } catch (e) {
-      console.warn("Could not restore main seat on cancellation (non-fatal):", e);
-    }
-  }
-  // Free the speaking-grid pool for the chosen 15-min slot.
-  var speakLabel = reg.speakTime || reg.SpeakingTime || reg.speakingtime;
-  if (speakLabel) {
-    speakLabel = String(speakLabel).replace(/ \(est\.\)$/, "").trim();
-    if (/^\d{1,2}:\d{2}$/.test(speakLabel)) {
-      try {
-        await restoreOldSeat(speakPoolId(speakLabel));
-      } catch (e) {
-        console.warn("Could not restore speaking seat on cancellation (non-fatal):", e);
-      }
-    }
-  }
+  // The server counts the free seats from the registrations: removing the row frees them.
   var cancelledSlotId = reg.slotId;
 
   var cleanPhone = (reg.phone || "").replace(/\D/g, "");
@@ -2413,7 +2381,6 @@ async function performCancellationLogic(reg) {
   if (cleanPhone.length > 3) {
     // The server wants the name or the candidate number with the phone.
     var headers = registrationAuthHeaders(), delRes = null, why = null;
-    if (reg.candidateNumber) headers["X-Candidate-Number"] = String(reg.candidateNumber).trim();
     try {
       delRes = await fetch(API + "/Phone/" + phonePathSeg(cancelPhone) + "?sheet=Registrations", { method: "DELETE", headers: headers });
     } catch (e) { why = e; }
@@ -2468,91 +2435,61 @@ async function cancelRegistration() {
   }
 }
 
-async function confirmChangeSlot() {
+// Nothing is saved until the new speaking time is chosen too: leaving halfway keeps the seat as it was.
+function confirmChangeSlot() {
   var reg = getRegistration();
-  if (!reg || !newSlotChoice || newSlotChoice === reg.slotId) return;
-  if (VALID_SLOT_IDS.indexOf(newSlotChoice) === -1) return;
-  // Main pool capacity check (new model: main pool only at this stage).
-  var newMainPool = newSlotChoice;
-  if (seats[newMainPool] !== undefined && seats[newMainPool] <= 0) {
-    showToast("Sorry, that session just filled up. Please choose another.", "error");
-    render();
-    return;
-  }
+  if (!reg || submitting || !newSlotChoice || newSlotChoice === reg.slotId || VALID_SLOT_IDS.indexOf(newSlotChoice) === -1) return;
+  if (!isMSSession(newSlotChoice)) return saveMove(newSlotChoice, "");
+  moveTo = newSlotChoice;
+  newSpeakChoice = null;
+  changeSpeakError = null;
+  step = 7;
+  render();
+}
+
+var MOVE_ERRORS = {
+  SESSION_FULL: "That test time has just filled up. Your seat is unchanged.",
+  SPEAKING_SLOT_FULL: "That speaking time was just taken. Your seat is unchanged. Please choose another.",
+  SPEAKING_OVERLAPS_MAIN: "That speaking time is during your test. Please choose another.",
+  REGISTRATION_CLOSED: "Registration is closed, so the time can't be changed any more. Your seat is unchanged.",
+};
+async function saveMove(slotId, speak) {
+  var reg = getRegistration(), slot = SLOTS.find(function (s) { return s.id === slotId; });
+  if (!reg || !slot || submitting) return;
   submitting = true;
   render();
-  var oldSlotId = reg.slotId;
-  var newSlotInfo = SLOTS.find(function (s) {
-    return s.id === newSlotChoice;
-  });
-  if (!newSlotInfo) {
-    submitting = false;
-    render();
-    return;
-  }
-  var cleanPhone = reg.phone.replace(/\D/g, "");
-  var newSeatClaimed = false;
-  // Free the old speaking pool so the student can pick a fresh one for the new session.
-  var oldSpeakLabel = reg.speakTime || "";
-  oldSpeakLabel = String(oldSpeakLabel).replace(/ \(est\.\)$/, "").trim();
+  var problem = "", code = "";
   try {
-    await updateSeat(newMainPool, -1);
-    newSeatClaimed = true;
-    if (/^\d{1,2}:\d{2}$/.test(oldSpeakLabel)) {
-      try { await restoreOldSeat(speakPoolId(oldSpeakLabel)); } catch (e) {}
-    }
-    try {
-      if (VALID_SLOT_IDS.indexOf(oldSlotId) !== -1) {
-        await restoreOldSeat(oldSlotId);
-      }
-    } catch (e) {}
-    // Clear speaking choice — the user must re-pick one valid for the new main.
-    delete reg.speakTime;
-    delete reg.mainTime;
-    delete reg.examType;
-    reg.slotId = newSlotChoice;
-    reg.slotLabel = newSlotInfo.label;
+    var res = await fetch(API + "/Phone/998" + String(reg.phone || "").replace(/\D/g, "").slice(-9) + "?sheet=Registrations", {
+      method: "PATCH",
+      headers: registrationAuthHeaders(),
+      body: JSON.stringify({ data: {
+        Session: sheetTime(slot.label), SpeakingTime: speak ? sheetTime(speak) : "", MainTime: speak ? sheetTime(slot.label) : "",
+        ExamType: !speak ? "" : toMin(speak) < toMin(slot.label) ? "Speaking" : "Main",
+      } }),
+    });
+    var d = await res.json().catch(function () { return {}; });
+    if (!res.ok || !d.updated) { code = d.error || ""; problem = MOVE_ERRORS[code] || "The new time was not saved. Your seat is unchanged. Please tell the staff if this repeats."; }
+  } catch (e) { problem = "No answer from the server. Please check your connection and try again."; }
+  if (!problem) {
+    reg.slotId = slot.id;
+    reg.slotLabel = slot.label;
+    delete reg.speakTime; delete reg.mainTime; delete reg.examType;
+    if (speak) { reg.speakTime = speak; reg.mainTime = slot.label; reg.examType = toMin(speak) < toMin(slot.label) ? "speaking" : "main"; }
     saveRegistration(reg);
-    // Update sheet: clear SpeakingTime/MainTime/ExamType pending re-pick.
-    try {
-      await updateRegistrationSlot(
-        "998" + cleanPhone,
-        newSlotInfo.label,
-        null,
-        "",
-        sheetTime(newSlotInfo.label),
-      );
-    } catch (e) {}
-    submitting = false;
-    var goSpeak = isMSSession(reg.slotId);
-    newSlotChoice = null;
-    if (goSpeak) {
-      form.slot = reg.slotId;
-      form.speak = null;
-      step = 6;
-    } else {
-      step = 3;
-    }
-    render();
-  } catch (err) {
-    submitting = false;
-    if (newSeatClaimed) {
-      // New seat was claimed but something else failed — still save locally
-      reg.slotId = newSlotChoice;
-      reg.slotLabel = newSlotInfo.label;
-      saveRegistration(reg);
-      newSlotChoice = null;
-      step = 3;
-    } else {
-      step = 3; // stay on manage screen
-    }
-    render();
-    if (!newSeatClaimed) {
-      alert(
-        "Could not change session — please check your connection and try again.",
-      );
-    }
+    moveTo = newSlotChoice = newSpeakChoice = null;
+    step = 3;
+    showToast("Your new time is saved.", "success");
   }
+  try { await loadSessionConfig(); await followSeats(true); } catch (e) {}
+  submitting = false;
+  if (problem) {
+    if (code === "SESSION_FULL") { moveTo = newSlotChoice = null; step = 4; }
+    if (code === "SPEAKING_SLOT_FULL") newSpeakChoice = null;
+    changeSpeakError = step === 7 ? problem : null;
+    showToast(problem, "error");
+  }
+  render();
 }
 
 // --- SHA-256 (native Web Crypto) ---

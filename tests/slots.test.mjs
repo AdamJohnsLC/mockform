@@ -207,3 +207,84 @@ test("the backup copy never misses a change made while it is being written", asy
   fail = false; await r.alarm();
   assert.equal(kv.get("LiveResults"), '{"a":3}', "a failed copy is made again");
 });
+
+// ---------------------------------------------------------------- changing a seat
+const TWO = [
+  { id: "main_0900", label: "09:00", mainSeats: 1, teachers: 2, speakingEnabled: true, speakingDuration: 15, mainDuration: 150, bufferMinutes: 10 },
+  { id: "main_1300", label: "13:00", mainSeats: 10, teachers: 2, speakingEnabled: true, speakingDuration: 15, mainDuration: 150, bufferMinutes: 10 },
+];
+const seat = (cn, name, phone, session, speak, more = {}) => ({ CandidateNumber: cn, Name: name, Phone: "998" + phone, School: "Other", Session: session + " (est.)", MainTime: session + " (est.)", SpeakingTime: speak + " (est.)", speakingtime: speak + " (est.)", Confirmed: true, Timestamp: "2026-01-01T00:00:00.000Z", LinkToken: "k" + "a".repeat(14) + cn, ...more });
+const two = (rows, more = {}) => world({ Settings: { ...settings, session_config: JSON.stringify(TWO), ...more }, Registrations: rows });
+const patch = (at, phone, name, data, headers = {}) => at.call("PATCH", "/api/Phone/998" + phone + "?sheet=Registrations", { data }, { "X-Candidate-Name": name, ...headers });
+const move = { Session: "09:00 (est.)", MainTime: "09:00 (est.)", SpeakingTime: "12:00 (est.)", ExamType: "Main" };
+const web = (at, name, phone, session, speak) => at.call("POST", "/api/?sheet=Registrations", { data: { Name: name, Phone: "998" + phone, School: "Other", Session: session + " (est.)", MainTime: session + " (est.)", SpeakingTime: speak + " (est.)", Timestamp: new Date().toISOString() } });
+const at = (rows, cn) => rows.find((r) => r.CandidateNumber === cn);
+
+test("a seat can't be moved into a full session", async () => {
+  const w = two([seat("111111", "Ali A", "901111111", "09:00", "12:15"), seat("222222", "Bek B", "902222222", "13:00", "10:00")]);
+  const r = await patch(w.pc, "902222222", "Bek B", move);
+  assert.equal(r.status, 409); assert.equal(r.json.error, "SESSION_FULL");
+  assert.equal(at(await roster(w.pc), "222222").Session, "13:00 (est.)");
+});
+
+test("after the deadline a seat can't be moved", async () => {
+  const w = two([seat("222222", "Bek B", "902222222", "13:00", "10:00")], { deadline: new Date(Date.now() - 36e5).toISOString() });
+  assert.equal((await patch(w.pc, "902222222", "Bek B", move)).status, 403);
+  assert.equal((await w.pc.call("POST", "/api/change-speaking-slot", { CandidateNumber: "222222", Phone: "902222222", NewSpeakingTime: "10:15" })).status, 403);
+  assert.equal(at(await roster(w.pc), "222222").SpeakingTime, "10:00 (est.)");
+});
+
+test("the last seat of a session goes to one person, new or moving", async () => {
+  const people = Array.from({ length: 5 }, (_, i) => seat("30000" + i, "Move " + "ABCDE"[i], "90300000" + i, "13:00", ["10:00", "10:15", "10:30", "10:45", "11:00"][i]));
+  const w = two(people);
+  await Promise.all([
+    ...people.map((p, i) => patch(i % 2 ? w.pc : w.phone, p.Phone.slice(3), p.Name, { ...move, SpeakingTime: ["12:00", "12:15", "12:30", "12:45", "13:00"][i] + " (est.)" })),
+    ...[0, 1, 2].map((i) => web(w.pc, "New " + "ABC"[i], "90400000" + i, "09:00", ["13:15", "13:30", "13:45"][i])),
+  ]);
+  const rows = await roster(w.pc);
+  assert.equal(rows.filter((r) => /^09:00/.test(r.Session)).length, 1);
+  assert.equal(rows.filter((r) => /^Move/.test(r.Name)).length, 5, "nobody who had a seat lost it");
+});
+
+test("one speaking time left: only one of those moving gets it", async () => {
+  const people = Array.from({ length: 5 }, (_, i) => seat("50000" + i, "Talk " + "ABCDE"[i], "90500000" + i, "13:00", ["10:00", "10:15", "10:30", "10:45", "11:00"][i]));
+  const w = two(people);
+  const got = await Promise.all(people.map((p, i) => (i % 2 ? w.pc : w.phone).call("POST", "/api/change-speaking-slot", { CandidateNumber: p.CandidateNumber, Phone: p.Phone, NewSpeakingTime: "09:00" })));
+  assert.equal(got.filter((r) => r.status === 200).length, 2);
+  assert.equal((await roster(w.pc)).filter((r) => r.SpeakingTime === "09:00 (est.)").length, 2);
+});
+
+test("speaking can't be moved into the candidate's own test", async () => {
+  const w = two([seat("222222", "Bek B", "902222222", "13:00", "10:00")]);
+  assert.equal((await w.pc.call("POST", "/api/change-speaking-slot", { CandidateNumber: "222222", Phone: "902222222", NewSpeakingTime: "14:00" })).status, 409);
+});
+
+test("a candidate changes the time and nothing else", async () => {
+  const w = two([seat("222222", "Bek B", "902222222", "13:00", "10:00")]);
+  const r = await patch(w.pc, "902222222", "Old Name", { ...move, SpeakingTime: "12:00 (est.)", Name: "X", Junk: "y".repeat(50) }, { "X-Candidate-Number": "222222" });
+  assert.equal(r.status, 200, "the number works after staff corrected the name");
+  const row = at(await roster(w.pc), "222222");
+  assert.equal(row.Session, "09:00 (est.)"); assert.equal(row.SpeakingTime, "12:00 (est.)"); assert.equal(row.Name, "Bek B"); assert.equal(row.Junk, undefined); assert.equal(row.Confirmed, true);
+});
+
+test("somebody repeats a confirmed registration and never confirms: the first seat stays", async () => {
+  const w = two([seat("222222", "Bek B", "902222222", "13:00", "10:00", { TgChats: [7] })]);
+  assert.equal((await web(w.pc, "Bek B", "902222222", "09:00", "12:00")).status, 200);
+  assert.equal(at(await roster(w.pc), "222222").Confirmed, false);
+  const real = Date.now; Date.now = () => real() + 46 * 6e4;
+  try {
+    const row = at(await roster(w.pc), "222222");
+    assert.ok(row, "the confirmed seat is not thrown away");
+    assert.equal(row.Confirmed, true); assert.equal(row.Session, "13:00 (est.)"); assert.equal(row.SpeakingTime, "10:00 (est.)"); assert.equal(row.Before, undefined);
+  } finally { Date.now = real; }
+});
+
+test("'Not me' on a repeated registration keeps the seat that was confirmed", async () => {
+  const w = two([seat("222222", "Bek B", "902222222", "13:00", "10:00", { TgChats: [7] })]);
+  w.pc.env.TELEGRAM_WEBHOOK_SECRET = "s";
+  await web(w.pc, "Bek B", "902222222", "09:00", "12:00");
+  await w.pc.call("POST", "/bot", { callback_query: { id: "1", from: { id: 7 }, data: "nm:222222", message: { message_id: 5, chat: { id: 7 } } } }, { "X-Telegram-Bot-Api-Secret-Token": "s" });
+  for (let i = 0; i < 40 && at(await roster(w.pc), "222222").Before === undefined && at(await roster(w.pc), "222222").Confirmed !== true; i++) await new Promise((r) => setTimeout(r, 10));
+  const row = at(await roster(w.pc), "222222");
+  assert.ok(row); assert.equal(row.Confirmed, true); assert.equal(row.Session, "13:00 (est.)");
+});
