@@ -1,129 +1,103 @@
-// One person's own page: the next test, what goes wrong in Listening and Reading, and every test taken.
+// One person's own page, three quiet places: Results (each test, press Listening or Reading for
+// its stats), Progress (all tests together, one graph at a time) and Account.
 (function () {
   "use strict";
-  var page = document.getElementById("page"), tip = document.getElementById("tip"), SKILLS = ["listening", "reading", "writing", "speaking"], NAME = { listening: "Listening", reading: "Reading", writing: "Writing", speaking: "Speaking", overall: "Overall" };
-  var data = null, who = "", side = "all", SAID = ["Wrong", "Right", "Left empty"], CLS = ["no", "yes", "none"];
-  function esc(v) { return String(v == null ? "" : v).replace(/[&<>"']/g, function (c) { return "&#" + c.charCodeAt(0) + ";"; }); }
-  function pct(x) { return Math.round(x * 100) + "%"; }
-  function many(n, one) { return n + " " + one + (n === 1 ? "" : "s"); }
-  function day(at, year) { var d = new Date(at); return isNaN(d) || !at ? "" : d.toLocaleDateString("en-GB", { day: "numeric", month: "long", year: year ? "numeric" : undefined }); }
-  function comma(v) { return v && v !== "-" ? esc(v) : "–"; }
+  var page = document.getElementById("page"), tabs = document.getElementById("tabs"), esc = Breakdown.esc, band = Breakdown.band, NAME = { listening: "Listening", reading: "Reading", writing: "Writing", speaking: "Speaking", overall: "Overall" }, ALL = ["listening", "reading", "writing", "speaking", "overall"];
+  var data = null, who = "", skill = "listening", open = "", every = false, places = {}, here = location.hash;
+  if ("scrollRestoration" in history) history.scrollRestoration = "manual";
+  function day(at, short) { var d = new Date(at); return isNaN(d) || !at ? "" : d.toLocaleDateString("en-GB", short ? { day: "numeric", month: "short" } : { day: "numeric", month: "long", year: "numeric" }); }
+  function names() { var n = []; data.tests.forEach(function (t) { if (t.name && n.indexOf(t.name) < 0) n.push(t.name); }); return n; }
+  function tests() { return names().length > 1 ? data.tests.filter(function (t) { return t.name === who; }) : data.tests; }
+  function people() { var n = names(); return n.length < 2 ? "" : '<div class="who" role="group" aria-label="Whose tests">' + n.map(function (x) { return '<button type="button" aria-pressed="' + (x === who) + '" data-who="' + esc(x) + '">' + esc(x) + "</button>"; }).join("") + "</div>"; }
 
-  // The 40 squares of an answer sheet, or as many as there are: filled right, struck wrong, hollow empty.
-  function squares(list, m, numbers) {
-    return '<span class="sq' + (numbers ? " num" : "") + '">' + list.map(function (x) {
-      var n = numbers ? x[0] : "", v = numbers ? x[2] : x, text = numbers ? "Question " + x[0] + ", " + Stats.info(m, x[1])[0] + ": " + SAID[v].toLowerCase() : SAID[v];
-      return '<i class="' + CLS[v] + '" data-tip="' + esc(text) + '"' + (numbers ? ' role="img" aria-label="' + esc(text) + '"' : "") + ">" + n + "</i>";
-    }).join("") + "</span>";
-  }
-  var LEGEND = '<p class="key"><span><i class="yes"></i>Right</span><span><i class="no"></i>Wrong</span><span><i class="none"></i>Left empty</span></p>';
-
-  function hero(d, tests) {
-    var t = d.test, seat = d.seats[0], last = tests[0], html = '<section class="me-hero"><div class="me-in"><div><h1>' + esc((who || d.user.name || "Welcome").split(" ")[0]) + ", " + (tests.length ? "here is where you stand" : "welcome") + "</h1>";
-    if (seat) html += '<p class="lead">Your next test is on <b>' + esc((t.weekday ? t.weekday + ", " : "") + t.date) + "</b> at <b>" + esc(seat.session) + "</b>" + (seat.speak ? ", speaking at <b>" + esc(seat.speak) + "</b>" : "") + ". Candidate number <b>" + esc(seat.cn) + "</b>.</p><p><a class=\"go ghost\" href=\"/register\">See your seat</a></p>";
-    else if (!t.closed && t.date) html += '<p class="lead">The next test is on <b>' + esc((t.weekday ? t.weekday + ", " : "") + t.date) + '</b>. You have no seat yet.</p><p><a class="go" href="/register">Book a seat</a></p>';
-    else html += '<p class="lead">The next test date will be announced in the bot.</p>';
-    html += "</div>";
-    if (last) {
-      html += '<div class="last"><h2>' + (last.state === "taking" ? "Being taken now" : "Latest result") + "<small>" + esc([last.test, day(last.at, true)].filter(Boolean).join(", ")) + "</small></h2>" + SKILLS.concat("overall").map(function (s) {
-        var b = Stats.band(last[s]), cells = "";
-        for (var i = 1; i <= 18; i++) cells += '<i class="' + (b !== null && i <= b * 2 ? "on" : "") + '" style="--i:' + i + '"></i>';
-        return '<div class="line' + (s === "overall" ? " all" : "") + '"><span>' + NAME[s] + '</span><span class="steps" aria-hidden="true">' + cells + "</span><b>" + (b === null ? '<small title="Your teacher has not given this mark yet">not yet</small>' : comma(last[s])) + "</b></div>";
-      }).join("") + "</div>";
-    }
-    return html + "</div></section>";
+  // ---------- Results ----------
+  function results() {
+    var t = data.test, seat = data.seats[0], list = tests(), date = esc((t.weekday ? t.weekday + ", " : "") + t.date);
+    var next = seat ? '<p class="next"><span>Your next test is on <b>' + date + "</b> at <b>" + esc(seat.session) + "</b>" + (seat.speak ? ", speaking at <b>" + esc(seat.speak) + "</b>" : "") + '.</span><a href="/register">See your seat</a></p>'
+      : !t.closed && t.date ? '<p class="next"><span>The next test is on <b>' + date + '</b>.</span><a href="/register">Book a seat</a></p>' : "";
+    return "<h1>Your results</h1>" + next + people() + (list.length ? '<ul class="tests">' + list.map(function (x) {
+      return "<li><h2>" + esc(x.test) + "<small>" + esc(x.state === "taking" ? "Being taken now" : day(x.at)) + "</small></h2>" + ALL.map(function (s) {
+        var in1 = "<span>" + NAME[s] + "</span><b>" + band(x[s]) + "</b>";
+        return Breakdown.has(x, s) ? '<a class="cell" href="#' + [x.cn, x.testId, s].map(encodeURIComponent).join("/") + '" aria-label="' + NAME[s] + " " + band(x[s]) + ', see the stats">' + in1 + "<em>See stats</em></a>" : '<div class="cell">' + in1 + "</div>";
+      }).join("") + "</li>";
+    }).join("") + "</ul>" + (list.some(function (x) { return !x.marks && x.state !== "taking"; }) ? '<p class="quiet">Tests without “See stats” were taken before question stats existed. Only their bands were kept.</p>' : "")
+      : '<div class="empty"><h2>No results yet</h2><p>Your Listening and Reading bands appear here as soon as you finish a test.' + (data.phone ? "" : ' Took one before? <a data-telegram href="https://t.me/ajmockbot?start=results" target="_blank" rel="noopener">Confirm your phone number in the bot</a> to find it.') + "</p></div>");
   }
 
-  function focus(s) {
-    if (!s.questions) return '<section class="me-in"><h2>What goes wrong, and why</h2><div class="blank"><div class="ghosts" aria-hidden="true">' + squares([1, 1, 0, 1, 2, 1, 0, 1, 1, 0, 1, 1]) + "</div><p>After your next test this page shows every question you got right or wrong, by type. Tests you took before this page existed kept only their bands.</p></div></section>";
-    var html = '<section class="me-in"><h2>Work on these first</h2><p class="under">From ' + many(s.questions, "question") + " in Listening and Reading. The lowest shares of right answers come first.</p>" + LEGEND;
-    if (!s.focus.length) html += '<p class="blank">' + (s.types.some(function (e) { return e.n >= 4; }) ? "You answer at least 8 out of 10 right in every type. Keep that up." : "There are too few questions of each type yet to say what is hard for you. One more test will show it.") + "</p>";
-    html += '<div class="focus">' + s.focus.map(function (e, i) {
-      var marks = [].concat.apply([], e.runs.map(function (r) { return r.marks; })).slice(-60);
-      return '<article style="--n:' + i + '"><div class="big"><b>' + pct(e.rate) + "</b><span>" + e.right + " of " + e.n + ' right</span></div><div><h3>' + esc(e.name) + "<small>" + NAME[e.module] + "</small></h3>" + squares(marks) + "<p>" + esc(e.tip) + "</p>" + (e.empty ? '<p class="hint">You left ' + many(e.empty, "question") + " empty. There is no penalty for a guess in IELTS.</p>" : "") + "</div></article>";
-    }).join("") + "</div>";
-    return html + "</section>";
+  // ---------- Progress ----------
+  var graphs = [];
+  // One line, one scale. points: {v, label, title}; the numbers are written on the line itself.
+  function graph(box, points, scale, move) {
+    var W = Math.max(260, box.clientWidth), H = scale.h || 250, L = scale.step > 1 ? 54 : 40, R = 26, T = 30, B = 34, n = points.length, fit = Math.max(1, Math.ceil(n / Math.max(2, Math.floor((W - L) / 84))));
+    var x = function (i) { return L + 16 + (n > 1 ? i * (W - L - R - 16) / (n - 1) : 0); }, y = function (v) { return T + (scale.max - v) * (H - T - B) / (scale.max - scale.min); }, s = "";
+    for (var v = scale.min; v <= scale.max; v += scale.step) s += '<line x1="' + L + '" x2="' + W + '" y1="' + y(v) + '" y2="' + y(v) + '"/><text class="ax" x="' + (L - 10) + '" y="' + (y(v) + 4.5) + '">' + scale.say(v) + "</text>";
+    s += '<polyline pathLength="1" points="' + points.map(function (p, i) { return x(i).toFixed(1) + "," + y(p.v).toFixed(1); }).join(" ") + '"/>';
+    points.forEach(function (p, i) {
+      var last = i === n - 1, told = last || (n - 1 - i) % fit === 0;
+      s += '<g><title>' + esc(p.title) + '</title><circle class="hit" r="16" cx="' + x(i) + '" cy="' + y(p.v) + '"/><circle class="dot" r="5" cx="' + x(i) + '" cy="' + y(p.v) + '"/>' + (told ? '<text class="val" x="' + x(i) + '" y="' + (y(p.v) - 13) + '">' + p.label + '</text><text class="day" x="' + x(i) + '" y="' + (H - 8) + '">' + esc(p.day) + "</text>" : "") + "</g>";
+    });
+    box.innerHTML = '<svg class="' + (move ? "move" : "") + '" width="' + W + '" height="' + H + '" viewBox="0 0 ' + W + " " + H + '" role="img" aria-label="' + esc(points.map(function (p) { return p.title; }).join(". ")) + '">' + s + "</svg>";
   }
-
-  function types(s) {
-    if (!s.questions) return "";
-    return '<section class="me-in"><h2>Every question type</h2><div class="two">' + ["listening", "reading"].map(function (m) {
-      var list = s.types.filter(function (e) { return e.module === m; }), parts = s.parts.filter(function (p) { return p.module === m; });
-      if (!list.length) return "";
-      return "<div><h3>" + NAME[m] + '</h3><table class="types"><thead><tr><th>Type</th><th>Right</th><th><span class="sr">Share</span></th></tr></thead><tbody>' + list.map(function (e) {
-        var up = e.change !== null && Math.abs(e.change) >= 0.1 ? '<small class="' + (e.change > 0 ? "up" : "down") + '">' + (e.change > 0 ? "▲ better" : "▼ worse") + " last time</small>" : "";
-        return "<tr><td>" + esc(e.name) + up + "</td><td>" + e.right + " / " + e.n + '</td><td><span class="bar" data-tip="' + esc(e.name + ": " + pct(e.rate) + " right") + '"><i style="width:' + (e.rate * 100).toFixed(1) + '%"></i></span><b>' + pct(e.rate) + "</b></td></tr>";
-      }).join("") + "</tbody></table><p class=\"parts\">" + parts.map(function (p) { return "<span>Part " + p.part + " <b>" + pct(p.right / p.n) + "</b></span>"; }).join("") + "</p></div>";
-    }).join("") + "</div></section>";
+  function progress() {
+    var list = tests().slice().reverse(), can = ALL.filter(function (s) { return list.some(function (t) { return Stats.band(t[s]) !== null; }); });
+    graphs = [];
+    if (!can.length) return "<h1>Your progress</h1>" + people() + '<div class="empty"><h2>Nothing to compare yet</h2><p>After two tests this page shows whether you are getting better.</p></div>';
+    if (can.indexOf(skill) < 0) skill = can[0];
+    var pts = list.filter(function (t) { return Stats.band(t[skill]) !== null; }).map(function (t) { var b = Stats.band(t[skill]); return { v: b, label: b.toFixed(1), day: day(t.at, true), title: t.test + ", " + day(t.at) + ": " + b.toFixed(1) }; });
+    var a = pts[0].v, z = pts[pts.length - 1].v, d = Math.abs(z - a), by = d + (d === 1 ? " band" : d < 1 ? " of a band" : " bands"); if (d === 0.5) by = "half a band";
+    var said = pts.length < 2 ? "One test so far. The graph starts with your second one." : z > a ? "You improved by " + by + " since your first test." : z < a ? "You are " + by + " below your first test." : "The same band as in your first test.";
+    var html = "<h1>Your progress</h1>" + people() + '<div class="pick" role="group" aria-label="Skill">' + can.map(function (s) { return '<button type="button" aria-pressed="' + (s === skill) + '" data-skill="' + s + '">' + NAME[s] + "</button>"; }).join("") + '</div><section class="trend"><p class="said ' + (pts.length < 2 || z === a ? "" : z > a ? "up" : "down") + '"><b>' + z.toFixed(1) + "</b><span>" + said + "</span></p>" + (pts.length > 1 ? '<div class="graph" id="main"></div>' : "") + "</section>";
+    if (pts.length > 1) graphs.push(["main", pts, { min: Math.max(0, Math.floor(Math.min.apply(null, pts.map(function (p) { return p.v; }))) - 1), max: Math.min(9, Math.ceil(Math.max.apply(null, pts.map(function (p) { return p.v; }))) + 1), step: 1, say: String }]);
+    if (skill !== "listening" && skill !== "reading") return html;
+    var s = Stats.read(tests()), types = s.types.filter(function (e) { return e.module === skill; });
+    if (!types.length) return html + '<p class="quiet">Question types appear here after your next test.</p>';
+    var papers = list.filter(function (t) { return Breakdown.has(t, skill); }).length;
+    return html + '<section class="kinds"><h2>Question types</h2><p class="quiet">' + (papers === 1 ? "From one test" : "From " + papers + " tests together") + ", hardest first." + (papers > 1 ? " Press one for its graph." : "") + "</p><ul>" + types.slice(0, every ? 99 : 5).map(function (e, i) {
+      var way = e.change === null ? "" : e.change >= 0.15 ? "up" : e.change <= -0.15 ? "down" : "even", id = "k" + i, on = open === e.name && e.runs.length > 1;
+      if (on) graphs.push([id, e.runs.map(function (r) { var v = Math.round(r.right / r.n * 100); return { v: v, label: v + "%", day: day(r.at, true), title: r.test + ", " + day(r.at) + ": " + r.right + " of " + r.n + " right" }; }), { min: 0, max: 100, step: 50, h: 170, say: function (v) { return v + "%"; } }]);
+      var line = "<span>" + esc(e.name) + '</span><span class="bd-bar" aria-hidden="true"><i style="width:' + (e.rate * 100).toFixed(1) + '%"></i></span><b>' + Math.round(e.rate * 100) + '%</b><em class="' + way + '">' + ({ up: "Improving", down: "Slipping", even: "Steady" }[way] || "") + "</em>";
+      return "<li>" + (e.runs.length > 1 ? '<button type="button" aria-expanded="' + on + '" data-kind="' + esc(e.name) + '">' + line + "</button>" : '<div class="flat">' + line + "</div>") + (on ? '<div class="more"><div class="graph" id="' + id + '"></div><p>' + esc(e.tip) + "</p></div>" : "") + "</li>";
+    }).join("") + "</ul>" + (types.length > 5 ? '<button type="button" class="all" id="every">' + (every ? "Show the five hardest" : "Show all " + types.length + " types") + "</button>" : "") + "</section>";
   }
+  // moving: the graph that is new on the screen draws its line, the others stay as they are
+  function plot(moving) { graphs.forEach(function (g) { var e = document.getElementById(g[0]); if (e) graph(e, g[1], g[2], moving === "all" || (moving === "main") === (g[0] === "main") && !!moving); }); }
 
-  // One small chart for each skill, all on the same scale.
-  function progress(tests) {
-    var html = SKILLS.map(function (s) {
-      var pts = tests.slice().reverse().map(function (t) { return { b: Stats.band(t[s]), t: t }; }).filter(function (p) { return p.b !== null; });
-      if (pts.length < 2) return "";
-      var W = 260, H = 116, L = 24, x = function (i) { return L + 8 + i * (W - L - 22) / (pts.length - 1); }, y = function (b) { return 10 + (9 - b) * (H - 24) / 6; }, clip = function (b) { return Math.max(3, b); };
-      var up = pts[pts.length - 1].b - pts[0].b;
-      return '<figure><figcaption>' + NAME[s] + "<b>" + String(pts[pts.length - 1].b).replace(".", ",") + "</b><small>" + (up ? (up > 0 ? "up " : "down ") + String(Math.abs(up)).replace(".", ",") + " in total" : "no change") + '</small></figcaption><svg viewBox="0 0 ' + W + " " + H + '" role="img" aria-label="' + NAME[s] + " bands: " + pts.map(function (p) { return p.b; }).join(", ") + '">' +
-        [3, 5, 7, 9].map(function (b) { return '<line x1="' + L + '" x2="' + W + '" y1="' + y(b) + '" y2="' + y(b) + '"/><text x="' + (L - 7) + '" y="' + (y(b) + 4) + '">' + b + "</text>"; }).join("") +
-        '<polyline pathLength="1" points="' + pts.map(function (p, i) { return x(i).toFixed(1) + "," + y(clip(p.b)).toFixed(1); }).join(" ") + '"/>' +
-        pts.map(function (p, i) { return '<circle class="dot" r="4.5" cx="' + x(i).toFixed(1) + '" cy="' + y(clip(p.b)).toFixed(1) + '"/><circle class="hit" r="14" cx="' + x(i).toFixed(1) + '" cy="' + y(clip(p.b)).toFixed(1) + '" data-tip="' + esc(p.t.test + ", " + day(p.t.at) + ": " + String(p.b).replace(".", ",")) + '"/>'; }).join("") + "</svg></figure>";
-    }).join("");
-    return html ? '<section class="me-in"><h2>Your bands over time</h2><div class="charts">' + html + "</div></section>" : "";
-  }
-
-  function list(tests) {
-    if (!tests.length) return "";
-    return '<section class="me-in"><h2>Your tests</h2>' + tests.map(function (t, i) {
-      var sheet = ["listening", "reading"].map(function (m) {
-        var l = t.marks && t.marks[m];
-        if (!l) return "";
-        var right = l.filter(function (x) { return x[2] === 1; }).length;
-        return "<div><h4>" + NAME[m] + " <small>" + right + " of " + l.length + " right</small></h4>" + squares(l, m, true) + "</div>";
-      }).join("");
-      var bands = SKILLS.concat("overall").map(function (s) { return "<span" + (s === "overall" ? ' class="all"' : "") + "><small>" + NAME[s] + "</small><b>" + comma(t[s]) + "</b></span>"; }).join("");
-      return '<details class="test"' + (i === 0 && sheet ? " open" : "") + "><summary><strong>" + esc(t.test) + "<small>" + esc(day(t.at, true)) + '</small></strong><span class="bands">' + bands + "</span></summary><div class=\"sheet\">" + (sheet ? sheet + LEGEND : "<p>Only the bands of this test were kept, not the single questions.</p>") + "</div></details>";
-    }).join("") + "</section>";
-  }
-
-  function account(d) {
-    return '<section class="me-in acct"><h2>Your account</h2><dl><div><dt>Telegram</dt><dd>' + esc(d.user.name) + (d.user.username ? " (@" + esc(d.user.username) + ")" : "") + "</dd></div><div><dt>Phone</dt><dd>" + (d.phone ? esc(d.phone) : 'Not confirmed. <a data-telegram href="https://t.me/ajmockbot?start=results" target="_blank" rel="noopener">Confirm it in the bot</a> to find tests you took earlier.') + '</dd></div><div><dt>Signed in on</dt><dd id="dev">…</dd></div></dl>' +
-      '<p class="acts"><button type="button" id="outall">Sign out everywhere</button><button type="button" id="gone" class="bad">Delete my account</button></p></section>';
-  }
-
-  function draw() {
-    var d = data, names = [];
-    d.tests.forEach(function (t) { if (t.name && names.indexOf(t.name) < 0) names.push(t.name); });
-    if (names.length && names.indexOf(who) < 0) who = names[0];
-    var tests = names.length > 1 ? d.tests.filter(function (t) { return t.name === who; }) : d.tests, s = Stats.read(tests);
-    page.innerHTML = hero(d, tests) +
-      (names.length > 1 ? '<div class="me-in who" role="group" aria-label="Whose tests">' + names.map(function (n) { return '<button type="button" aria-pressed="' + (n === who) + '" data-who="' + esc(n) + '">' + esc(n) + "</button>"; }).join("") + "</div>" : "") +
-      focus(s) + types(s) + progress(tests) + list(tests) + account(d);
-    page.setAttribute("aria-busy", "false");
+  // ---------- Account ----------
+  function account() {
+    var d = data;
     Account.ask("devices").then(function (r) { var e = document.getElementById("dev"); if (e && r.ok) e.innerHTML = r.devices.map(function (x) { return "<span>" + esc(x.device) + (x.here ? " <b>this one</b>" : ", last used " + esc(day(x.seen))) + "</span>"; }).join(""); });
-    var shown = "IntersectionObserver" in window ? new IntersectionObserver(function (l) { l.forEach(function (e) { if (e.isIntersecting) { e.target.classList.add("seen"); shown.unobserve(e.target); } }); }, { rootMargin: "0px 0px -8% 0px" }) : null;
-    Array.prototype.forEach.call(page.querySelectorAll("section, article, figure"), function (e) { if (shown) shown.observe(e); else e.classList.add("seen"); });
+    return "<h1>Your account</h1><dl><div><dt>Telegram</dt><dd>" + esc(d.user.name) + (d.user.username ? " (@" + esc(d.user.username) + ")" : "") + "</dd></div><div><dt>Phone</dt><dd>" + (d.phone ? esc(d.phone) : 'Not confirmed. <a data-telegram href="https://t.me/ajmockbot?start=results" target="_blank" rel="noopener">Confirm it in the bot</a> to find tests you took earlier.') + '</dd></div><div><dt>Signed in on</dt><dd id="dev">…</dd></div></dl><p class="acts"><button type="button" id="out">Sign out</button><button type="button" id="outall">Sign out everywhere</button><button type="button" id="gone" class="bad">Delete my account</button></p>';
   }
 
-  // ---- hints on the marks ----
-  function hint(e) {
-    var t = e.target.closest && e.target.closest("[data-tip]");
-    if (!t) { tip.hidden = true; return; }
-    tip.textContent = t.getAttribute("data-tip"); tip.hidden = false;
-    var r = t.getBoundingClientRect(), w = tip.offsetWidth;
-    tip.style.left = Math.max(8, Math.min(r.left + r.width / 2 - w / 2, innerWidth - w - 8)) + "px";
-    tip.style.top = (r.top > 50 ? r.top - tip.offsetHeight - 8 : r.bottom + 8) + "px";
+  // ---------- moving between them; every place has its own address, so Back works ----------
+  function draw(still, moving) {
+    if (!data) return;
+    var h = location.hash.slice(1), n = names(), m = h.split("/").map(decodeURIComponent), t = m.length === 3 && data.tests.filter(function (x) { return x.cn === m[0] && x.testId === m[1]; })[0], tab = h === "progress" || h === "account" ? h : "results";
+    if (n.length && n.indexOf(who) < 0) who = n[0];
+    if (t && t.name && n.length > 1) who = t.name;
+    page.className = still ? "" : "enter";
+    page.innerHTML = t && Breakdown.has(t, m[2]) ? Breakdown.html(t, m[2], { back: "All results", sub: t.test + ", " + day(t.at) }) : tab === "progress" ? progress() : tab === "account" ? account() : results();
+    tabs.hidden = false;
+    Array.prototype.forEach.call(tabs.querySelectorAll("a"), function (a) { if (a.getAttribute("data-tab") === tab) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current"); });
+    page.setAttribute("aria-busy", "false"); plot(still ? moving : "all");
   }
-  document.addEventListener("pointerover", hint); document.addEventListener("scroll", function () { tip.hidden = true; }, true);
+  window.addEventListener("hashchange", function () { var to = location.hash; draw(); scrollTo(0, places[to] || 0); here = to; page.focus({ preventScroll: true }); });
+  addEventListener("scroll", function () { if (location.hash === here) places[here] = scrollY; }, { passive: true });
+  var wide = innerWidth; addEventListener("resize", function () { if (innerWidth !== wide) { wide = innerWidth; plot(); } });
 
   document.addEventListener("click", function (e) {
-    var b = e.target.closest("button");
-    if (!b) return;
-    if (b.dataset.who) { who = b.dataset.who; draw(); var on = page.querySelector('[aria-pressed="true"]'); if (on) on.focus(); }
+    var b = e.target.closest("button"); if (!b) return;
+    var again = function (sel, moving) { draw(true, moving); var x = page.querySelector(sel); if (x) x.focus({ preventScroll: true }); };
+    if (b.dataset.who) { who = b.dataset.who; again('.who [aria-pressed="true"]', "main"); }
+    if (b.dataset.skill) { skill = b.dataset.skill; open = ""; every = false; again('.pick [aria-pressed="true"]', "main"); }
+    if (b.dataset.kind) { open = open === b.dataset.kind ? "" : b.dataset.kind; again('[data-kind="' + b.dataset.kind.replace(/"/g, "") + '"]', "kind"); }
+    if (b.id === "every") { every = !every; again("#every"); }
+    if (b.hasAttribute("data-back")) location.hash = "";
+    if (b.dataset.part) { var p = location.hash.split("/"); places[p[0] + "/" + p[1] + "/" + b.dataset.part] = 0; location.replace(p[0] + "/" + p[1] + "/" + b.dataset.part); }
     if (b.id === "theme") { var n = document.documentElement.dataset.theme === "dark" ? "light" : "dark"; document.documentElement.dataset.theme = n; try { localStorage.setItem("theme", n); } catch (x) {} label(); }
     if (b.id === "out" || b.id === "outall") Account.ask("out", { all: b.id === "outall" }).then(function () { location.href = "/"; });
     if (b.id === "gone") {
-      if (!b.dataset.sure) { b.dataset.sure = 1; b.textContent = "Press again to delete it"; document.getElementById("say").textContent = "Your sign-in and your name are removed. Your results stay with the test centre."; b.insertAdjacentHTML("afterend", "<span class=\"hint\">Your sign-in and your name are removed. Your results stay with the test centre.</span>"); return; }
+      if (!b.dataset.sure) { b.dataset.sure = 1; b.textContent = "Press again to delete it"; b.insertAdjacentHTML("afterend", '<span class="quiet" role="status">Your sign-in and your name are removed. Your results stay with the test centre.</span>'); return; }
       Account.ask("remove", {}).then(function () { location.href = "/"; });
     }
   });
@@ -132,13 +106,14 @@
 
   function load() {
     Account.ask("me").then(function (r) {
-      if (r.ok) { r.tests = Stats.newest(r.tests); data = r; document.getElementById("out").hidden = false; return draw(); }
-      page.innerHTML = '<section class="me-hero"><div class="me-in"><div><h1>' + (r.error === "SIGN_IN" ? "Your own page" : "The page could not be loaded") + '</h1><p class="lead">' + (r.error === "SIGN_IN" ? "Sign in to see your tests, your bands and the kinds of questions you get wrong." : "Check your internet connection and try again.") + "</p><p>" + (r.error === "SIGN_IN" ? '<button type="button" class="go" data-signin="/me">Sign in with Telegram</button>' : '<button type="button" class="go" onclick="location.reload()">Try again</button>') + "</p></div></div></section>";
-      if (r.error === "SIGN_IN") Account.signIn("/me");
+      if (r.ok) { r.tests = Stats.newest(r.tests); data = r; return draw(); }
+      var out = r.error === "SIGN_IN";
+      page.innerHTML = '<div class="empty"><h1>' + (out ? "Your own page" : "The page could not be loaded") + "</h1><p>" + (out ? "Sign in to see your results and your progress." : "Check your internet connection and try again.") + "</p>" + (out ? '<button type="button" class="go" data-signin="/me">Sign in with Telegram</button>' : '<button type="button" class="go" onclick="location.reload()">Try again</button>') + "</div>";
+      if (out) Account.signIn("/me");
     });
   }
   document.addEventListener("account-in", load);
   // A test may be going on: the page follows it.
-  setInterval(function () { if (data && !document.hidden && data.tests.some(function (t) { return t.state === "taking"; })) Account.ask("me").then(function (r) { if (r.ok) r.tests = Stats.newest(r.tests); if (r.ok && JSON.stringify(r) !== JSON.stringify(data)) { data = r; draw(); } }); }, 20000);
+  setInterval(function () { if (data && !document.hidden && data.tests.some(function (t) { return t.state === "taking"; })) Account.ask("me").then(function (r) { if (!r.ok) return; r.tests = Stats.newest(r.tests); if (JSON.stringify(r) !== JSON.stringify(data)) { data = r; draw(true); } }); }, 20000);
   load();
 })();

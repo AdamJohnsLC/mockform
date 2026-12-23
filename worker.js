@@ -987,6 +987,24 @@ async function resultEntries(db) {
 
 const forPage = (e) => { const o = Object.assign({}, e, { at: e.at ? new Date(e.at).toISOString() : "" }); delete o.attempt; return o; };
 
+// Results with what is known about every question: right, wrong or empty, never the answers.
+// The bands do not wait for it: without the marks the page simply shows no stats.
+async function withMarks(env, entries) {
+  const cns = [...new Set(entries.map((e) => e.cn))], by = {};
+  if (cns.length && env.ACCOUNTS) {
+    try { for (const m of await askAccounts(env, { op: "marks", cns })) (by[m.cn + "|" + m.test] = by[m.cn + "|" + m.test] || []).push(m); }
+    catch (e) { console.error("No marks for the results", String(e)); }
+  }
+  return entries.map((e) => {
+    const out = forPage(e);
+    for (const m of ["listening", "reading"]) {
+      const list = (by[e.cn + "|" + e.testId] || []).filter((x) => x.module === m), hit = list.find((x) => x.attempt === e.attempt) || list[list.length - 1];
+      if (hit) (out.marks = out.marks || {})[m] = hit.marks;
+    }
+    return out;
+  });
+}
+
 // Two ways in, both of them proof: the candidate number with the phone number it was
 // registered with (what the bot asks for too), or the secret id of one finished test,
 // which only the computer it was taken on knows and which opens that test alone.
@@ -998,7 +1016,7 @@ async function handleResultView(env, body) {
     if (!/^[\w-]{16,64}$/.test(attempt)) return jsonResp({ ok: false, error: "NOT_FOUND" }, 404);
     const e = (await resultEntries(db)).find((x) => x.attempt === attempt);
     if (!e) return jsonResp({ ok: false, error: "NOT_FOUND" }, 404);
-    return jsonResp({ ok: true, name: nameOf(e), cn: e.cn, results: [forPage(e)] }, 200);
+    return jsonResp({ ok: true, name: nameOf(e), cn: e.cn, results: await withMarks(env, [e]) }, 200);
   }
   const cn = String(b.cn || "").trim(), phone = normPhone9(b.phone);
   if (!isCandidateNumber(cn) || !/^\d{9}$/.test(phone)) return jsonResp({ ok: false, error: "BAD_REQUEST" }, 400);
@@ -1008,7 +1026,7 @@ async function handleResultView(env, body) {
   // Earlier numbers of the same person; somebody else on a shared phone keeps their own.
   const same = (x) => dir[x] && dir[x].phone === phone && dir[x].name.trim().toLowerCase() === dir[cn].name.trim().toLowerCase();
   const list = (await resultEntries(db)).filter((e) => e.cn === cn || same(e.cn));
-  return jsonResp({ ok: true, name: dir[cn].name, cn, results: list.slice(0, 40).map(forPage) }, 200);
+  return jsonResp({ ok: true, name: dir[cn].name, cn, results: await withMarks(env, list.slice(0, 40)) }, 200);
 }
 
 function rawScore(v) {
@@ -5175,17 +5193,8 @@ async function accountPage(env, user) {
   const access = await chatAccess(db, user.id), cns = new Set(access.cns);
   const regs = await readRegistrations(db);
   const mine = regsOfChat(regs, user.id, access.rec, (await db.get("TelegramUsers", "json")) || {});
-  const marks = {};
-  if (access.cns.length) for (const m of await askAccounts(env, { op: "marks", cns: access.cns })) (marks[m.cn + "|" + m.test] = marks[m.cn + "|" + m.test] || []).push(m);
   const nameOf = (e) => (access.dir[e.cn] && access.dir[e.cn].name) || e.name || "";
-  const tests = (await resultEntries(db)).filter((e) => cns.has(e.cn)).slice(0, 60).map((e) => {
-    const out = Object.assign(forPage(e), { name: nameOf(e) });
-    for (const m of ["listening", "reading"]) {
-      const list = (marks[e.cn + "|" + e.testId] || []).filter((x) => x.module === m), hit = list.find((x) => x.attempt === e.attempt) || list[list.length - 1];
-      if (hit) (out.marks = out.marks || {})[m] = hit.marks;
-    }
-    return out;
-  });
+  const own = (await resultEntries(db)).filter((e) => cns.has(e.cn)).slice(0, 60), tests = (await withMarks(env, own)).map((t, i) => Object.assign(t, { name: nameOf(own[i]) }));
   return { ok: true, user: { name: user.name, username: user.username, since: user.created }, phone: access.rec.p ? formatPhoneForSheet(access.rec.p) : "", test: await publicTest(db), seats: mine.map(ticketOf), tests };
 }
 

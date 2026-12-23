@@ -133,7 +133,7 @@
     setTimeout(function tick() { k++; b.textContent = band(Math.min(k, end) / 2); if (k < end) setTimeout(tick, 48); }, wait + 60);
   }
   // `was`: the same result as last shown, so only what is new moves.
-  function result(name, r, was) {
+  function result(name, r, was, open) {
     var o = overall(r), out = document.createDocumentFragment(), box = el("section", { class: "skills" }), moved = 0;
     out.append(el("header", { class: "lead" },
       el("div", {}, el("h1", {}, name || "Candidate " + r.cn), el("p", {}, [r.test, day(r.at), "No. " + r.cn].filter(Boolean).join(" · "))),
@@ -141,7 +141,7 @@
         : el("div", { class: "over wait" }, el("span", {}, "The overall band comes when all four parts are marked."))));
     SKILLS.forEach(function (s) {
       var n = num(r[s]), fresh = n !== null && (!was || num(was[s]) !== n), b = el("b", {}, n === null ? "–" : band(n));
-      var row = el("div", { class: "skill" + (n === null ? " none" : "") + (fresh ? " go" : "") }, el("div", {}, el("h2", {}, NAMES[s]), el("p", {}, detail(r, s))), steps(n), b);
+      var can = !!open && Breakdown.has(r, s), row = el("div", { class: "skill" + (n === null ? " none" : "") + (fresh ? " go" : "") + (can ? " can" : "") }, el("div", {}, el("h2", {}, can ? el("button", { type: "button", onclick: function () { open(s); } }, NAMES[s]) : NAMES[s]), el("p", {}, detail(r, s)), can ? el("p", { class: "see", "aria-hidden": "true" }, "See stats") : ""), steps(n), b);
       row.style.setProperty("--row", moved); box.append(row);
       if (!fresh) return;
       climb(b, n, moved * 170); moved++;
@@ -156,12 +156,12 @@
   function printButton() { return el("button", { class: "btn quiet", type: "button", onclick: function () { print(); } }, "Print or save as PDF"); }
 
   function mine(who, first) {
-    var me = show("mine", 280), now = null, last = "", chosen = (history.state || {}).test || "", seen = null;
-    onMove = function (at) { chosen = at.test || ""; now = null; if (seen) draw(seen); scrollTo(0, 0); };
-    links(el("button", { type: "button", onclick: function () { keep.set("results_who", ""); if (who.attempt) window.close(); find(); } }, who.attempt ? "Close" : "Look up another number"));
+    var me = show("mine", 280), now = null, last = "", chosen = (history.state || {}).test || "", part = (history.state || {}).part || "", seen = null;
+    onMove = function (at) { chosen = at.test || ""; part = at.part || ""; now = null; if (seen) draw(seen); scrollTo(0, 0); };
+    links(el("a", { href: "/me#progress" }, "My progress"), el("button", { type: "button", onclick: function () { keep.set("results_who", ""); if (who.attempt) window.close(); find(); } }, who.attempt ? "Close" : "Another number"));
     function draw(d) {
       seen = d;
-      var list = d.results, sig = JSON.stringify(list) + chosen;
+      var list = d.results, sig = JSON.stringify(list) + chosen + "/" + part;
       if (sig === last) return;
       last = sig;
       if (!list.length) {
@@ -170,8 +170,9 @@
         return;
       }
       var r = list.filter(function (x) { return key(x) === chosen; })[0] || list[0];
+      if (part && Breakdown.has(r, part)) { now = null; return stats(r); }
       var note = r.state === "taking" ? "The test is still going. This page updates by itself." : "New marks appear here by themselves.";
-      page.replaceChildren(result(d.name, r, now && key(now) === key(r) ? now : null),
+      page.replaceChildren(result(d.name, r, now && key(now) === key(r) ? now : null, function (s) { part = s; now = null; history.pushState({ test: key(r), part: s, inside: true }, ""); draw(d); scrollTo(0, 0); page.focus({ preventScroll: true }); }),
         el("div", { class: "under" }, overall(r) === null ? el("p", { class: "live" }, note) : el("p"), printButton()));
       now = r;
       var rest = list.filter(function (x) { return x !== r; });
@@ -180,11 +181,18 @@
       SKILLS.concat("overall").forEach(function (s) { head.append(el("th", { scope: "col" }, NAMES[s])); });
       rest.forEach(function (x) {
         body.append(line(x, x.test, day(x.at), function () {
-          chosen = key(x); now = null; history.pushState({ test: chosen }, ""); draw(d);
+          chosen = key(x); part = ""; now = null; history.pushState({ test: chosen }, ""); draw(d);
           scrollTo({ top: 0, behavior: still ? "auto" : "smooth" }); page.focus({ preventScroll: true });
         }));
       });
       page.append(el("section", { class: "past" }, el("h2", {}, "Other tests"), el("div", { class: "board" }, el("div", { class: "scroll" }, el("table", {}, el("thead", {}, head), body)))));
+    }
+    // The stats of one paper, the same page a signed-in person sees.
+    function stats(r) {
+      page.innerHTML = Breakdown.html(r, part, { back: "Back to the result", sub: [r.test, day(r.at)].filter(Boolean).join(", ") });
+      page.querySelector("[data-back]").onclick = function () { if ((history.state || {}).inside) return history.back(); part = ""; draw(seen); };
+      var other = page.querySelector("[data-part]");
+      if (other) other.onclick = function () { part = other.getAttribute("data-part"); history.replaceState(Object.assign({}, history.state, { test: key(r), part: part }), ""); draw(seen); scrollTo(0, 0); page.focus({ preventScroll: true }); };
     }
     function again() {
       var quiet = now && now.state !== "taking" && Date.now() - Date.parse(now.at) > 600000;

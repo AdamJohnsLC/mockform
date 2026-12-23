@@ -10,6 +10,7 @@
   <title>Mock Test Results</title>
   <link rel="preload" href="/fonts/geist-variable.woff2" as="font" type="font/woff2" crossorigin>
   <script>try{var t=localStorage.getItem('theme');document.documentElement.dataset.theme=t||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light')}catch(e){}</script>
+  <link rel="stylesheet" href="/breakdown.css">
   <link rel="stylesheet" href="/results.css">
 </head>
 <body>
@@ -21,6 +22,8 @@
   <dialog id="sheet" aria-label="Result"></dialog>
   <p id="say" class="sr" role="status"></p>
   <noscript><p style="padding:40px">This page needs JavaScript.</p></noscript>
+  <script src="/stats.js"></script>
+  <script src="/breakdown.js"></script>
   <script src="/results.js"></script>
 </body>
 </html>

@@ -88,9 +88,13 @@ test("each person sees the marks of their own questions only", async () => {
   assert.equal(me.seats[0].cn, "100001");
   const other = (await s.call("GET", "/api/account/me", null, { Cookie: await s.signIn(OLIM) })).json;
   assert.deepEqual(other.tests, []); assert.ok(!JSON.stringify(other).includes("Valiyev"));
+  // The results page shows the same marks to whoever holds the secret id of the test.
+  const seen = (await s.call("POST", "/api/results/view", { attempt: ATTEMPT })).json;
+  assert.equal(seen.results[0].marks.listening[0][2], 1); assert.ok(!("attempt" in seen.results[0]));
   // Somebody else's number with a known attempt changes nothing.
   await hand({ CandidateNumber: "100003", Marks: { listening: [[1, "gap-fill", 0]] } });
   assert.equal((await s.call("GET", "/api/account/me", null, { Cookie })).json.tests[0].marks.listening[0][2], 1);
+  assert.ok(!(await s.call("POST", "/api/results/view", { attempt: ATTEMPT })).json.results[0].marks, "marks stay with the person they belong to");
   // Without the database the scores still arrive.
   delete s.env.ACCOUNTS; assert.equal((await hand({ TestID: "test-2" })).status, 200);
 });
