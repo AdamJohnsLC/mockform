@@ -165,7 +165,7 @@ function headline() {
   if (step === 20) return ["Your results", ""];
   if (step === 10) return ["A new test is open", "Your details are kept. Choose a time for this test."];
   if (step === 3 && reg) {
-    if (reg.expired === true) return ["Your seat was released", "It was not confirmed in time."];
+    if (reg.expired === true) return ["Your seat was released", reg.confirmed === true ? "" : "It was not confirmed in time."];
     if (reg.confirmed !== true) return ["One tap left", "Your seat is held. Confirm it in Telegram to keep it."];
     if (lacksSpeaking(reg)) return ["One thing is missing", "Your seat is safe, but you have no speaking time yet."];
     var n = daysToTest();

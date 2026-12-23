@@ -677,10 +677,13 @@ async function loadSeats() {
         if (verifyRes.ok) {
           var verifyRows = await verifyRes.json();
           if (!Array.isArray(verifyRows) || verifyRows.length === 0) {
-            // Keep local registration active so code updates never wipe student registrations!
-            // Only when the account knows of no seat either was it cancelled somewhere else.
-            if (person && !person.seats.length && existing.confirmed === true) { clearRegistration(); existing = null; step = 1; }
-            else step = 3;
+            // No row under this name. Staff may have corrected the name, so the candidate number
+            // decides. A seat that is gone must never be shown as confirmed.
+            if (await seatGone(existing)) {
+              if (person && person.seats.length) { clearRegistration(); adoptSeat(); }
+              else { existing.expired = true; saveRegistration(existing); }
+            }
+            step = 3;
           } else {
             // Update local storage with the latest data from server to keep them in sync
             var serverReg = verifyRows.find(function (r) {
@@ -710,6 +713,7 @@ async function loadSeats() {
             var serverMain = serverReg.MainTime || serverReg.maintime;
             if (serverMain) updatedRegData.mainTime = serverMain;
 
+            delete updatedRegData.expired;
             saveRegistration(updatedRegData);
             existing = updatedRegData;
             step = 3;
@@ -1520,11 +1524,12 @@ function renderManage() {
     return (
       '<div class="success-screen">' +
       '<div class="success-icon" style="background:#fef3c7;color:#92400e">!</div>' +
-      '<div class="manage-title">Your hold expired</div>' +
-      '<div class="manage-sub">Registration finishes only through the Telegram bot. The 45-minute hold for ' +
-      esc(reg.candidateNumber || '') +
-      ' was released, so your seat is no longer reserved. Register again to pick a seat and confirm in the bot.</div>' +
-      '<button class="btn btn-primary" type="button" onclick="startOverFromExpired()">Register again</button>' +
+      '<div class="manage-title">You have no seat now</div>' +
+      '<div class="manage-sub">' + (reg.confirmed === true
+        ? "The seat of candidate " + esc(reg.candidateNumber || "") + " was cancelled, in the bot or by the staff."
+        : "The seat of candidate " + esc(reg.candidateNumber || "") + " was held for 45 minutes and not confirmed in Telegram.") +
+      ' If you still want to take the test, choose a time again.</div>' +
+      '<button class="btn btn-primary" type="button" onclick="startOverFromExpired()">Choose a time</button>' +
       '</div>'
     );
   }
@@ -1818,7 +1823,7 @@ function updateCycleStatus() {
       text =
         "Your seat is held, <strong>not confirmed yet</strong>" +
         ' · <a href="#step3" onclick="return goManage(event)">Open</a>';
-    } else {
+    } else if (reg.expired !== true) {
       text =
         "Your seat is confirmed" + (testDate ? " for <strong>" + esc(formatTestDate(testDate)) + "</strong>" : "") +
         (reg.slotLabel ? " · " + esc(plainTime(reg.slotLabel)) : "") +
@@ -2363,6 +2368,18 @@ async function submitForm() {
   }
 }
 
+// True only when the server itself says that this seat does not exist: it was cancelled
+// in the bot, by staff, or by an earlier press whose answer got lost.
+async function seatGone(reg) {
+  var cn = String(reg.candidateNumber || "").trim(), phone = String(reg.phone || "").replace(/\D/g, "").slice(-9);
+  if (!cn || !phone) return false;
+  try {
+    var res = await fetch(API + "/telegram-status?Phone=" + phone + "&cn=" + encodeURIComponent(cn));
+    var d = res.ok ? await res.json() : null;
+    return !!d && d.ok === true && !String(d.candidateNumber || "").trim();
+  } catch (e) { return false; }
+}
+
 async function performCancellationLogic(reg) {
   if (!reg) return;
   // Always free main seat (if the session still exists).
@@ -2394,13 +2411,16 @@ async function performCancellationLogic(reg) {
   var cancelPhone = "998" + cleanPhone;
 
   if (cleanPhone.length > 3) {
-    // The server wants the name with the phone. Without it the request was
-    // refused and the seat stayed taken while this page said "cancelled".
-    var delRes = await fetch(
-      API + "/Phone/" + phonePathSeg(cancelPhone) + "?sheet=Registrations&confirm=1",
-      { method: "DELETE", headers: registrationAuthHeaders() },
-    );
-    if (!delRes.ok && delRes.status !== 404) throw new Error("Cancel error " + delRes.status);
+    // The server wants the name or the candidate number with the phone.
+    var headers = registrationAuthHeaders(), delRes = null, why = null;
+    if (reg.candidateNumber) headers["X-Candidate-Number"] = String(reg.candidateNumber).trim();
+    try {
+      delRes = await fetch(API + "/Phone/" + phonePathSeg(cancelPhone) + "?sheet=Registrations", { method: "DELETE", headers: headers });
+    } catch (e) { why = e; }
+    if (!delRes || !delRes.ok) {
+      if (!(await seatGone(reg))) throw why || Object.assign(new Error("Cancel error " + delRes.status), { refused: true });
+      return "gone";
+    }
   }
 
   if (VALID_SLOT_IDS.indexOf(cancelledSlotId) !== -1) {
@@ -2426,7 +2446,8 @@ async function cancelRegistration() {
   }
 
   try {
-    await performCancellationLogic(reg);
+    var how = await performCancellationLogic(reg);
+    showToast(how === "gone" ? "This seat was already released. Nothing is booked in this name." : "Your seat is cancelled.", "success");
     clearRegistration();
     clearDraft();
     form = { slot: null, speak: null, name: "", phone: "", school: "" };
@@ -2439,11 +2460,11 @@ async function cancelRegistration() {
   } catch (err) {
     if (cancelBtn) {
       cancelBtn.disabled = false;
-      cancelBtn.textContent = "Cancel my registration";
+      cancelBtn.textContent = "Cancel my seat";
     }
-    alert(
-      "Could not release your seat — please check your connection and try again.",
-    );
+    alert(err && err.refused
+      ? "The seat could not be released. Please tell the staff your candidate number: " + (reg.candidateNumber || "") + "."
+      : "No answer from the server. Please check your connection and try again.");
   }
 }
 

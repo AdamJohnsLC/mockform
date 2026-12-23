@@ -413,7 +413,7 @@ export default {
           "Access-Control-Allow-Origin": "*",
           "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS",
           "Access-Control-Allow-Headers":
-            "Content-Type, X-Admin-Hash, X-Candidate-Name, Authorization",
+            "Content-Type, X-Admin-Hash, X-Candidate-Name, X-Candidate-Number, Authorization",
         },
       });
     }
@@ -1347,7 +1347,8 @@ async function handleKV(request, env, subPath, qsParams, parsedBody, ctx) {
 
     // --- DELETE /Phone/{phone}: remove a registration ---
     // Either the admin hash, or proof the caller is the candidate: the exact
-    // name on the row (a guessed phone number alone must not cancel a seat).
+    // name or the candidate number on the row (a guessed phone number alone must
+    // not cancel a seat). The number still works after staff corrected the name.
     if (method === "DELETE" && subPath.startsWith("/Phone/")) {
       const parts = subPath.split("/").filter(Boolean);
       if (parts.length === 2) {
@@ -1355,7 +1356,11 @@ async function handleKV(request, env, subPath, qsParams, parsedBody, ctx) {
         const cleanPhoneToDel = phoneToDel.replace(/\D/g, "").slice(-9);
 
         const isAdmin = isAdminRequest(request, env);
-        if (!isAdmin) {
+        const claimedCn = String(request.headers.get("x-candidate-number") || "").trim();
+        const byNumber = (r) => !!claimedCn && cnOf(r) === claimedCn &&
+          String(r.Phone || r.phone || "").replace(/\D/g, "").slice(-9) === cleanPhoneToDel;
+        const numbered = rows.some(byNumber);
+        if (!isAdmin && !numbered) {
           const claimedName = String(request.headers.get("x-candidate-name") || "")
             .trim()
             .toLowerCase();
@@ -1385,6 +1390,7 @@ async function handleKV(request, env, subPath, qsParams, parsedBody, ctx) {
         rows = rows.map(correctRegistration).filter((r) => {
           const rp = String(r.Phone || r.phone || "").replace(/\D/g, "").slice(-9);
           if (rp !== cleanPhoneToDel) return true;
+          if (numbered) return !byNumber(r);
           // Shared phone: remove only the named candidate; admin without a name
           // clears every registration on that phone.
           if (isAdmin && !claimedNameForDel) return false;

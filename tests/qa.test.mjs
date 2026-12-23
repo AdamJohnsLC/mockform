@@ -275,6 +275,34 @@ test("PATCH cannot rewrite identity fields unless the caller is admin", async ()
   assert.equal(rows[0].speakingtime, "13:00 (est.)", "the lowercase mirror the sheet sync reads stays in step");
 });
 
+test("DELETE accepts the candidate number after staff corrected the name, and removes only that row", async () => {
+  const env = makeEnv({
+    Settings: settingsSeed(),
+    Registrations: [
+      { ...candidate({ name: "Corrected Name", phone: "901555111" }), CandidateNumber: "444444", Confirmed: true },
+      { ...candidate({ name: "Brother B", phone: "901555111" }), CandidateNumber: "555555", Confirmed: true },
+    ],
+  });
+  reset();
+  const wrong = await call(env, {
+    method: "DELETE", path: "/api/Phone/998901555111", query: "sheet=Registrations",
+    headers: { "X-Candidate-Name": "Old Name", "X-Candidate-Number": "999999" },
+  });
+  assert.equal(wrong.status, 403);
+  const otherPhone = await call(env, {
+    method: "DELETE", path: "/api/Phone/998901555222", query: "sheet=Registrations",
+    headers: { "X-Candidate-Name": "Old Name", "X-Candidate-Number": "444444" },
+  });
+  assert.equal(otherPhone.status, 403, "the number works only with its own phone");
+  const ok = await call(env, {
+    method: "DELETE", path: "/api/Phone/998901555111", query: "sheet=Registrations",
+    headers: { "X-Candidate-Name": "Old Name", "X-Candidate-Number": "444444" },
+  });
+  assert.equal(ok.status, 200);
+  const left = await env.MOCK_DB.get("Registrations", "json");
+  assert.deepEqual(left.map((r) => r.CandidateNumber), ["555555"]);
+});
+
 test("DELETE requires the exact candidate name", async () => {
   const env = makeEnv({
     Settings: settingsSeed(),
