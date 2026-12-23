@@ -5001,6 +5001,7 @@ export class Accounts {
     this.sql.exec(`CREATE TABLE IF NOT EXISTS misses (who TEXT, at INTEGER)`);
     this.sql.exec(`CREATE TABLE IF NOT EXISTS answers (attempt TEXT, module TEXT, cn TEXT, test TEXT, at INTEGER, marks TEXT, PRIMARY KEY (attempt, module))`);
     this.sql.exec(`CREATE INDEX IF NOT EXISTS answers_cn ON answers (cn)`);
+    this.sql.exec(`CREATE INDEX IF NOT EXISTS sessions_uid ON sessions (uid)`);
   }
   all(q, ...a) { return this.sql.exec(q, ...a).toArray(); }
   async fetch(request) {
@@ -5070,8 +5071,9 @@ export class Accounts {
     return { ok: true };
   }
   do_mark(b, now) {
+    // Every step of a test sends all its marks again: a line that has not changed is not written again.
     for (const m in b.marks) {
-      this.sql.exec("INSERT INTO answers VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(attempt, module) DO UPDATE SET marks = ?6 WHERE cn = ?3 AND test = ?4", b.attempt, m, b.cn, b.test, now, JSON.stringify(b.marks[m]));
+      this.sql.exec("INSERT INTO answers VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(attempt, module) DO UPDATE SET marks = ?6 WHERE cn = ?3 AND test = ?4 AND marks <> ?6", b.attempt, m, b.cn, b.test, now, JSON.stringify(b.marks[m]));
     }
     return { ok: true };
   }
