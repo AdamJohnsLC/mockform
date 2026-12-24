@@ -9,15 +9,18 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { createHmac } from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { adminCookie } from "./signed-in.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ADMIN_HASH = "a".repeat(64);
+const ADMIN_COOKIE = await adminCookie(ADMIN_HASH);
 const ADMIN = 85075658;
 const TOKEN = "unit-test-placeholder";
 const HOOK_SECRET = createHmac("sha256", "mock-webhook").update(TOKEN).digest("hex").slice(0, 48);
 
 const dir = await mkdtemp(path.join(tmpdir(), "mock-bot-"));
 await writeFile(path.join(dir, "worker.mjs"), await readFile(path.join(HERE, "..", "worker.js"), "utf8"));
+for (const f of ["auth.js", "marking.js", "backup.js"]) await writeFile(path.join(dir, f), await readFile(path.join(HERE, "..", f), "utf8"));
 const worker = (await import(pathToFileURL(path.join(dir, "worker.mjs")).href)).default;
 
 // --- network: Telegram and the two Apps Scripts ---
@@ -77,7 +80,7 @@ async function call(env, method, p, body, headers = {}) {
   try { json = JSON.parse(text); } catch (e) {}
   return { status: res.status, json, text };
 }
-const admin = (env, p, body) => call(env, body === undefined ? "GET" : "POST", "/api/admin/" + p, body, { "X-Admin-Hash": ADMIN_HASH });
+const admin = (env, p, body) => call(env, body === undefined ? "GET" : "POST", "/api/admin/" + p, body, { Cookie: ADMIN_COOKIE });
 const update = (env, u, headers = { "X-Telegram-Bot-Api-Secret-Token": HOOK_SECRET }) => { reset(); return call(env, "POST", "/bot", u, headers); };
 const says = async (env, id, text, extra = {}) => { await update(env, { message: { message_id: 7, chat: { id, type: "private" }, from: { id, first_name: "T" }, text, ...extra } }); return textsTo(id).join("\n"); };
 const presses = async (env, id, data) => { await update(env, { callback_query: { id: "q", from: { id, first_name: "T" }, data, message: { message_id: 3, chat: { id, type: "private" }, text: "x" } } }); return textsTo(id).join("\n"); };
@@ -350,7 +353,7 @@ test("past the deadline nobody books, on the website or in Telegram; the admin s
   assert.equal((await mini(env, 11, "register", good)).json.error, "CLOSED");
   const web = { data: { Name: "Ali V", Phone: "998901234567", Session: "14:00 (est.)" } };
   assert.equal((await call(env, "POST", "/api?sheet=Registrations", web)).status, 403);
-  assert.equal((await call(env, "POST", "/api?sheet=Registrations", web, { "X-Admin-Hash": ADMIN_HASH })).status, 201);
+  assert.equal((await call(env, "POST", "/api?sheet=Registrations", web, { Cookie: ADMIN_COOKIE })).status, 201);
 });
 
 test("regular mode books without sessions", async () => {
@@ -467,7 +470,7 @@ test("the public settings no longer show the admin's internals", async () => {
   const pub = (await call(env, "GET", "/api?sheet=Settings")).json.map((x) => x.Key).sort();
   assert.deepEqual(pub, ["deadline", "session_config", "test_date"]);
   assert.deepEqual((await call(env, "GET", "/api/search?sheet=Settings&Key=admin_chat_ids")).json, []);
-  assert.equal((await call(env, "GET", "/api?sheet=Settings", undefined, { "X-Admin-Hash": ADMIN_HASH })).json.length, 6);
+  assert.equal((await call(env, "GET", "/api?sheet=Settings", undefined, { Cookie: ADMIN_COOKIE })).json.length, 6);
 });
 
 test("a speaking time is changed only with the number and the phone together", async () => {

@@ -1,6 +1,10 @@
 // Cloudflare Worker — Google Apps Script proxy + static assets
 
 // Replace this URL once you deploy your Google Apps Script!
+import { rightPassword, newSession, sessionCookie, signedIn, guesser } from "./auth.js";
+import { markModule, reportHtml, fileSafe } from "./marking.js";
+import { dailyBackup, listBackups, makeBackup, restoreBackup, PARTS } from "./backup.js";
+
 const APP_SCRIPT_URL="https://script.google.com/macros/s/AKfycbxRzENke9rtXj2GPdZU7ztYEUlim3f8n0SB_7Nas1rJ4GVOwb-y-eq_Sko28OI2kc-v/exec";
 
 // Routes sent INSIDE the JSON payload the Worker forwards to the Google Apps
@@ -9,20 +13,28 @@ const APP_SCRIPT_URL="https://script.google.com/macros/s/AKfycbxRzENke9rtXj2GPdZ
 const GAS_ROUTE_CLEAR = "/" + "clear";
 
 const ALLOWED_PATH =
-  /^(\/?|\/search|\/change-speaking-slot|\/telegram-status|\/results\/submit|\/results\/view|\/tests\/key|\/tests\/assign|\/tg\/[a-z]+|\/account\/[a-z]+|\/Slot\/[^/?]+|\/Phone\/[^/?]+|\/Key\/[^/?]+|\/admin\/.+)(\?.*)?$/;
+  /^(\/?|\/search|\/change-speaking-slot|\/telegram-status|\/results\/submit|\/results\/view|\/results\/report|\/tests\/key|\/tests\/assign|\/tg\/[a-z]+|\/account\/[a-z]+|\/Slot\/[^/?]+|\/Phone\/[^/?]+|\/Key\/[^/?]+|\/admin\/.+)(\?.*)?$/;
 
 // The admin password hash lives in a Worker secret (ADMIN_PASSWORD_HASH), never
 // in source: the old hard-coded hash was readable from the live site, and the
 // hash itself is what the admin console sends. Without the secret, admin access
 // is refused rather than falling back to a known value.
-function isAdminRequest(request, env) {
-  const expected = String((env && env.ADMIN_PASSWORD_HASH) || "").trim().toLowerCase();
-  if (!/^[0-9a-f]{64}$/.test(expected)) return false;
-  const provided = String(request.headers.get("x-admin-hash") || "").trim().toLowerCase();
-  if (provided.length !== expected.length) return false;
-  let diff = 0;
-  for (let i = 0; i < expected.length; i++) diff |= expected.charCodeAt(i) ^ provided.charCodeAt(i);
-  return diff === 0;
+// Set once per request, in fetch() below (see auth.js).
+const ADMINS = new WeakSet();
+function isAdminRequest(request) { return ADMINS.has(request); }
+
+// POST /api/admin/login {password}, POST /api/admin/logout, GET /api/admin/session
+async function handleAdminSignin(request, env, step) {
+  const out = (o, status, cookie) => new Response(JSON.stringify(o), { status, headers: Object.assign({ "Content-Type": "application/json", "Cache-Control": "no-store" }, cookie ? { "Set-Cookie": cookie } : {}) });
+  if (step === "session") return out({ ok: true, signedIn: isAdminRequest(request) }, 200);
+  if (request.method !== "POST") return out({ ok: false, error: "BAD_REQUEST" }, 405);
+  if (step === "logout") return out({ ok: true }, 200, sessionCookie(""));
+  const who = await guesser(request), b = await request.clone().json().catch(() => null);
+  // Counted before the password is looked at, so many guesses at once don't slip through.
+  if (await askRoster(env, { op: "adminTry", key: who })) return out({ ok: false, error: "TOO_MANY" }, 429);
+  if (!(await rightPassword(env, b && b.password))) return out({ ok: false, error: "WRONG_PASSWORD" }, 401);
+  await askRoster(env, { op: "adminOk", key: who });
+  return out({ ok: true }, 200, sessionCookie(await newSession(env)));
 }
 
 // ------------------------------------------------------------
@@ -266,6 +278,7 @@ export class Roster {
       try {
         const { op, key, value, seen, wrote = [], miss, guard } = await request.json();
         if (op === "gate") return new Response(JSON.stringify({ value: await this.gate(key, !!miss) }));
+        if (op === "adminTry" || op === "adminOk") return new Response(JSON.stringify({ value: await this.adminGate(key, op === "adminOk") }));
         if (!(key in STRONG_KEYS)) return new Response("{}", { status: 400 });
         let now = await this.read(key);
         if (op !== "get") {
@@ -293,6 +306,18 @@ export class Roster {
     const n = (all[key] || []).length, total = Object.values(all).reduce((a, l) => a + l.length, 0);
     if (n >= GATE_ONE || total >= GATE_ALL) return true;
     if (miss) { (all[key] = all[key] || []).push(now); await this.state.storage.put("gate", all); }
+    return false;
+  }
+  // Admin password guesses: 5 in 15 minutes from one address, 200 from everywhere. true = wait.
+  async adminGate(key, right) {
+    const now = Date.now(), all = (await this.state.storage.get("gate:admin")) || {};
+    for (const k in all) { all[k] = all[k].filter((t) => now - t < GATE_MS); if (!all[k].length) delete all[k]; }
+    if (right) delete all[key];
+    else {
+      if ((all[key] || []).length >= 5 || Object.values(all).reduce((a, l) => a + l.length, 0) >= 200) return true;
+      (all[key] = all[key] || []).push(now);
+    }
+    await this.state.storage.put("gate:admin", all);
     return false;
   }
   // The KV copy, a few seconds later (KV takes one write a second per key).
@@ -433,6 +458,7 @@ export default {
     env = withRegistrationMirror(env, ctx);
     const url = new URL(request.url);
     if (env.__mirrorWrapped) env.__origin = url.origin;
+    if (await signedIn(request, env)) ADMINS.add(request);
 
     // CORS preflight
     if (request.method === "OPTIONS") {
@@ -442,7 +468,7 @@ export default {
           "Access-Control-Allow-Origin": "*",
           "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS",
           "Access-Control-Allow-Headers":
-            "Content-Type, X-Admin-Hash, X-Candidate-Name, X-Candidate-Number, Authorization",
+            "Content-Type, X-Candidate-Name, X-Candidate-Number, Authorization",
         },
       });
     }
@@ -485,6 +511,7 @@ export default {
   async scheduled(event, env, ctx) {
     env = withRegistrationMirror(env, ctx);
     ctx.waitUntil(handleScheduled(env, ctx));
+    ctx.waitUntil(backupOfTheDay(env));
   },
 };
 
@@ -504,6 +531,9 @@ async function handleApi(request, env, url, ctx) {
       },
     );
   }
+
+  const signin = /^\/admin\/(login|logout|session)$/.exec(subPath);
+  if (signin) return handleAdminSignin(request, env, signin[1]);
 
   // Admin-only security check
   const isSettingsMod = subPath.startsWith("/Key/") && request.method !== "GET";
@@ -538,6 +568,7 @@ async function handleApi(request, env, url, ctx) {
           status: 403,
           headers: {
             "Content-Type": "application/json",
+            "X-Sign-In": "admin",
             "Access-Control-Allow-Origin": "*",
           },
         },
@@ -575,6 +606,9 @@ async function handleApi(request, env, url, ctx) {
   if (subPath === "/results/view" && request.method === "POST") {
     return handleResultView(env, parsedBody);
   }
+
+  // POST /results/report: the answers and the writing, for the teacher's file in Drive.
+  if (subPath === "/results/report" && request.method === "POST") return handleResultReport(env, parsedBody);
 
   // POST /tests/key — answer key for one module of a platform test, handed to the
   // test page only when the student submits (the page itself never contains it).
@@ -684,26 +718,69 @@ function cleanBandScore(v) {
   return formatCommaScore(n.toFixed(1));
 }
 
+// Test pages opened before the update still ask for the key. Nobody gets one after this moment.
+const KEYS_CLOSE = Date.parse("2026-12-26T00:00:00+05:00");
 async function handleTestKey(env, body) {
-  const b = body || {};
-  const testId = String(b.testId || "").trim();
-  const module = String(b.module || "").trim();
-  if (!/^[\w-]{1,80}$/.test(testId) || !["listening", "reading"].includes(module)) {
-    return jsonResp({ ok: false, error: "BAD_REQUEST" }, 400);
-  }
+  if (Date.now() >= (env.__keysClose || KEYS_CLOSE)) return jsonResp({ ok: false, error: "GONE" }, 410);
+  const b = body || {}, testId = String(b.testId || "").trim(), module = String(b.module || "").trim();
+  if (!TEST_ID.test(testId) || !["listening", "reading"].includes(module)) return jsonResp({ ok: false, error: "BAD_REQUEST" }, 400);
+  const k = await keyFor(env, testId, module, b.contentHash);
+  if (!k) return jsonResp({ ok: false, error: "KEY_NOT_FOUND" }, 404);
+  return k.other ? jsonResp({ ok: false, error: "CONTENT_MISMATCH" }, 409) : jsonResp({ ok: true, key: k.key }, 200);
+}
+
+// ------------------------------------------------------------
+// MARKING (rules in marking.js)
+// A test page sends what the candidate answered. The marks are worked out here and the key
+// never leaves. Keys live in KV as "testkey:<testId>", and under the content they belong to as
+// "testkey:<testId>@<module>@<hash>": a PC may hold an older copy of a test.
+// ------------------------------------------------------------
+const TEST_ID = /^[\w-]{1,80}$/;
+async function keyFor(env, testId, module, wanted) {
   const keys = await env.MOCK_DB.get("testkey:" + testId, "json");
-  if (!keys || !keys[module]) return jsonResp({ ok: false, error: "KEY_NOT_FOUND" }, 404);
-  // A page built from other content than the key was made for must not be marked with it.
-  const want = keys.contentHashes && keys.contentHashes[module];
-  if (want && b.contentHash && String(b.contentHash) !== want) {
-    // A test that was opened before it was updated, or a PC that still has the old copy
-    // saved, is marked with the key of that older version.
-    const hash = String(b.contentHash);
-    const older = /^\w{8,64}$/.test(hash) ? await env.MOCK_DB.get("testkey:" + testId + "@" + module + "@" + hash, "json") : null;
-    if (older && older.key) return jsonResp({ ok: true, key: older.key }, 200);
-    return jsonResp({ ok: false, error: "CONTENT_MISMATCH" }, 409);
+  if (!keys || !keys[module]) return null;
+  const hash = String(wanted || ""), now = keys.contentHashes && keys.contentHashes[module], hints = (keys.hints && keys.hints[module]) || null;
+  if (!now || !hash || hash === now) return { key: keys[module], hints };
+  const older = /^\w{8,64}$/.test(hash) ? await env.MOCK_DB.get("testkey:" + testId + "@" + module + "@" + hash, "json") : null;
+  return older && older.key ? { key: older.key, hints: older.hints || hints } : { key: keys[module], hints, other: true };
+}
+
+// What the page sent for one part: {answers: {"1": "..."}, types: {"1": "mcq"}, hash}.
+function cleanSheet(v) {
+  if (!v || typeof v !== "object" || !v.answers || typeof v.answers !== "object") return null;
+  const answers = {}, types = {};
+  for (let q = 1; q <= 40; q++) {
+    if (typeof v.answers[q] === "string") answers[q] = v.answers[q].slice(0, 300);
+    if (v.types && typeof v.types[q] === "string") types[q] = v.types[q];
   }
-  return jsonResp({ ok: true, key: keys[module] }, 200);
+  return { answers, types, hash: String(v.hash || "") };
+}
+// null: there is no key for this test, so nothing can be marked yet.
+async function markSheet(env, testId, module, sheet) {
+  const k = await keyFor(env, testId, module, sheet.hash);
+  if (!k) return null;
+  const m = markModule(module, k.key, sheet.answers, k.hints);
+  m.other = !!k.other;
+  m.marks = m.rows.filter((x) => sheet.types[x.q]).map((x) => [x.q, sheet.types[x.q], x.ok ? 1 : x.user.trim() ? 0 : 2]);
+  return m;
+}
+const sheetsOf = (b) => (b.Answers && typeof b.Answers === "object" ? { listening: cleanSheet(b.Answers.listening), reading: cleanSheet(b.Answers.reading) } : null);
+
+async function handleResultReport(env, body) {
+  const b = body || {}, cn = String(b.CandidateNumber || "").trim(), testId = String(b.TestID || "").trim(), attempt = String(b.AttemptID || "").trim();
+  const sheets = sheetsOf(b);
+  if (!isCandidateNumber(cn) || !TEST_ID.test(testId) || !/^[\w-]{8,64}$/.test(attempt) || !sheets) return jsonResp({ ok: false, error: "BAD_REQUEST" }, 400);
+  const got = {};
+  for (const m of ["listening", "reading"]) if (sheets[m] && !(got[m] = await markSheet(env, testId, m, sheets[m]))) return jsonResp({ ok: false, error: "NO_KEY" }, 503);
+  const w = b.Writing && typeof b.Writing === "object" ? b.Writing : {}, writing = {};
+  for (const f of ["task1", "task2", "task2Question"]) if (typeof w[f] === "string") writing[f] = w[f].slice(0, 30000);
+  const text = (v, d) => String(v || "").trim().replace(/\s+/g, " ").slice(0, 60) || d;
+  const first = text(b.First, "Candidate"), last = text(b.Last, b.First ? "" : cn);
+  const html = reportHtml({ cn, first, last, testId, listening: got.listening, reading: got.reading, writing, when: String(b.Timestamp || "").slice(0, 40) });
+  const stamp = new Date(Date.now() + 5 * 3600e3).toISOString().slice(0, 16).replace("T", "_").replace(":", "-");
+  const filename = `IELTS_${cn}_${fileSafe(first)}_${fileSafe(last)}_L${got.listening ? got.listening.score : 0}_R${got.reading ? got.reading.score : 0}_${stamp}.html`;
+  const r = await gasCall(env, { attemptId: attempt, filename, candidateNumber: cn, candidate: (first + " " + last).trim(), testID: testId, html }, env.RESULTS_UPLOAD_URL || DRIVE_RESULTS_URL);
+  return r.ok && r.body && r.body.ok === true ? jsonResp({ ok: true }, 200) : jsonResp({ ok: false, error: "NOT_KEPT" }, 502);
 }
 
 // ------------------------------------------------------------
@@ -1070,8 +1147,9 @@ async function handleResultSubmit(env, body, ctx) {
   if (!isCandidateNumber(cn)) {
     return jsonResp({ ok: false, error: "INVALID_CANDIDATE_NUMBER" }, 400);
   }
-  const listening = cleanBandScore(b.Listening);
-  const reading = cleanBandScore(b.Reading);
+  const sheets = sheetsOf(b);
+  const listening = sheets ? "-" : cleanBandScore(b.Listening);
+  const reading = sheets ? "-" : cleanBandScore(b.Reading);
   if (listening === null || reading === null) {
     return jsonResp({ ok: false, error: "INVALID_BAND_SCORE" }, 400);
   }
@@ -1113,17 +1191,35 @@ async function handleResultSubmit(env, body, ctx) {
   const liveKey = cn + "|" + testId;
   const before = record.AttemptID && liveAll[liveKey] && liveAll[liveKey].AttemptID === record.AttemptID ? liveAll[liveKey] : null;
   if (before) for (const f of ["Listening", "Reading"]) if (record[f] === "-") record[f] = before[f];
+  // One candidate starting the same test over and over is trying answers out.
+  const tries = !record.AttemptID || !liveAll[liveKey] ? 1 : (liveAll[liveKey].tries || 1) + (before ? 0 : 1);
+  if (sheets && tries > 10) return jsonResp({ ok: false, error: "TOO_MANY" }, 429);
+  const raw = { listening: before ? before.ListeningRaw : null, reading: before ? before.ReadingRaw : null }, marked = {};
+  if (sheets) {
+    for (const m of ["listening", "reading"]) {
+      const f = m === "listening" ? "Listening" : "Reading";
+      if (!sheets[m] || record[f] !== "-") continue; // what was handed in first counts
+      const got = TEST_ID.test(testId) ? await markSheet(env, testId, m, sheets[m]) : null;
+      if (!got) { console.error("No answer key, result not taken", testId, m); return jsonResp({ ok: false, error: "NO_KEY" }, 503); }
+      record[f] = got.band; raw[m] = got.score; marked[m] = got.marks;
+      if (got.other) record.Verified = "Check the marks - this test was changed after the candidate opened it";
+    }
+  } else {
+    raw.listening = rawScore(b.ListeningRaw) ?? raw.listening; raw.reading = rawScore(b.ReadingRaw) ?? raw.reading;
+    // A test of the platform is marked here. A score that comes ready-made is only what a page says.
+    if (((await db.get("TestCatalog", "json")) || []).some((t) => t && t.id === testId)) record.Verified = "Check the marks - not marked by this site";
+  }
   liveAll[liveKey] = {
     CandidateNumber: cn, Name: name, TestID: testId, AttemptID: record.AttemptID || "", Timestamp: record.Timestamp, Verified: record.Verified,
     Listening: record.Listening, Reading: record.Reading,
-    ListeningRaw: rawScore(b.ListeningRaw) ?? (before ? before.ListeningRaw : null), ReadingRaw: rawScore(b.ReadingRaw) ?? (before ? before.ReadingRaw : null),
+    ListeningRaw: raw.listening, ReadingRaw: raw.reading, tries,
     stages: Object.assign({}, before && before.stages, { [stage]: new Date().toISOString() }),
   };
   await db.put("LiveResults", JSON.stringify(liveAll));
   const finished = !!liveAll[liveKey].stages.done;
 
   // Which questions were right, for the candidate's own page. A score never waits for this.
-  const marks = record.AttemptID ? cleanMarks(b.Marks) : null;
+  const marks = record.AttemptID ? cleanMarks(sheets ? marked : b.Marks) : null;
   if (marks && env.ACCOUNTS) {
     try { await askAccounts(env, { op: "mark", attempt: record.AttemptID, cn, test: testId, marks }); }
     catch (e) { console.error("Question marks not kept", String(e)); }
@@ -3644,6 +3740,19 @@ async function handleAdminRoute(request, env, url, subPath, qsParams, ctx) {
     return jsonResp({ ok: true, ids }, 200);
   }
 
+  // Dated copies (see backup.js)
+  if (subPath === "/admin/backups" && method === "GET") return jsonResp({ ok: true, backups: await listBackups(env) }, 200);
+  if (subPath === "/admin/backups" && method === "POST") {
+    await makeBackup(env, "now-" + Date.now(), accountsFor(env));
+    return jsonResp({ ok: true, backups: await listBackups(env) }, 200);
+  }
+  if (subPath === "/admin/backups/restore" && method === "POST") {
+    const parts = (Array.isArray(body && body.parts) ? body.parts : []).filter((p) => Object.prototype.hasOwnProperty.call(PARTS, p));
+    if (!parts.length) return jsonResp({ ok: false, error: "Choose what to put back" }, 400);
+    const done = await restoreBackup(env, String((body && body.name) || ""), parts, accountsFor(env));
+    return done ? jsonResp(Object.assign({ ok: true }, done), 200) : jsonResp({ ok: false, error: "This copy can't be read" }, 404);
+  }
+
   // GET /api/admin/bot-stats
   if (subPath === "/admin/candidates" && method === "GET") {
     return jsonResp(await candidatesOverview(env), 200);
@@ -4452,6 +4561,18 @@ async function maybeSendPaymentReminder(env) {
 // date set closer than the reminder's lead time).
 const REMINDER_CATCHUP_MS = 6 * 3600_000;
 
+const accountsFor = (env) => (env.ACCOUNTS ? (b) => askAccounts(env, b) : null);
+async function backupOfTheDay(env) {
+  if (!env.MOCK_DB) return;
+  try { await dailyBackup(env, accountsFor(env)); }
+  catch (e) {
+    console.error("Backup failed", String(e));
+    if (!env.BOT_TOKEN || (await env.MOCK_DB.get("backup_alert"))) return;
+    await env.MOCK_DB.put("backup_alert", "1", { expirationTtl: 20 * 3600 });
+    for (const id of adminIdsOf(await readSettings(env.MOCK_DB))) await sendTelegram(env.BOT_TOKEN, "sendMessage", { chat_id: id, text: "The daily backup of the registrations did not work. It is tried again every hour. You can make one by hand: admin page, Backups." });
+  }
+}
+
 async function handleScheduled(env, ctx) {
   var db = env.MOCK_DB;
   var token = env.BOT_TOKEN;
@@ -5169,6 +5290,17 @@ export class Accounts {
     for (const m in b.marks) {
       this.sql.exec("INSERT INTO answers VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(attempt, module) DO UPDATE SET marks = ?6 WHERE cn = ?3 AND test = ?4 AND marks <> ?6", b.attempt, m, b.cn, b.test, now, JSON.stringify(b.marks[m]));
     }
+    return { ok: true };
+  }
+  do_dump() { return { users: this.all("SELECT * FROM users"), answers: this.all("SELECT * FROM answers") }; }
+  // All or nothing: a fault half way leaves everything as it was.
+  do_load(b) {
+    const put = (t, cols, rows) => { for (const x of rows) this.sql.exec(`INSERT INTO ${t} (${cols.join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`, ...cols.map((c) => (x[c] === undefined ? null : x[c]))); };
+    this.state.storage.transactionSync(() => {
+      this.sql.exec("DELETE FROM users"); this.sql.exec("DELETE FROM answers");
+      put("users", ["id", "name", "username", "created", "seen"], b.data.users);
+      put("answers", ["attempt", "module", "cn", "test", "at", "marks"], b.data.answers);
+    });
     return { ok: true };
   }
   do_marks(b) {

@@ -15,10 +15,12 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { createHmac } from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { adminCookie } from "./signed-in.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 // Test-only admin hash, handed to the Worker as the ADMIN_PASSWORD_HASH secret.
 const ADMIN_HASH = "a".repeat(64);
+const ADMIN_COOKIE = await adminCookie(ADMIN_HASH);
 const TEST_GAS_SECRET = "unit-test-gas-secret";
 const ADMIN_TELEGRAM_ID = 85075658;
 const TEST_BOT_TOKEN = "unit-test-placeholder";
@@ -32,6 +34,7 @@ async function loadWorker() {
   const dir = await mkdtemp(path.join(tmpdir(), "mock-qa-"));
   const file = path.join(dir, "worker.mjs");
   await writeFile(file, src);
+  for (const f of ["auth.js", "marking.js", "backup.js"]) await writeFile(path.join(dir, f), await readFile(path.join(HERE, "..", f), "utf8"));
   const mod = await import(pathToFileURL(file).href);
   return mod.default;
 }
@@ -183,7 +186,7 @@ test("roster read requires the admin hash", async () => {
   const env = makeEnv({ Settings: settingsSeed(), Registrations: [] });
   reset();
   assert.equal((await call(env, { query: "sheet=Registrations" })).status, 403);
-  const ok = await call(env, { query: "sheet=Registrations", headers: { "X-Admin-Hash": ADMIN_HASH } });
+  const ok = await call(env, { query: "sheet=Registrations", headers: { Cookie: ADMIN_COOKIE } });
   assert.equal(ok.status, 200);
 });
 
@@ -191,7 +194,7 @@ test("results read requires the admin hash", async () => {
   const env = makeEnv({ Settings: settingsSeed(), Results: [{ CandidateNumber: "111111", Overall: "7.0" }] });
   reset();
   assert.equal((await call(env, { query: "sheet=Results" })).status, 403);
-  assert.equal((await call(env, { query: "sheet=Results", headers: { "X-Admin-Hash": ADMIN_HASH } })).status, 200);
+  assert.equal((await call(env, { query: "sheet=Results", headers: { Cookie: ADMIN_COOKIE } })).status, 200);
 });
 
 test("settings cannot be written without the admin hash", async () => {
@@ -200,7 +203,7 @@ test("settings cannot be written without the admin hash", async () => {
   const bad = await call(env, { method: "POST", query: "sheet=Settings", body: { data: { Key: "test_date", Value: "x" } } });
   assert.equal(bad.status, 403);
   const good = await call(env, {
-    method: "POST", query: "sheet=Settings", headers: { "X-Admin-Hash": ADMIN_HASH },
+    method: "POST", query: "sheet=Settings", headers: { Cookie: ADMIN_COOKIE },
     body: { data: { Key: "test_date", Value: "2026-05-01" } },
   });
   assert.equal(good.status, 200);
@@ -228,7 +231,7 @@ test("admin endpoints require the admin hash", async () => {
   for (const p of ["/api/admin/bot-stats", "/api/admin/payment-reminder", "/api/admin/broadcast-preview-recipients"]) {
     reset();
     assert.equal((await call(env, { path: p })).status, 403, p + " must be gated");
-    assert.equal((await call(env, { path: p, headers: { "X-Admin-Hash": ADMIN_HASH } })).status, 200, p + " with hash");
+    assert.equal((await call(env, { path: p, headers: { Cookie: ADMIN_COOKIE } })).status, 200, p + " with hash");
   }
 });
 
@@ -521,7 +524,7 @@ test("the test centre can allow a candidate whose Telegram number is different",
 test("a one-time results link works once", async () => {
   const env = makeEnv(seeded());
   reset();
-  const res = await call(env, { method: "POST", path: "/api/admin/candidate", headers: { "X-Admin-Hash": ADMIN_HASH }, body: { cn: "111111", action: "results-link" } });
+  const res = await call(env, { method: "POST", path: "/api/admin/candidate", headers: { Cookie: ADMIN_COOKIE }, body: { cn: "111111", action: "results-link" } });
   const code = res.json.link.split("start=")[1];
   assert.match((await botSays(env, 509, "/start " + code)).join("\n"), SCORES);
   assert.doesNotMatch((await botSays(env, 510, "/start " + code)).join("\n"), SCORES);
@@ -557,7 +560,7 @@ test("telegram-status never reveals a candidate number from a phone alone", asyn
 test("payment reminder reads its defaults from the admin endpoint", async () => {
   const env = makeEnv({ Settings: settingsSeed() });
   reset();
-  const res = await call(env, { path: "/api/admin/payment-reminder", headers: { "X-Admin-Hash": ADMIN_HASH } });
+  const res = await call(env, { path: "/api/admin/payment-reminder", headers: { Cookie: ADMIN_COOKIE } });
   assert.equal(res.status, 200);
   assert.equal(res.json.enabled, false);
   assert.equal(res.json.hoursBefore, 48);
@@ -568,17 +571,17 @@ test("admin can turn the reminder off and replace its text", async () => {
   const env = makeEnv({ Settings: settingsSeed() });
   reset();
   const saved = await call(env, {
-    method: "POST", path: "/api/admin/payment-reminder", headers: { "X-Admin-Hash": ADMIN_HASH },
+    method: "POST", path: "/api/admin/payment-reminder", headers: { Cookie: ADMIN_COOKIE },
     body: { enabled: true, hoursBefore: 24, text: "Pay up, {{name}}." },
   });
   assert.equal(saved.status, 200);
-  const readBack = await call(env, { path: "/api/admin/payment-reminder", headers: { "X-Admin-Hash": ADMIN_HASH } });
+  const readBack = await call(env, { path: "/api/admin/payment-reminder", headers: { Cookie: ADMIN_COOKIE } });
   assert.equal(readBack.json.enabled, true);
   assert.equal(readBack.json.hoursBefore, 24);
   assert.equal(readBack.json.text, "Pay up, {{name}}.");
 
   const off = await call(env, {
-    method: "POST", path: "/api/admin/payment-reminder", headers: { "X-Admin-Hash": ADMIN_HASH },
+    method: "POST", path: "/api/admin/payment-reminder", headers: { Cookie: ADMIN_COOKIE },
     body: { enabled: false },
   });
   assert.equal(off.json.enabled, false);
@@ -630,12 +633,12 @@ test("preview recipients are stored cleanly and deduplicated", async () => {
   const env = makeEnv({ Settings: settingsSeed() });
   reset();
   const saved = await call(env, {
-    method: "POST", path: "/api/admin/broadcast-preview-recipients", headers: { "X-Admin-Hash": ADMIN_HASH },
+    method: "POST", path: "/api/admin/broadcast-preview-recipients", headers: { Cookie: ADMIN_COOKIE },
     body: { recipients: ["111111", " 111111 ", "222222", ""] },
   });
   assert.equal(saved.status, 200);
   assert.deepEqual(saved.json.recipients, ["111111", "222222"]);
-  const readBack = await call(env, { path: "/api/admin/broadcast-preview-recipients", headers: { "X-Admin-Hash": ADMIN_HASH } });
+  const readBack = await call(env, { path: "/api/admin/broadcast-preview-recipients", headers: { Cookie: ADMIN_COOKIE } });
   assert.deepEqual(readBack.json.recipients, ["111111", "222222"]);
 });
 
@@ -650,7 +653,7 @@ test("a broadcast preview reaches the admin plus the chosen candidates only", as
   });
   reset();
   const res = await call(env, {
-    method: "POST", path: "/api/admin/broadcast/preview", headers: { "X-Admin-Hash": ADMIN_HASH },
+    method: "POST", path: "/api/admin/broadcast/preview", headers: { Cookie: ADMIN_COOKIE },
     body: { text: "PREVIEW TEXT" },
   });
   assert.equal(res.status, 200, res.text);
@@ -714,7 +717,7 @@ test("admin access is refused when no admin secret is configured", async () => {
   const env = makeEnv({ Settings: settingsSeed() });
   delete env.ADMIN_PASSWORD_HASH;
   reset();
-  const res = await call(env, { path: "/api/admin/bot-stats", headers: { "X-Admin-Hash": ADMIN_HASH } });
+  const res = await call(env, { path: "/api/admin/bot-stats", headers: { Cookie: ADMIN_COOKIE } });
   assert.equal(res.status, 403);
 });
 
@@ -881,7 +884,7 @@ test("setting a new test date after the old test day clears the old data", async
   const newDate = new Date(Date.now() + 10 * 24 * 3600 * 1000).toISOString();
   const res = await call(env, {
     method: "PATCH", path: "/api/Key/test_date", query: "sheet=Settings",
-    headers: { "X-Admin-Hash": ADMIN_HASH }, body: { Value: newDate },
+    headers: { Cookie: ADMIN_COOKIE }, body: { Value: newDate },
   });
   assert.equal(res.status, 200, res.text);
   assert.equal(res.json.clearedOldTest, 1);
@@ -903,7 +906,7 @@ test("changing the date before the old test day is over keeps registrations", as
   const later = new Date(Date.now() + 5 * 24 * 3600 * 1000).toISOString();
   const res = await call(env, {
     method: "PATCH", path: "/api/Key/test_date", query: "sheet=Settings",
-    headers: { "X-Admin-Hash": ADMIN_HASH }, body: { Value: later },
+    headers: { Cookie: ADMIN_COOKIE }, body: { Value: later },
   });
   assert.equal(res.json.clearedOldTest, 0);
   assert.equal((await env.MOCK_DB.get("Registrations", "json")).length, 1);
@@ -914,7 +917,7 @@ test("results can still be opened from the bot after the cleanup", async () => {
   reset();
   await call(env, {
     method: "PATCH", path: "/api/Key/test_date", query: "sheet=Settings",
-    headers: { "X-Admin-Hash": ADMIN_HASH }, body: { Value: new Date(Date.now() + 9 * 864e5).toISOString() },
+    headers: { Cookie: ADMIN_COOKIE }, body: { Value: new Date(Date.now() + 9 * 864e5).toISOString() },
   });
   assert.doesNotMatch((await botSays(env, 909, "901234567")).join("\n"), SCORES);
   assert.match((await sharesPhone(env, 909, "+998901234567")).join("\n"), SCORES);
@@ -1014,7 +1017,7 @@ test("link codes are never returned by roster reads", async () => {
   reset();
   const scoped = await call(env, { path: "/api/search", query: "sheet=Registrations&Phone=901515151", headers: { "X-Candidate-Name": "Hid Den" } });
   assert.equal(scoped.json[0].LinkToken, undefined);
-  const all = await call(env, { query: "sheet=Registrations", headers: { "X-Admin-Hash": ADMIN_HASH } });
+  const all = await call(env, { query: "sheet=Registrations", headers: { Cookie: ADMIN_COOKIE } });
   assert.equal(all.json[0].LinkToken, undefined);
 });
 

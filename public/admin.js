@@ -9,7 +9,7 @@ var roster = { holdMinutes: 60, testDate: "", filter: "all", sort: "new", open: 
 async function adminApi(path, body) {
   var res = await fetch("/api/admin/" + path, {
     method: body === undefined ? "GET" : "POST",
-    headers: { "Content-Type": "application/json", "X-Admin-Hash": adminAuthHash() },
+    headers: { "Content-Type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   var data = await res.json().catch(function () { return null; });
@@ -231,7 +231,7 @@ var adminResultsUnreached = [];
 var adminLive = null;
 var adminLiveSeen = {};
 async function adminLiveTick() {
-  if (step !== 99 || adminActiveTab !== "results" || document.hidden || !adminAuthHash()) return;
+  if (step !== 99 || adminActiveTab !== "results" || document.hidden) return;
   try {
     adminLive = (await adminApi("live")).live;
     var box = document.getElementById("ro-live");
@@ -265,7 +265,7 @@ async function adminLoadResults() {
   adminResultsLoading = true;
   render();
   try {
-    var res = await fetch("/api?sheet=Results", { headers: { "X-Admin-Hash": adminAuthHash() } });
+    var res = await fetch("/api?sheet=Results");
     if (!res.ok) throw new Error("The server answered " + res.status);
     adminResultsList = await res.json();
     adminResultsStatus = "";

@@ -9,13 +9,16 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { createHmac } from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { adminCookie } from "./signed-in.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ADMIN_HASH = "b".repeat(64);
+const ADMIN_COOKIE = await adminCookie(ADMIN_HASH);
 
 const src = await readFile(path.join(HERE, "..", "worker.js"), "utf8");
 const dir = await mkdtemp(path.join(tmpdir(), "mock-hist-"));
 await writeFile(path.join(dir, "worker.mjs"), src);
+for (const f of ["auth.js", "marking.js", "backup.js"]) await writeFile(path.join(dir, f), await readFile(path.join(HERE, "..", f), "utf8"));
 const worker = (await import(pathToFileURL(path.join(dir, "worker.mjs")).href)).default;
 
 globalThis.fetch = async () => new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "Content-Type": "application/json" } });
@@ -172,7 +175,7 @@ test("organizers see who took which test; the view needs the admin hash", async 
   await submit(env, "100001", "test-3", "2026-11-01T08:00:00Z");
   await assign(env, "100002");
   assert.equal((await call(env, "GET", "/api/admin/candidates")).status, 403);
-  const r = await call(env, "GET", "/api/admin/candidates", undefined, { "X-Admin-Hash": ADMIN_HASH });
+  const r = await call(env, "GET", "/api/admin/candidates", undefined, { Cookie: ADMIN_COOKIE });
   assert.equal(r.status, 200);
   assert.equal(r.json.people.length, 1);
   const p = r.json.people[0];

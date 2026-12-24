@@ -5,10 +5,13 @@ import { readFile, writeFile, mkdtemp } from "node:fs/promises";
 import path from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { adminCookie } from "./signed-in.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url)), HASH = "a".repeat(64);
+const ADMIN_COOKIE = await adminCookie(HASH);
 const dir = await mkdtemp(path.join(tmpdir(), "mock-results-"));
 await writeFile(path.join(dir, "worker.mjs"), await readFile(path.join(HERE, "..", "worker.js"), "utf8"));
+for (const f of ["auth.js", "marking.js", "backup.js"]) await writeFile(path.join(dir, f), await readFile(path.join(HERE, "..", f), "utf8"));
 const mod = await import(pathToFileURL(path.join(dir, "worker.mjs")).href);
 globalThis.fetch = async () => new Response('{"ok":true}', { status: 200, headers: { "Content-Type": "application/json" } });
 
@@ -38,7 +41,7 @@ function site(seed = {}) {
     const res = await mod.default.fetch(new Request("https://app.test" + p, { method, headers: { "Content-Type": "application/json", ...headers }, ...(body ? { body: JSON.stringify(body) } : {}) }), env, ctx);
     return { status: res.status, json: await res.json() };
   };
-  return { env, ctx, call, view: (b) => call("POST", "/api/results/view", b), hand: (b) => call("POST", "/api/results/submit", { CandidateNumber: "100001", TestID: "test-1", AttemptID: ATTEMPT, Listening: "6,5", Reading: "-", ListeningRaw: 28, Stage: "listening", ...b }), staff: () => call("GET", "/api/admin/results", null, { "X-Admin-Hash": HASH }) };
+  return { env, ctx, call, view: (b) => call("POST", "/api/results/view", b), hand: (b) => call("POST", "/api/results/submit", { CandidateNumber: "100001", TestID: "test-1", AttemptID: ATTEMPT, Listening: "6,5", Reading: "-", ListeningRaw: 28, Stage: "listening", ...b }), staff: () => call("GET", "/api/admin/results", null, { Cookie: ADMIN_COOKIE }) };
 }
 
 test("a part is on the page as soon as it is handed in", async () => {
@@ -109,7 +112,7 @@ test("the Google Sheet gets each candidate's phone; the lists kept here never do
     const s = site();
     s.env.GAS_URL = "https://script.google.com/macros/s/x/exec";
     s.ctx.waitUntil = (p) => later.push(p);
-    const res = await s.call("GET", "/api?sheet=Results", null, { "X-Admin-Hash": HASH });
+    const res = await s.call("GET", "/api?sheet=Results", null, { Cookie: ADMIN_COOKIE });
     await Promise.all(later);
     assert.equal(res.status, 200);
     assert.ok(!/90 ?222|90 ?111/.test(JSON.stringify(res.json)), "no phone in the answer");

@@ -9,6 +9,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url)), dir = await mkdtemp(path.join(tmpdir(), "mock-accounts-"));
 await writeFile(path.join(dir, "worker.mjs"), await readFile(path.join(HERE, "..", "worker.js"), "utf8"));
+for (const f of ["auth.js", "marking.js", "backup.js"]) await writeFile(path.join(dir, f), await readFile(path.join(HERE, "..", f), "utf8"));
 const mod = await import(pathToFileURL(path.join(dir, "worker.mjs")).href);
 let sent = [];
 globalThis.fetch = async (u, i) => { if (String(u).includes("api.telegram.org")) sent.push(JSON.parse(i.body)); return new Response('{"ok":true,"result":{}}', { status: 200, headers: { "Content-Type": "application/json" } }); };

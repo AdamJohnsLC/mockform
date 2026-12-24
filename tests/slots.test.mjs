@@ -9,11 +9,14 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { createHmac } from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { adminCookie } from "./signed-in.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const TOKEN = "unit-test-placeholder", ADMIN_HASH = "a".repeat(64);
+const ADMIN_COOKIE = await adminCookie(ADMIN_HASH);
 const dir = await mkdtemp(path.join(tmpdir(), "mock-slots-"));
 await writeFile(path.join(dir, "worker.mjs"), await readFile(path.join(HERE, "..", "worker.js"), "utf8"));
+for (const f of ["auth.js", "marking.js", "backup.js"]) await writeFile(path.join(dir, f), await readFile(path.join(HERE, "..", f), "utf8"));
 const mod = await import(pathToFileURL(path.join(dir, "worker.mjs")).href);
 const worker = mod.default;
 globalThis.fetch = async () => new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200, headers: { "Content-Type": "application/json" } });
@@ -83,7 +86,7 @@ function launch(id) {
 const mini = (at, id, p, body = {}) => at.call("POST", "/api/tg/" + p, body, { "X-Telegram-Init-Data": launch(id) });
 const book = (at, id, name, phone, speak = "12:00") => mini(at, id, "register", { name, phone, school: "other", sessionId: "main_0900", speak });
 const seats = async (at) => Object.fromEntries((await at.call("GET", "/api/?sheet=Seats")).json.map((r) => [r.Slot, r.Remaining]));
-const roster = async (at) => (await at.call("GET", "/api/?sheet=Registrations", undefined, { "X-Admin-Hash": ADMIN_HASH })).json;
+const roster = async (at) => (await at.call("GET", "/api/?sheet=Registrations", undefined, { Cookie: ADMIN_COOKIE })).json;
 
 test("a booking in the bot lowers the seats on the website straight away", async () => {
   const w = world();
@@ -141,7 +144,7 @@ test("the store takes over the bookings KV already has", async () => {
 // ---- results, one part at a time ----
 const submit = (at, body) => at.call("POST", "/api/results/submit", { CandidateNumber: "111111", TestID: "test-1", AttemptID: "attempt-0001", ...body });
 const seed = () => ({ Registrations: [{ CandidateNumber: "111111", Name: "Ali Valiyev", Phone: "998901111111", Session: "09:00 (est.)", Confirmed: true }], TestCatalog: [{ id: "test-1", title: "Test 1" }, { id: "test-2", title: "Test 2" }] });
-const adminGet = (at, p) => at.call("GET", p, undefined, { "X-Admin-Hash": ADMIN_HASH });
+const adminGet = (at, p) => at.call("GET", p, undefined, { Cookie: ADMIN_COOKIE });
 
 test("listening and reading show up as soon as each is handed in, anywhere", async () => {
   const w = world(seed());

@@ -1462,3 +1462,11 @@ textarea:focus-visible, [tabindex]:focus-visible, .time-card:focus-visible,
 @keyframes liveFill { from { transform:scaleX(0); } }
 @media (max-width:640px) { .live-row { grid-template-columns:repeat(3,1fr); } .live-who { grid-column:1/-1; } }
 @media (prefers-reduced-motion:reduce) { .live-row.fresh, .live-row.fresh .on > i::after, .live-head i { animation:none; } }
+
+/* Backups */
+.bk-list { list-style: none; margin: 20px 0 0; padding: 0; }
+.bk { border-top: 1px solid var(--border2); padding: 12px 0; }
+.bk-row { display: grid; grid-template-columns: minmax(180px, 1fr) minmax(0, 1.3fr) auto; gap: 8px 16px; align-items: center; font-size: 15px; }
+.bk-row b { display: block; font-weight: 600; } .bk-row div span { font-size: 14px; opacity: .72; }
+.bk-parts { display: grid; gap: 10px; padding: 14px 0 6px; } .bk-parts p { margin: 0; font-weight: 600; } .bk-parts label { display: flex; gap: 10px; align-items: center; } .bk-go { justify-self: start; margin-top: 6px; }
+@media (max-width: 640px) { .bk-row { grid-template-columns: 1fr auto; } .bk-row > span { grid-row: 2; grid-column: 1 / -1; } }

@@ -45,15 +45,8 @@ var loadError = false;
 var loadErrorMsg = "";
 var newSlotChoice = null;
 // --- Admin & deadline ---
-// The admin password is checked by the Worker (ADMIN_PASSWORD_HASH secret).
-// No hash ships with this file any more: it used to, so anyone could read it.
-function adminAuthHash() {
-  try {
-    return sessionStorage.getItem("adminAuthHash") || "";
-  } catch (e) {
-    return "";
-  }
-}
+// The Worker checks the password and keeps the sign-in in a cookie this page can't read.
+// "adminIn" only remembers to show the admin page after a reload.
 var headerClickCount = 0;
 var headerClickTimer = null;
 var adminAuthenticated = false;
@@ -64,11 +57,7 @@ var cleanupDelayDays = 2; // Auto-cleanup delay in days
 var adminActiveTab = "home"; // see ADMIN_NAV in overview.js
 try { adminActiveTab = sessionStorage.getItem("adminTab") || "home"; } catch (e) {}
 var adminSessionDraft = null; // working copy while editing sessions
-var adminFailedAttempts = 0;
 var adminSaveTimer = null;
-var adminLockedUntil = 0;
-var ADMIN_MAX_ATTEMPTS = 5;
-var ADMIN_LOCKOUT_MS = 60000; // 1 minute lockout
 var HEADER_CLICK_RESET_MS = 1500; // ms window for 5-click trigger
 var COUNTDOWN_THRESHOLD_MS = 24 * 60 * 60 * 1000; // show countdown within 24h
 var MS_PER_HOUR = 3600000;
@@ -127,7 +116,7 @@ var BOT_TEXT_FIELDS = [
 
 // Restore admin session from sessionStorage
 try {
-  if (sessionStorage.getItem("adminAuth") === "1") {
+  if (sessionStorage.getItem("adminIn") === "1") {
     adminAuthenticated = true;
   }
 } catch (e) {}
@@ -2492,24 +2481,6 @@ async function saveMove(slotId, speak) {
   render();
 }
 
-// --- SHA-256 (native Web Crypto) ---
-async function sha256(message) {
-  if (!window.crypto || !window.crypto.subtle) {
-    // crypto.subtle only available on HTTPS. Show clear error instead of silent fail.
-    throw new Error(
-      "Secure context required. Please access this page over HTTPS.",
-    );
-  }
-  var msgBuffer = new TextEncoder().encode(message);
-  var hashBuffer = await window.crypto.subtle.digest("SHA-256", msgBuffer);
-  var hashArray = Array.from(new Uint8Array(hashBuffer));
-  return hashArray
-    .map(function (b) {
-      return b.toString(16).padStart(2, "0");
-    })
-    .join("");
-}
-
 // --- Deadline helpers ---
 var deadlineLoadError = null;
 var sessionConfigError = null;
@@ -2625,7 +2596,7 @@ async function loadSessionConfig() {
 async function saveRegularConfig(cfg) {
   var res = await fetch(API + "?sheet=Settings", {
     method: "POST",
-    headers: { "Content-Type": "application/json", "X-Admin-Hash": adminAuthHash() },
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       data: {
         Settings: {
@@ -2646,7 +2617,7 @@ async function saveDayConfig(dc) {
   });
   var res = await fetch(API + "/Key/session_day_config?sheet=Settings", {
     method: "PATCH",
-    headers: { "Content-Type": "application/json", "X-Admin-Hash": adminAuthHash() },
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ data: { Value: val } }),
   });
   if (!res.ok) throw new Error("HTTP " + res.status);
@@ -2670,7 +2641,7 @@ async function saveSessionConfig(sessions) {
   var val = JSON.stringify(sessions);
   var res = await fetch(API + "/Key/session_config?sheet=Settings", {
     method: "PATCH",
-    headers: { "Content-Type": "application/json", "X-Admin-Hash": adminAuthHash() },
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ data: { Value: val } }),
   });
   if (!res.ok) {
@@ -2687,7 +2658,7 @@ async function saveSessionConfig(sessions) {
 async function saveModeConfig(mode) {
   var res = await fetch(API + "/Key/registration_mode?sheet=Settings", {
     method: "PATCH",
-    headers: { "Content-Type": "application/json", "X-Admin-Hash": adminAuthHash() },
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ data: { Value: mode } }),
   });
   if (!res.ok) {
@@ -2727,7 +2698,7 @@ async function syncSeatsSheet(sessions) {
   var regs = [];
   try {
     var rRes = await fetch(API + "?sheet=Registrations", {
-      headers: { "X-Admin-Hash": adminAuthHash() },
+      headers: { },
     });
     if (rRes.ok) {
       var rParsed = await rRes.json();
@@ -2806,8 +2777,7 @@ async function syncSeatsSheet(sessions) {
   var postRes = await fetch(API + "?sheet=Seats", {
     method: "POST",
     headers: {
-      "Content-Type": "application/json",
-      "X-Admin-Hash": adminAuthHash(),
+      "Content-Type": "application/json"
     },
     body: JSON.stringify({ data: { Seats: fullSeatsMap } }),
   });
@@ -2834,7 +2804,7 @@ async function syncSeatsSheet(sessions) {
 async function saveDeadline(isoString) {
   var res = await fetch(API + "/Key/deadline?sheet=Settings", {
     method: "PATCH",
-    headers: { "Content-Type": "application/json", "X-Admin-Hash": adminAuthHash() },
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ data: { Value: isoString } }),
   });
   if (!res.ok) throw new Error("HTTP " + res.status);
@@ -2843,7 +2813,7 @@ async function saveDeadline(isoString) {
 async function saveTestDate(isoString) {
   var res = await fetch(API + "/Key/test_date?sheet=Settings", {
     method: "PATCH",
-    headers: { "Content-Type": "application/json", "X-Admin-Hash": adminAuthHash() },
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ data: { Value: isoString } }),
   });
   if (!res.ok) throw new Error("HTTP " + res.status);
@@ -2852,7 +2822,7 @@ async function saveTestDate(isoString) {
 async function saveCleanupDelayDays(val) {
   var res = await fetch(API + "/Key/cleanup_delay_days?sheet=Settings", {
     method: "PATCH",
-    headers: { "Content-Type": "application/json", "X-Admin-Hash": adminAuthHash() },
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ data: { Value: String(val) } }),
   });
   if (!res.ok) throw new Error("HTTP " + res.status);
@@ -2861,7 +2831,7 @@ async function saveCleanupDelayDays(val) {
 async function clearDeadline() {
   var res = await fetch(API + "/Key/deadline?sheet=Settings", {
     method: "PATCH",
-    headers: { "Content-Type": "application/json", "X-Admin-Hash": adminAuthHash() },
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ data: { Value: "" } }),
   });
   if (!res.ok) {
@@ -2992,71 +2962,24 @@ async function adminLogin() {
   if (!input) return;
   var val = input.value;
   if (!val) return;
-  // Brute-force lockout check
-  if (Date.now() < adminLockedUntil) {
-    var secsLeft = Math.ceil((adminLockedUntil - Date.now()) / 1000);
-    var statusEl0 = document.getElementById("admin-status");
-    if (statusEl0) {
-      statusEl0.textContent =
-        "Too many attempts. Try again in " + secsLeft + "s.";
-      statusEl0.className = "admin-status err";
-    }
-    return;
-  }
-  var hash;
+  var say = function (text) {
+    var el = document.getElementById("admin-status");
+    if (el) { el.textContent = text; el.className = "admin-status err"; }
+  };
+  var res;
   try {
-    hash = await sha256(val);
+    res = await fetch(API + "/admin/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ password: val }) });
   } catch (e) {
-    var statusEl = document.getElementById("admin-status");
-    if (statusEl) {
-      statusEl.textContent = e.message;
-      statusEl.className = "admin-status err";
-    }
-    return;
+    return say("Could not reach the server. Check the connection and try again.");
   }
-  // Ask the Worker whether this password is right (it holds the only copy).
-  var verified = false;
-  try {
-    var check = await fetch(API + "/admin/bot-stats", { headers: { "X-Admin-Hash": hash } });
-    verified = check.ok;
-  } catch (e) {
-    var statusElNet = document.getElementById("admin-status");
-    if (statusElNet) {
-      statusElNet.textContent = "Could not reach the server. Check the connection and try again.";
-      statusElNet.className = "admin-status err";
-    }
-    return;
-  }
-  if (verified) {
+  if (res.ok) {
     adminAuthenticated = true;
-    adminFailedAttempts = 0;
-    adminLockedUntil = 0;
     adminStatus = "";
-    try {
-      sessionStorage.setItem("adminAuth", "1");
-      sessionStorage.setItem("adminAuthHash", hash);
-    } catch (e) {}
+    try { sessionStorage.setItem("adminIn", "1"); } catch (e) {}
     render();
     adminStart();
   } else {
-    adminFailedAttempts++;
-    if (adminFailedAttempts >= ADMIN_MAX_ATTEMPTS) {
-      adminLockedUntil = Date.now() + ADMIN_LOCKOUT_MS;
-      adminFailedAttempts = 0;
-      adminStatus = "Too many failed attempts. Locked for 60 seconds.";
-    } else {
-      adminStatus =
-        "Incorrect password. (" +
-        adminFailedAttempts +
-        "/" +
-        ADMIN_MAX_ATTEMPTS +
-        " attempts)";
-    }
-    var statusEl2 = document.getElementById("admin-status");
-    if (statusEl2) {
-      statusEl2.textContent = adminStatus;
-      statusEl2.className = "admin-status err";
-    }
+    say(res.status === 429 ? "Too many wrong passwords. Wait 15 minutes and try again." : res.status === 401 ? "This password is not right." : "The server answered " + res.status + ". Try again.");
     input.value = "";
   }
 }
@@ -3083,12 +3006,28 @@ function closeAdmin() {
   render();
 }
 
-function adminLogout() {
+// The sign-in lasts 8 hours. When it is over, the next request says so and the password is asked again.
+function adminForget() {
   adminAuthenticated = false;
-  try {
-    sessionStorage.removeItem("adminAuth");
-    sessionStorage.removeItem("adminAuthHash");
-  } catch (e) {}
+  try { sessionStorage.removeItem("adminIn"); } catch (e) {}
+}
+(function () {
+  var plain = window.fetch;
+  window.fetch = function () {
+    return plain.apply(this, arguments).then(function (r) {
+      if (r.status === 403 && adminAuthenticated && r.headers.get("X-Sign-In") === "admin") {
+        adminForget();
+        if (step === 99) render();
+        showToast("Your sign-in is over. Enter the password again", "info");
+      }
+      return r;
+    });
+  };
+})();
+
+function adminLogout() {
+  fetch(API + "/admin/logout", { method: "POST" }).catch(function () {});
+  adminForget();
   adminStatus = "";
   adminSessionDraft = null;
   step = homeStep();
@@ -3123,6 +3062,7 @@ function renderAdminPanelHTML() {
     return renderResultsTabHTML(tabs);
   }
 
+  if (adminActiveTab === "backups") return renderBackupsHTML();
   if (adminActiveTab === "candidates") {
     return renderCandidatesTabHTML(tabs);
   }
@@ -3842,7 +3782,7 @@ async function adminClearDates() {
     // Clear both from Cloudflare in 1 batched call
     await fetch(API + "?sheet=Settings", {
       method: "POST",
-      headers: { "Content-Type": "application/json", "X-Admin-Hash": adminAuthHash() },
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ data: { Settings: { deadline: "", test_date: "" } } })
     });
     
@@ -3965,7 +3905,7 @@ async function adminBotLoadTexts() {
     // Fetch each key — small N, parallel.
     await Promise.all(BOT_TEXT_FIELDS.map(async function (f) {
       try {
-        var r = await fetch(API + "/search?sheet=Settings&Key=" + encodeURIComponent(f.key), { headers: { "X-Admin-Hash": adminAuthHash() } });
+        var r = await fetch(API + "/search?sheet=Settings&Key=" + encodeURIComponent(f.key));
         if (r.ok) {
           var rows = await r.json();
           if (rows && rows.length) {
@@ -4027,7 +3967,7 @@ async function adminBotSaveText(key) {
   try {
     var res = await fetch(API + "/Key/" + encodeURIComponent(key) + "?sheet=Settings", {
       method: "PATCH",
-      headers: { "Content-Type": "application/json", "X-Admin-Hash": adminAuthHash() },
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ data: { Value: val } }),
     });
     if (!res.ok) throw new Error("HTTP " + res.status);
@@ -4058,7 +3998,7 @@ async function adminBotLoadPaymentReminder() {
   render();
   try {
     var res = await fetch(API + "/admin/payment-reminder", {
-      headers: { "X-Admin-Hash": adminAuthHash() },
+      headers: { },
     });
     if (!res.ok) throw new Error("HTTP " + res.status);
     var data = await res.json();
@@ -4172,7 +4112,7 @@ async function adminBotSavePaymentReminder() {
   try {
     var res = await fetch(API + "/admin/payment-reminder", {
       method: "POST",
-      headers: { "Content-Type": "application/json", "X-Admin-Hash": adminAuthHash() },
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ enabled: r.enabled, hoursBefore: hours, text: text }),
     });
     var data = await res.json();
@@ -4194,7 +4134,7 @@ async function adminBotSendPaymentReminderTest() {
   try {
     var res = await fetch(API + "/admin/payment-reminder/test", {
       method: "POST",
-      headers: { "Content-Type": "application/json", "X-Admin-Hash": adminAuthHash() },
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({}),
     });
     var data = await res.json();
@@ -4211,7 +4151,7 @@ async function adminBotSendPaymentReminderNow() {
   try {
     var res = await fetch(API + "/admin/payment-reminder/send", {
       method: "POST",
-      headers: { "Content-Type": "application/json", "X-Admin-Hash": adminAuthHash() },
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({}),
     });
     var data = await res.json();
@@ -4237,7 +4177,7 @@ async function adminBotSendPaymentReminderNow() {
 // ---- BROADCAST ----
 async function adminBotLoadHistory() {
   try {
-    var res = await fetch(API + "/admin/broadcasts", { headers: { "X-Admin-Hash": adminAuthHash() } });
+    var res = await fetch(API + "/admin/broadcasts");
     if (res.ok) adminBotBroadcastHistory = await res.json();
   } catch (e) {
     adminBotBroadcastHistory = [];
@@ -4363,7 +4303,7 @@ function adminTogglePreviewRecipient(el) {
 async function adminLoadPreviewRecipients() {
   try {
     var res = await fetch(API + "/admin/broadcast-preview-recipients", {
-      headers: { "X-Admin-Hash": adminAuthHash() },
+      headers: { },
     });
     if (res.ok) {
       var data = await res.json();
@@ -4386,7 +4326,7 @@ async function adminSavePreviewRecipients() {
   try {
     var res = await fetch(API + "/admin/broadcast-preview-recipients", {
       method: "POST",
-      headers: { "Content-Type": "application/json", "X-Admin-Hash": adminAuthHash() },
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ recipients: adminPreviewRecipients || [] }),
     });
     var data = await res.json();
@@ -4411,7 +4351,7 @@ async function adminBotBroadcastPreview() {
   try {
     var res = await fetch(API + "/admin/broadcast/preview", {
       method: "POST",
-      headers: { "Content-Type": "application/json", "X-Admin-Hash": adminAuthHash() },
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ text: txt }),
     });
     var data = await res.json();
@@ -4428,7 +4368,7 @@ async function adminBotBroadcastSend() {
   // Confirm-with-count step.
   var count = 0;
   try {
-    var pr = await fetch(API + "/admin/broadcast-preview-count?audience=" + encodeURIComponent(JSON.stringify(adminBotBroadcastAudience)), { headers: { "X-Admin-Hash": adminAuthHash() } });
+    var pr = await fetch(API + "/admin/broadcast-preview-count?audience=" + encodeURIComponent(JSON.stringify(adminBotBroadcastAudience)));
     if (pr.ok) { var pd = await pr.json(); count = pd.count || 0; }
   } catch (e) {}
   if (!confirm("Send this message to " + count + " Telegram chats?")) return;
@@ -4437,7 +4377,7 @@ async function adminBotBroadcastSend() {
   try {
     var res = await fetch(API + "/admin/broadcast", {
       method: "POST",
-      headers: { "Content-Type": "application/json", "X-Admin-Hash": adminAuthHash() },
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ text: txt, audience: adminBotBroadcastAudience }),
     });
     var data = await res.json();
@@ -4457,7 +4397,7 @@ async function adminBotRetryFailed() {
   try {
     var res = await fetch(API + "/admin/broadcast/" + adminBotActiveBroadcastId + "/retry-failed", {
       method: "POST",
-      headers: { "X-Admin-Hash": adminAuthHash() },
+      headers: { },
     });
     if (!res.ok) throw new Error("HTTP " + res.status);
     adminBotStartPolling();
@@ -4471,7 +4411,7 @@ function adminBotStartPolling() {
   adminBotBroadcastPolling = true;
   (function tick() {
     if (!adminBotBroadcastPolling || !adminBotActiveBroadcastId) return;
-    fetch(API + "/admin/broadcast/" + adminBotActiveBroadcastId, { headers: { "X-Admin-Hash": adminAuthHash() } })
+    fetch(API + "/admin/broadcast/" + adminBotActiveBroadcastId)
       .then(function (r) { return r.json(); })
       .then(function (rec) {
         adminBotActiveBroadcast = rec;
@@ -4495,7 +4435,7 @@ function adminBotStopPolling() {
 // ---- SCHEDULES ----
 async function adminBotLoadSchedules() {
   try {
-    var res = await fetch(API + "/search?sheet=Settings&Key=bot_schedules", { headers: { "X-Admin-Hash": adminAuthHash() } });
+    var res = await fetch(API + "/search?sheet=Settings&Key=bot_schedules");
     if (res.ok) {
       var rows = await res.json();
       if (rows && rows.length) {
@@ -4576,7 +4516,7 @@ async function adminBotSaveSchedules() {
   try {
     var res = await fetch(API + "/Key/bot_schedules?sheet=Settings", {
       method: "PATCH",
-      headers: { "Content-Type": "application/json", "X-Admin-Hash": adminAuthHash() },
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ data: { Value: JSON.stringify(adminBotSchedules) } }),
     });
     if (!res.ok) throw new Error("HTTP " + res.status);
@@ -4593,7 +4533,7 @@ async function adminBotLoadStats() {
   adminBotStatsError = "";
   render();
   try {
-    var res = await fetch(API + "/admin/bot-stats", { headers: { "X-Admin-Hash": adminAuthHash() } });
+    var res = await fetch(API + "/admin/bot-stats");
     if (!res.ok) throw new Error("HTTP " + res.status);
     adminBotStats = await res.json();
   } catch (e) {
@@ -4705,7 +4645,7 @@ async function adminLoadCandidates() {
   adminCandidatesError = "";
   render();
   try {
-    var res = await fetch("/api/admin/candidates", { headers: { "X-Admin-Hash": adminAuthHash() } });
+    var res = await fetch("/api/admin/candidates");
     var data = await res.json().catch(function () { return null; });
     if (res.ok && data && data.ok) adminCandidates = data;
     else adminCandidatesError = "Could not load candidates (" + res.status + ").";

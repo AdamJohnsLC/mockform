@@ -5,7 +5,7 @@ var ADMIN_NAV = [
   ["", [["home", "Today"]]],
   ["People", [["students", "Registrations"], ["results", "Results"], ["candidates", "Test history"]]],
   ["Test day", [["deadline", "Dates"], ["sessions", "Sessions"], ["mode", "Registration type"]]],
-  ["Telegram", [["bot", "Bot"]]],
+  ["Site", [["bot", "Telegram bot"], ["backups", "Backups"]]],
 ];
 
 function renderAdminChrome(panelHtml) {
@@ -36,6 +36,7 @@ var ADMIN_ACTIONS = [
   ["Write to everyone in Telegram", "adminBotSubtab='broadcast';adminFindGo('bot')"],
   ["Payment reminder", "adminBotSubtab='reminders';adminFindGo('bot')"],
   ["Is the bot connected?", "adminBotSubtab='health';adminFindGo('bot')"],
+  ["Make a backup now", "adminFindGo('backups');backupsMake()"],
   ["Results page", "location.href='/results'"],
 ];
 function adminFindStart() {
@@ -107,7 +108,7 @@ document.addEventListener("keydown", function (e) {
 // ---------- the first page ----------
 var homeResults = null;
 async function adminHomeTick() {
-  if (step !== 99 || !adminAuthenticated || document.hidden || !adminAuthHash()) return;
+  if (step !== 99 || !adminAuthenticated || document.hidden) return;
   if (adminActiveTab !== "home" && adminActiveTab !== "students") return;
   var jobs = [];
   if (!roster.open && !roster.busy) jobs.push(adminLoadStudents(true, true));

@@ -43,7 +43,7 @@
 
   async function ask(path, body) {
     var o = { cache: "no-store", headers: { "Content-Type": "application/json" } };
-    if (body) { o.method = "POST"; o.body = JSON.stringify(body); } else o.headers["X-Admin-Hash"] = keep.get("adminAuthHash");
+    if (body) { o.method = "POST"; o.body = JSON.stringify(body); }
     try {
       var r = await fetch(path, o), d = await r.json();
       d.status = r.status;
@@ -271,7 +271,7 @@
     async function load() {
       var d = await ask("/api/admin/results");
       if (me !== view) return;
-      if (d.status === 403) { keep.set("adminAuthHash", ""); return find("To see everybody's results, sign in on the admin page again."); }
+      if (d.status === 403) { keep.set("adminIn", ""); return find("To see everybody's results, sign in on the admin page again."); }
       if (d.ok && JSON.stringify(d.results) !== sig) {
         var live = !!all;
         sig = JSON.stringify(d.results); all = d.results;
@@ -301,7 +301,7 @@
       keep.set("results_who", JSON.stringify(who));
       history.replaceState(null, "", location.pathname); // not left in the address bar
     } else try { who = JSON.parse(keep.get("results_who")); } catch (e) {}
-    if (!t && keep.get("adminAuthHash")) return board();
+    if (!t && keep.get("adminIn")) return board();
     if (!who) return find();
     var d = await ask("/api/results/view", who);
     for (n = 0; who.attempt && !d.ok && n < 12; n++) { // it may still be on its way from the computer
