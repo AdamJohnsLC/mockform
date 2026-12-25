@@ -4,9 +4,9 @@
 const KEEP_S = 35 * 86400;
 export const PARTS = {
   registrations: ["Registrations", "CandidateLedger", "TelegramUsers", "TelegramDirectory"],
-  results: ["Results", "LiveResults", "TestHistory", "TestAssignments"],
+  results: ["Results", "LiveResults", "TestHistory", "TestAssignments", "SiteMarks"],
   settings: ["Settings", "Seats"],
-  accounts: [], // people signed in through the bot and their marks, in the Accounts store
+  accounts: [], // people signed in through the bot, the teachers among them and the marks of every question, in the Accounts store
 };
 const NAME = /^backup:(\d{4}-\d{2}-\d{2}|before-\d{13}|now-\d{13})$/;
 const through = async (bytes, s) => new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(s)).arrayBuffer());

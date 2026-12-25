@@ -554,10 +554,18 @@ var personAsked = !window.Account ? Promise.resolve() : Account.info.then(functi
   knowsPerson = i.ok === true;
   if (i.user) return Account.ask("me").then(function (r) { if (r.ok) person = r; else knowsPerson = false; });
 }).catch(function () {});
-// Newcomers connect their Telegram first. Staff at the desk, and seats taken before accounts
-// existed, go on without it; so does everybody when the sign-in cannot be reached.
+// A seat needs an account, and the way to an account is Telegram; the server asks for it too.
+// Only staff at the desk book without one. Seats of this test taken earlier stay open.
 function needsTelegram() {
-  return knowsPerson && !person && !adminAuthenticated && !getRegistration() && !isRegistrationClosed();
+  var reg = getRegistration();
+  return !person && !adminAuthenticated && (!reg || isStaleRegistration(reg)) && !isRegistrationClosed();
+}
+// The server did not know this browser: signed out on another device, or too long ago.
+function askSignIn() {
+  person = null;
+  render();
+  showToast("Please sign in with Telegram first. Then your seat is confirmed at once.", "info");
+  if (window.Account) Account.signIn("/register");
 }
 function phoneDashes(p) { return String(p || "").replace(/\D/g, "").slice(-9).replace(/^(\d\d)(\d{3})(\d\d)(\d\d)$/, "$1-$2-$3-$4"); }
 // The test time was changed, but a new speaking time was not chosen yet.
@@ -746,6 +754,7 @@ async function addRegistration(payload) {
     try {
       errObj = await res.json();
     } catch (e) {}
+    if (errObj.error === "SIGN_IN") throw new Error("SIGN_IN");
     if (errObj.error === "DUPLICATE_PHONE") throw new Error("DUPLICATE_PHONE");
     if (errObj.error === "SESSION_FULL") throw new Error("SESSION_FULL");
     if (errObj.error === "SPEAKING_SLOT_FULL") throw new Error("SPEAKING_SLOT_FULL");
@@ -1421,7 +1430,7 @@ function claimWithAccount(reg) {
 }
 // Signed in: the seat is confirmed before the ticket is shown, no second trip to the bot.
 async function confirmSignedIn(reg) {
-  if (!person) return;
+  if (!person || reg.confirmed) return;
   var r = await claimWithAccount(reg);
   if (r && r.ok) { reg.confirmed = true; saveRegistration(reg); }
 }
@@ -2206,6 +2215,7 @@ async function submitForm() {
         linkToken: (rResp && rResp.linkToken) || "",
         heldUntil: Date.now() + (Number(rResp && rResp.holdMinutes) || 45) * MS_PER_MINUTE,
       };
+      if (rResp && rResp.confirmed) rReg.confirmed = true;
       saveRegistration(rReg);
       await confirmSignedIn(rReg);
       renewalAttempted = false;
@@ -2216,7 +2226,8 @@ async function submitForm() {
       submitting = false;
       var rb = document.querySelector(".btn-primary");
       if (rb) { rb.disabled = false; rb.innerHTML = "Reserve my seat"; }
-      if (err.message === "DUPLICATE_PHONE") {
+      if (err.message === "SIGN_IN") askSignIn();
+      else if (err.message === "DUPLICATE_PHONE") {
         if (await tryAutoRenewal()) return;
         errors.phone = "";
         render();
@@ -2293,6 +2304,7 @@ async function submitForm() {
       linkToken: (respData && respData.linkToken) || "",
         heldUntil: Date.now() + (Number(respData && respData.holdMinutes) || 45) * MS_PER_MINUTE,
     };
+    if (respData && respData.confirmed) regData.confirmed = true;
     if (examTypeStr) regData.examType = examTypeStr.toLowerCase();
     if (isMS) {
       regData.speakTime = form.speak;
@@ -2314,7 +2326,8 @@ async function submitForm() {
       freshBtn.innerHTML = "Reserve my seat";
     }
 
-    if (err.message === "DUPLICATE_PHONE") {
+    if (err.message === "SIGN_IN") askSignIn();
+    else if (err.message === "DUPLICATE_PHONE") {
       if (await tryAutoRenewal()) return;
       errors.phone = "";
       render();
@@ -2609,20 +2622,6 @@ async function saveRegularConfig(cfg) {
   if (!res.ok) throw new Error("saveRegularConfig: HTTP " + res.status);
 }
 
-async function saveDayConfig(dc) {
-  var val = JSON.stringify({
-    dayStart: dc.dayStart,
-    dayClose: dc.dayClose,
-    dayCloseOverride: !!dc.dayCloseOverride,
-  });
-  var res = await fetch(API + "/Key/session_day_config?sheet=Settings", {
-    method: "PATCH",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ data: { Value: val } }),
-  });
-  if (!res.ok) throw new Error("HTTP " + res.status);
-}
-
 function getMaxSeats(slotId) {
   if (seats["__max__" + slotId] !== undefined) return seats["__max__" + slotId];
   // Speaking pool defaults to teachers count of the first session (assumed consistent).
@@ -2637,22 +2636,10 @@ function getMaxSeats(slotId) {
   return MAX;
 }
 
-async function saveSessionConfig(sessions) {
-  var val = JSON.stringify(sessions);
-  var res = await fetch(API + "/Key/session_config?sheet=Settings", {
-    method: "PATCH",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ data: { Value: val } }),
-  });
-  if (!res.ok) {
-    var body = "";
-    try {
-      body = await res.text();
-    } catch (e2) {}
-    throw new Error(
-      "HTTP " + res.status + (body ? ": " + body.slice(0, 120) : ""),
-    );
-  }
+async function saveTimetable(Settings) {
+  var res = await fetch(API + "?sheet=Settings", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ data: { Settings: Settings } }) });
+  if (!res.ok) throw new Error(res.status === 403 ? "please log in again" : "HTTP " + res.status);
+  return res.json();
 }
 
 async function saveModeConfig(mode) {
@@ -3063,6 +3050,7 @@ function renderAdminPanelHTML() {
   }
 
   if (adminActiveTab === "backups") return renderBackupsHTML();
+  if (adminActiveTab === "accounts") return renderAccountsHTML();
   if (adminActiveTab === "candidates") {
     return renderCandidatesTabHTML(tabs);
   }
@@ -3202,13 +3190,15 @@ function renderAdminPanelHTML() {
   return (
     '<div class="admin-panel">' +
     '<div class="admin-title">Sessions</div>' +
-    '<p class="ro-note">Speaking times are worked out from these settings. Nothing changes for candidates until you press Save.</p>' +
+    '<p class="ro-note">Speaking times are worked out from these settings. Nothing changes for candidates until you press Save. Whoever then has a time that is gone is moved to the nearest free one and told in Telegram.</p>' +
+    (seatPlan.ask ? "" : seatPlanHTML()) +
     dayRow +
     rows +
     '<button class="add-session-btn" onclick="adminAddSession()">+ Add session</button>' +
     feasibilityHtml +
+    (seatPlan.ask ? seatPlanHTML() : "") +
     '<div id="admin-sessions-status" class="admin-status"></div>' +
-    '<div class="actions"><button class="btn-primary" onclick="adminSaveSessions()">Save sessions</button>' +
+    '<div class="actions"' + (seatPlan.ask ? " hidden" : "") + '><button class="btn-primary" onclick="adminSaveSessions()">Save sessions</button>' +
     '<button class="btn-secondary" onclick="adminSessionDraft=null;adminDayDraft=null;render()">Discard changes</button></div>' +
     "</div>"
   );
@@ -3362,6 +3352,8 @@ function adminSwitchTab(tab) {
       dayCloseOverride: !!dayConfig.dayCloseOverride,
     };
   }
+  if (tab === "accounts") adminLoadAccounts();
+  if (tab === "sessions") { seatPlan.ask = seatPlan.done = null; seatLook(); }
   if (tab === "students") adminLoadStudents();
   if (tab === "results") adminLoadResults();
   if (tab === "candidates") adminLoadCandidates();
@@ -3594,7 +3586,8 @@ function adminDeleteSession(index) {
   render();
 }
 
-async function adminSaveSessions() {
+// sure: the admin has seen who will be moved.
+async function adminSaveSessions(sure) {
   var draft = adminSessionDraft;
   if (!draft || !draft.length) return;
 
@@ -3653,16 +3646,27 @@ async function adminSaveSessions() {
         speakingEnabled: speakingEnabled,
       };
     });
-    await saveSessionConfig(configToSave);
-    if (adminDayDraft) {
-      try {
-        await saveDayConfig(adminDayDraft);
-        dayConfig.dayStart = adminDayDraft.dayStart;
-        dayConfig.dayClose = adminDayDraft.dayClose;
-        dayConfig.dayCloseOverride = !!adminDayDraft.dayCloseOverride;
-      } catch (e) {
-        console.warn("Day config save failed (non-fatal):", e);
+    // Both in one write: the server moves seats by the new timetable, never by half of it.
+    var timetable = { session_config: JSON.stringify(configToSave) }, dd = adminDayDraft;
+    if (dd) timetable.session_day_config = JSON.stringify({ dayStart: dd.dayStart, dayClose: dd.dayClose, dayCloseOverride: !!dd.dayCloseOverride });
+    if (sure !== true) {
+      var plan = await adminApi("seatcheck", { Settings: timetable });
+      if (plan.moves.length || plan.stuck.length) {
+        seatPlan.ask = plan;
+        render();
+        var planEl = document.getElementById("seat-plan");
+        if (planEl) { planEl.scrollIntoView({ block: "center" }); planEl.focus({ preventScroll: true }); }
+        return;
       }
+    }
+    seatPlan.busy = true;
+    if (sure === true) render();
+    var savedAs = await saveTimetable(timetable);
+    seatPlan.busy = false;
+    if (dd) {
+      dayConfig.dayStart = dd.dayStart;
+      dayConfig.dayClose = dd.dayClose;
+      dayConfig.dayCloseOverride = !!dd.dayCloseOverride;
     }
 
     // Apply to live state before syncing Seats so buildSpeakingGrid uses fresh data.
@@ -3696,6 +3700,7 @@ async function adminSaveSessions() {
       statusEl.className = "admin-status ok";
     }
     showToast("Sessions saved successfully", "success");
+    seatDone(savedAs && savedAs.seats);
     // Re-render sessions tab in-place to reflect updated session list (preserving status msg)
     var rowsContainer = document.querySelector(".admin-panel");
     if (rowsContainer) {
@@ -3708,6 +3713,8 @@ async function adminSaveSessions() {
       }, 1500);
     }
   } catch (e) {
+    seatPlan.busy = false;
+    if (seatPlan.ask) { showToast("Save failed: " + (e.message || "check your connection."), "error"); render(); }
     if (statusEl) {
       statusEl.textContent =
         "Save failed: " + (e.message || "check your connection.");

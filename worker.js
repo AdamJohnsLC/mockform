@@ -13,7 +13,7 @@ const APP_SCRIPT_URL="https://script.google.com/macros/s/AKfycbxRzENke9rtXj2GPdZ
 const GAS_ROUTE_CLEAR = "/" + "clear";
 
 const ALLOWED_PATH =
-  /^(\/?|\/search|\/change-speaking-slot|\/telegram-status|\/results\/submit|\/results\/view|\/results\/report|\/tests\/key|\/tests\/assign|\/tests\/candidates|\/tg\/[a-z]+|\/account\/[a-z]+|\/Slot\/[^/?]+|\/Phone\/[^/?]+|\/Key\/[^/?]+|\/admin\/.+)(\?.*)?$/;
+  /^(\/?|\/search|\/change-speaking-slot|\/telegram-status|\/results\/submit|\/results\/view|\/results\/report|\/tests\/key|\/tests\/assign|\/tests\/candidates|\/tg\/[a-z]+|\/account\/[a-z]+|\/teacher\/[a-z]+|\/Slot\/[^/?]+|\/Phone\/[^/?]+|\/Key\/[^/?]+|\/admin\/.+)(\?.*)?$/;
 
 // The admin password hash lives in a Worker secret (ADMIN_PASSWORD_HASH), never
 // in source: the old hard-coded hash was readable from the live site, and the
@@ -198,6 +198,7 @@ async function syncRegistrationsMirror(env, rows, version) {
 const STRONG_KEYS = {
   Registrations: ["CandidateNumber"], Results: ["CandidateNumber", "TestID"],
   TestHistory: null, TestAssignments: null, LiveResults: null, TelegramUsers: null, CandidateLedger: null,
+  SiteMarks: null, MoveNotices: null,
 };
 const GATE_MS = 15 * 60 * 1000, GATE_ONE = 8, GATE_ALL = 400;
 const PART = 400000; // characters; one stored value may hold 2 MB
@@ -278,6 +279,7 @@ export class Roster {
       try {
         const { op, key, value, seen, wrote = [], miss, guard } = await request.json();
         if (op === "gate") return new Response(JSON.stringify({ value: await this.gate(key, !!miss) }));
+        if (op === "due") return new Response(JSON.stringify({ value: this.due(key, Number(value) || 0) }));
         if (op === "adminTry" || op === "adminOk") return new Response(JSON.stringify({ value: await this.adminGate(key, op === "adminOk") }));
         if (!(key in STRONG_KEYS)) return new Response("{}", { status: 400 });
         let now = await this.read(key);
@@ -289,7 +291,7 @@ export class Roster {
           if (next !== now) {
             await this.write(key, next, true);
             now = next;
-            if (!(await this.state.storage.getAlarm())) await this.state.storage.setAlarm(Date.now() + 5000);
+            if (!(await this.state.storage.getAlarm())) await this.state.storage.setAlarm(Date.now() + 30000);
           }
         }
         return new Response(JSON.stringify({ value: now }));
@@ -298,6 +300,13 @@ export class Roster {
         return new Response(JSON.stringify({ error: String(e) }), { status: 500 });
       }
     });
+  }
+  // Has it been this long since the last time? Kept in memory only, so asking costs no write.
+  due(key, ms) {
+    const t = (this.times = this.times || {}), now = Date.now();
+    if (t[key] && now - t[key] < ms) return false;
+    t[key] = now;
+    return true;
   }
   // Wrong guesses on the results page, per candidate number and in all. true = wait.
   async gate(key, miss) {
@@ -320,7 +329,7 @@ export class Roster {
     await this.state.storage.put("gate:admin", all);
     return false;
   }
-  // The KV copy, a few seconds later (KV takes one write a second per key).
+  // The KV copy, half a minute later: KV takes one write a second per key, and marking saves often.
   async alarm() {
     for (const k of (await this.state.storage.list({ prefix: "dirty:" })).keys()) {
       const key = k.slice(6), raw = await this.read(key);
@@ -604,7 +613,7 @@ async function handleApi(request, env, url, ctx) {
 
   // POST /results/view — one candidate's own results, for the page at /results.
   if (subPath === "/results/view" && request.method === "POST") {
-    return handleResultView(env, parsedBody);
+    return handleResultView(env, parsedBody, ctx);
   }
 
   // POST /results/report: the answers and the writing, for the teacher's file in Drive.
@@ -638,6 +647,7 @@ async function handleApi(request, env, url, ctx) {
   }
 
   // /account/* — people signed in through the bot (see ACCOUNTS).
+  if (subPath.startsWith("/teacher/")) return handleTeacherApi(request, env, url, subPath, parsedBody, ctx);
   if (subPath.startsWith("/account/")) return handleAccountApi(request, env, url, subPath, parsedBody, ctx);
 
   // GET /telegram-status?Phone=...&cn=... — is this registration confirmed in
@@ -1002,6 +1012,12 @@ function scoreNum(v) {
   return Number.isFinite(n) && n > 0 && n <= 9 ? n : null;
 }
 
+// The overall band: the mean of the four parts to the nearest half, a quarter and three quarters up.
+function overallOf(e) {
+  const four = ["listening", "reading", "writing", "speaking"].map((k) => scoreNum(e[k]));
+  return four.includes(null) ? "-" : formatCommaScore((Math.round(four.reduce((a, b) => a + b, 0) / 4 * 2) / 2).toFixed(1));
+}
+
 function historyStats(rows) {
   const stats = { tests: rows.length };
   for (const f of SCORE_FIELDS) {
@@ -1079,6 +1095,9 @@ const LIVE_FRESH_MS = 15 * 60 * 1000;
 const liveTime = (e) => Math.max(0, ...Object.values((e && e.stages) || {}).map((t) => Date.parse(t) || 0));
 
 async function withLiveResults(db, rows) {
+  return withSiteMarks(db, await withLiveScores(db, rows));
+}
+async function withLiveScores(db, rows) {
   const live = Object.values((await db.get("LiveResults", "json")) || {}).filter((e) => Date.now() - liveTime(e) < LIVE_FRESH_MS);
   if (!live.length) return rows;
   const out = rows.slice();
@@ -1104,6 +1123,7 @@ async function resultEntries(db) {
     const e = { cn, testId, test: titles[testId] || testId || "Earlier test", name: String(r.Name || ""), at: Math.max(rowTime(r), liveTime({ stages })), attempt: String(r.AttemptID || ""), stages: stages || null };
     for (const f of SCORE_FIELDS) e[f.toLowerCase()] = band(r[f]);
     e.listeningRaw = raw(r.ListeningRaw, e.listening); e.readingRaw = raw(r.ReadingRaw, e.reading);
+    if (e.overall === "-") e.overall = overallOf(e);
     e.state = stages && !stages.done && Date.now() - e.at < TAKING_MS ? "taking" : "in";
     out[cn + "|" + testId] = e;
   };
@@ -1147,7 +1167,7 @@ async function withMarks(env, entries) {
 // Two ways in, both of them proof: the candidate number with the phone number it was
 // registered with (what the bot asks for too), or the secret id of one finished test,
 // which only the computer it was taken on knows and which opens that test alone.
-async function handleResultView(env, body) {
+async function handleResultView(env, body, ctx) {
   const db = env.MOCK_DB, b = body || {}, dir = await candidateDirectory(db);
   const attempt = String(b.attempt || "").trim();
   const nameOf = (e) => (dir[e.cn] && dir[e.cn].name) || e.name || "";
@@ -1155,6 +1175,7 @@ async function handleResultView(env, body) {
     if (!/^[\w-]{16,64}$/.test(attempt)) return jsonResp({ ok: false, error: "NOT_FOUND" }, 404);
     const e = (await resultEntries(db)).find((x) => x.attempt === attempt);
     if (!e) return jsonResp({ ok: false, error: "NOT_FOUND" }, 404);
+    await lookForMarks(env, ctx, [forPage(e)]);
     return jsonResp({ ok: true, name: nameOf(e), cn: e.cn, results: await withMarks(env, [e]) }, 200);
   }
   const cn = String(b.cn || "").trim(), phone = normPhone9(b.phone);
@@ -1165,6 +1186,7 @@ async function handleResultView(env, body) {
   // Earlier numbers of the same person; somebody else on a shared phone keeps their own.
   const same = (x) => dir[x] && dir[x].phone === phone && dir[x].name.trim().toLowerCase() === dir[cn].name.trim().toLowerCase();
   const list = (await resultEntries(db)).filter((e) => e.cn === cn || same(e.cn));
+  await lookForMarks(env, ctx, list.map(forPage));
   return jsonResp({ ok: true, name: dir[cn].name, cn, results: await withMarks(env, list.slice(0, 40)) }, 200);
 }
 
@@ -1271,6 +1293,13 @@ async function handleResultSubmit(env, body, ctx) {
   if (!Array.isArray(resultsList)) resultsList = [];
   const idx = resultsList.findIndex((r) =>
     String(r.CandidateNumber || "").trim() === cn && String(r.TestID || "") === testId);
+  // Speaking came first: its mark waited for this test.
+  const siteMarks = (await db.get("SiteMarks", "json")) || {}, early = siteMarks[cn + "|"];
+  if (early) {
+    if (!siteMarks[liveKey]) { siteMarks[liveKey] = early; record.Speaking = early.Speaking; }
+    delete siteMarks[cn + "|"];
+    await db.put("SiteMarks", JSON.stringify(siteMarks));
+  }
   if (idx >= 0) resultsList[idx] = Object.assign({}, resultsList[idx], record);
   else resultsList.push(record);
   await db.put("Results", JSON.stringify(resultsList));
@@ -1454,6 +1483,16 @@ async function handleKV(request, env, subPath, qsParams, parsedBody, ctx) {
       if (!isAdminRequest(request, env) && registrationClosed(await readSettings(db))) {
         return jsonResp({ error: "REGISTRATION_CLOSED", message: "Registration for this test is closed." }, 403);
       }
+      // A registration belongs to an account, and the only way to an account is Telegram.
+      // Only the staff, signed in as admin, can hold a seat for somebody without one.
+      let owner = 0;
+      if (!isAdminRequest(request, env)) {
+        let user = null;
+        try { user = await sessionUser(request, env); }
+        catch (e) { console.error("Sign-in not checked", String(e)); return jsonResp({ error: "SIGN_IN_DOWN", message: "The sign-in does not answer just now. Please try again in a minute." }, 503); }
+        if (!user) return jsonResp({ error: "SIGN_IN", message: "Sign in with Telegram to register." }, 401);
+        owner = user.id;
+      }
       correctRegistration(payload);
       // A phone may hold several candidates (siblings, one shared handset).
       // The identity of a registration is phone + name: the SAME person
@@ -1464,12 +1503,21 @@ async function handleKV(request, env, subPath, qsParams, parsedBody, ctx) {
       const cleanPhone = phone ? String(phone).replace(/\D/g, "").slice(-9) : "";
       const cleanName = String(payload.Name || payload.name || "").trim().toLowerCase();
       let existingRow = null;
+      const users = (await db.get("TelegramUsers", "json")) || {};
       if (cleanPhone && cleanName) {
         existingRow = rows.find((r) => {
           const rp = String(r.Phone || r.phone || "").replace(/\D/g, "").slice(-9);
           const rn = String(r.Name || r.name || "").trim().toLowerCase();
           return rp === cleanPhone && rn === cleanName;
         }) || null;
+      }
+
+      if (owner) {
+        const mine = regsOfChat(rows, owner, await tgRecord(db, owner), users);
+        if (existingRow && !mine.includes(existingRow) && regChats(users, existingRow).length)
+          return jsonResp({ error: "TAKEN_BY_OTHER_CHAT", message: "This person is already registered from another Telegram account. Change the seat there, or ask the staff." }, 409);
+        if (!existingRow && mine.length >= MAX_REGS_PER_CHAT)
+          return jsonResp({ error: "TOO_MANY", message: "You have registered " + MAX_REGS_PER_CHAT + " people already. Please ask the staff to add more." }, 409);
       }
 
       // --- Authoritative scheduling validation (Main + Speaking) ---
@@ -1489,15 +1537,20 @@ async function handleKV(request, env, subPath, qsParams, parsedBody, ctx) {
       }
 
       const updated = !!existingRow;
-      const saved = await saveRegistration(db, rows, usedNumbers, payload, existingRow, 0);
+      const saved = await saveRegistration(db, rows, usedNumbers, payload, existingRow, owner);
       if (saved.lost) return jsonResp({ error: saved.lost }, 409);
       const candidateNumber = saved.cn;
+      if (owner) {
+        // Telegram vouches for this person already: the seat is theirs at once.
+        if (!updated) await grantResults(db, owner, saved.cn);
+        ctx.waitUntil(tellRegistered(env, owner, saved.row, updated).catch((e) => console.error("Registration not told", String(e))));
+        return jsonResp({ created: updated ? 0 : 1, updated: updated ? 1 : 0, candidateNumber, linkToken: saved.row.LinkToken || "", confirmed: true, requiresTelegram: false }, updated ? 200 : 201);
+      }
 
       // Chats already linked to this row, or proven to own this phone, can
       // confirm with one tap instead of opening the link.
       if (token) {
         try {
-          const users = (await db.get("TelegramUsers", "json")) || {};
           const chats = Array.isArray(saved.row.TgChats) ? saved.row.TgChats.slice() : [];
           for (const c of tgChatsForPhone(users, cleanPhone).slice(0, 3)) {
             if (chats.indexOf(c) === -1 && (await tgRecord(db, c)).p === cleanPhone) chats.push(c);
@@ -1725,16 +1778,7 @@ async function handleKV(request, env, subPath, qsParams, parsedBody, ctx) {
       // Pull latest teacher edits directly from Google Sheets "Results" tab if configured
       if (targetUrl && !targetUrl.includes("PASTE_YOUR_WEB")) {
         try {
-          const gas = await readResultsSheet(env, db, ctx, subPath);
-          if (gas.ok) {
-            const freshData = gas.body;
-            if (Array.isArray(freshData) && freshData.length > 0) {
-              resultsList = await withLiveResults(db, freshData);
-              await db.put("Results", JSON.stringify(resultsList));
-              // Teacher-typed Writing/Speaking/Overall reach the history too.
-              await recordHistory(db, freshData);
-            }
-          }
+          resultsList = (await pullSheet(env, db, ctx, subPath)) || resultsList;
         } catch (gasErr) {
           console.warn("GAS fetch for Results sheet fallback:", gasErr);
         }
@@ -1898,7 +1942,7 @@ async function handleKV(request, env, subPath, qsParams, parsedBody, ctx) {
   }
 
   // Test date before this write, to spot "new date set after the old test".
-  const prevAnchor = sheet === "Settings" ? testAnchor(dataObj) : "";
+  const prevAnchor = sheet === "Settings" ? testAnchor(dataObj) : "", was = sheet === "Settings" ? Object.assign({}, dataObj) : null;
 
   // WRITE OPERATIONS (POST, PATCH, DELETE)
   if (sheet === "Seats") {
@@ -1974,7 +2018,13 @@ async function handleKV(request, env, subPath, qsParams, parsedBody, ctx) {
 
   // WRITE STATE BACK TO EDGE
   await db.put(sheet, JSON.stringify(dataObj));
-  return new Response(JSON.stringify({ updated: 1, deleted: 1, clearedOldTest }), {
+  // Other times: whoever holds one that is gone now gets the nearest free one and is told.
+  let seats = null;
+  if (was && TIMETABLE_KEYS.some((k) => String(was[k] || "") !== String(dataObj[k] || ""))) {
+    try { seats = await applySeatMoves(env, was, dataObj); }
+    catch (e) { console.error("Seats not moved", String(e)); seats = { failed: true }; }
+  }
+  return new Response(JSON.stringify(Object.assign({ updated: 1, deleted: 1, clearedOldTest }, seats ? { seats } : {})), {
     status: 200,
     headers: corsHeaders,
   });
@@ -2445,7 +2495,7 @@ const DOC_HTML_TTL_S = 14 * 24 * 3600;
 
 function normResultRow(r, cn) {
   const pick = (a) => formatCommaScore(r[a] || r[a + "BandScore"] || r[a.toLowerCase()]);
-  return {
+  const n = {
     CandidateNumber: cn || String(r.CandidateNumber || r.candidateNumber || r.candidate_number || "").trim(),
     Name: r.Name || r.name || r.student_name || "Candidate",
     Listening: pick("Listening"), Reading: pick("Reading"), Writing: pick("Writing"),
@@ -2453,6 +2503,8 @@ function normResultRow(r, cn) {
     TestID: r.TestID || r.testId || "Mock_Exam",
     Timestamp: r.Timestamp || r.timestamp || "",
   };
+  if (n.Overall === "-") n.Overall = overallOf({ listening: n.Listening, reading: n.Reading, writing: n.Writing, speaking: n.Speaking });
+  return n;
 }
 
 function hasAnyScore(r) {
@@ -2481,7 +2533,7 @@ async function refreshScores(env, db, cn) {
   if (!gasUrl(env)) return null;
   const gas = await readResultsSheet(env, db);
   if (!gas.ok || !Array.isArray(gas.body)) return null;
-  const mine = gas.body.map((r) => normResultRow(r)).filter((r) => r.CandidateNumber === cn);
+  const mine = (await withSiteMarks(db, gas.body)).map((r) => normResultRow(r)).filter((r) => r.CandidateNumber === cn);
   if (!mine.length) return null;
   let list = await db.get("Results", "json");
   if (!Array.isArray(list)) list = [];
@@ -2510,12 +2562,13 @@ async function uploadDocument(token, chatId, name, html, caption) {
 }
 
 // undefined = Drive did not answer, null = no file there yet.
-async function latestDriveFile(env, cn) {
+async function latestDriveFile(env, cn, near) {
   const res = await gasCall(env, { action: "search", candidateNumber: cn }, env.RESULTS_UPLOAD_URL || DRIVE_RESULTS_URL);
   if (!res.ok || !res.body) return undefined;
   const files = Array.isArray(res.body.files) ? res.body.files.slice() : [];
   const t = (f) => new Date(f.created || f.createdTime || f.modifiedDate || f.date || 0).getTime();
-  files.sort((a, b) => t(b) - t(a));
+  // `near`: the document of the test handed in at that moment, when the candidate took several.
+  files.sort((a, b) => (near ? Math.abs(t(a) - near) - Math.abs(t(b) - near) : t(b) - t(a)));
   return files[0] || null;
 }
 
@@ -3748,6 +3801,16 @@ async function handleAdminRoute(request, env, url, subPath, qsParams, ctx) {
     const dir = await candidateDirectory(db);
     return jsonResp({ ok: true, results: (await resultEntries(db)).slice(0, 2000).map((e) => Object.assign(forPage(e), { name: (dir[e.cn] && dir[e.cn].name) || e.name || "", known: !!dir[e.cn] })) }, 200);
   }
+  // What a new timetable would do to the seats already taken: {Settings: {…}} as it would be saved.
+  if (subPath === "/admin/seatcheck" && method === "POST") {
+    const was = await readSettings(db), plan = planSeatMoves(await readRegistrations(db), was, Object.assign({}, was, body && body.Settings));
+    return jsonResp({ ok: true, moves: plan.moves, stuck: plan.stuck }, 200);
+  }
+  if (subPath === "/admin/seatfix" && method === "POST") {
+    const now = await readSettings(db);
+    return jsonResp(Object.assign({ ok: true }, await applySeatMoves(env, now, now)), 200);
+  }
+  if (subPath === "/admin/seatnotices" && method === "POST") return jsonResp(Object.assign({ ok: true }, await sendMoveNotices(env)), 200);
   if (subPath === "/admin/roster" && method === "GET") return jsonResp(await adminRoster(env), 200);
   if (subPath === "/admin/candidate" && method === "POST") return adminCandidateAction(env, body);
 
@@ -3771,6 +3834,28 @@ async function handleAdminRoute(request, env, url, subPath, qsParams, ctx) {
     settings.notify_admin_registrations = body && body.notify ? "yes" : "no";
     await db.put("Settings", JSON.stringify(settings));
     return jsonResp({ ok: true, ids }, 200);
+  }
+
+  // Everybody with an account, and who of them marks tests.
+  if (subPath === "/admin/accounts" && method === "GET") return jsonResp({ ok: true, people: await accountsForAdmin(env) }, 200);
+  if (subPath === "/admin/teacher" && method === "POST") {
+    const id = Number(body && body.id), on = !!(body && body.on === true);
+    if (!Number.isSafeInteger(id)) return jsonResp({ ok: false, error: "Choose an account" }, 400);
+    const r = await askAccounts(env, { op: "setteacher", uid: id, on });
+    if (r.error) return jsonResp({ ok: false, error: "This account does not exist any more" }, 404);
+    let told = false;
+    if (on && r.changed && token) {
+      const origin = await appOrigin(env);
+      try {
+        const m = await sendTelegram(token, "sendMessage", {
+          chat_id: id, parse_mode: "HTML",
+          text: "✏️ <b>You can mark tests now</b>\n\nThe test centre made you a teacher. Your marking page shows every candidate; type the Writing and Speaking bands there, like in the Google Sheet. They are saved by themselves.",
+          reply_markup: { inline_keyboard: [[{ text: "Open the marking page", web_app: { url: origin + "/teacher" } }]] },
+        });
+        told = !!(m && m.ok);
+      } catch (e) { console.error("New teacher not told", String(e)); }
+    }
+    return jsonResp({ ok: true, on, told }, 200);
   }
 
   // Dated copies (see backup.js)
@@ -4350,6 +4435,9 @@ async function validateScheduling(db, registrations, payload) {
   if (teachers <= 0) return "SPEAKING_DISABLED";
   const held = countSpeakingHolders(registrations, speakLabel);
   if (held >= teachers) return "SPEAKING_SLOT_FULL";
+  // A page opened before the admin changed the hours may still offer a time that is gone.
+  const mine = parseSessions(settings).find((s) => s.label === sessionLabel);
+  if (mine && !(speakingGrid(parseSessions(settings), settings)[mine.id] || []).includes(speakLabel)) return "SPEAKING_SLOT_FULL";
 
   return null;
 }
@@ -4646,12 +4734,29 @@ async function handleScheduled(env, ctx) {
     // copy read above would erase it (the reminder then went out again).
     settings = (await db.get("Settings", "json")) || {};
 
+    // Times that are gone (a seat booked while the timetable was being changed) and messages
+    // about them that were not sent yet.
+    try {
+      await applySeatMoves(env, settings, settings);
+      await sendMoveNotices(env);
+    } catch (mvErr) {
+      console.error("Seats not checked", String(mvErr));
+    }
+
     // Self-heal the Registrations sheet once an hour in case a sync was lost.
     try {
       var mirrorRows = (await db.get("Registrations", "json")) || [];
       await syncRegistrationsMirror(env, Array.isArray(mirrorRows) ? mirrorRows : []);
     } catch (mErr) {
       console.warn("Hourly sheet mirror skipped:", mErr);
+    }
+
+    // Marks typed on the site go to the Google Sheet, marks typed there come here.
+    try {
+      await pushMarks(env);
+      await pullSheet(env, db);
+    } catch (shErr) {
+      console.error("Marks not compared with the sheet", String(shErr));
     }
 
     // Keep copies of new result documents ready for the bot.
@@ -4843,7 +4948,9 @@ async function handleChangeSpeakingSlot(request, env, parsedBody, ctx) {
   if (registrationClosed(settings) && !isAdminRequest(request, env)) return jsonResp({ error: "REGISTRATION_CLOSED", message: "Registration for this test is closed. Please ask the staff." }, 403);
   if (held >= capacity) return taken();
   // Its own seat always counts as free here: only the overlap with the test is new.
-  if ((await validateScheduling(db, [], { Session: reg.Session, SpeakingTime: newTime })) === "SPEAKING_OVERLAPS_MAIN")
+  const clash = await validateScheduling(db, [], { Session: reg.Session, SpeakingTime: newTime });
+  if (clash === "SPEAKING_SLOT_FULL") return taken(); // not a time of this timetable
+  if (clash === "SPEAKING_OVERLAPS_MAIN")
     return jsonResp({ error: "SPEAKING_OVERLAPS_MAIN", message: "That time is during your own test. Please choose another." }, 409);
 
   // Format speaking time to match Google Sheets standard format
@@ -4991,6 +5098,140 @@ function speakingGrid(sessions, settings) {
     out[s.id] = [];
     for (let t = start; t + dur <= close; t += dur) if (!(t < to && t + dur > from)) out[s.id].push(formatMinutesToHHMM(t));
   }
+  return out;
+}
+
+// ============================================================
+// SEATS WHOSE TIME IS GONE
+// The admin may shorten the speaking hours, move a session or take one away after people have
+// booked. Whoever holds a time that no longer exists gets the nearest free one of their own
+// session and a message in Telegram. A session keeps its people when only its hour changes
+// (same id). Nobody is moved after the test, or once their own time has begun.
+// ============================================================
+const TIMETABLE_KEYS = ["session_config", "session_day_config", "registration_mode"];
+
+// Changes the rows in `regs` and returns {moves, stuck, changed}.
+function planSeatMoves(regs, was, settings, nowMs) {
+  const out = { moves: [], stuck: [], changed: false }, now = nowMs || Date.now(), anchor = testAnchor(settings);
+  const sessions = parseSessions(settings);
+  if (String(settings.registration_mode || "").trim() === "regular" || !sessions.length || (anchor && testDayIsOver(anchor, now))) return out;
+  const grid = speakingGrid(sessions, settings), cap = speakingSlotTeachers(sessions.map((s) => ({ speakingEnabled: s.speaking, teachers: s.teachers })));
+  const local = new Date(now + UZT_OFFSET_MS), clock = daysUntilTest(settings, now) === 0 ? local.getUTCHours() * 60 + local.getUTCMinutes() : -1;
+  const same = (a, b) => normalizeTimeLabel(a) === normalizeTimeLabel(b), far = (a, b) => Math.abs(getSessionMinutes(a) - getSessionMinutes(b));
+  const before = parseSessions(was);
+  const home = (label) => {
+    const old = before.find((s) => same(s.label, label));
+    return (old && sessions.find((s) => s.id === old.id)) || sessions.find((s) => same(s.label, label)) || null;
+  };
+  const byAge = (a, b) => (a.r.Confirmed === true ? 0 : 1) - (b.r.Confirmed === true ? 0 : 1) || String(a.r.Timestamp || "").localeCompare(String(b.r.Timestamp || "")) || a.cn.localeCompare(b.cn);
+  const nearest = (s, from, used) => (grid[s.id] || []).filter((t) => (used[t] || 0) < cap && getSessionMinutes(t) > clock).sort((a, b) => far(a, from) - far(b, from) || (a < b ? -1 : 1))[0] || "";
+
+  const list = regs.map((r) => ({ r, cn: cnOf(r), label: plainLabel(r.Session || r.session), speak: normalizeTimeLabel(r.SpeakingTime || r.speakingtime) })).filter((x) => normalizeTimeLabel(x.label));
+  for (const x of list) {
+    x.begun = getSessionMinutes(x.label) <= clock || (!!x.speak && getSessionMinutes(x.speak) <= clock);
+    x.s = x.begun ? null : home(x.label);
+  }
+  // Their session was taken away: the nearest one with a free seat, of the same kind if there is one.
+  const held = (s) => list.filter((x) => (x.s ? x.s === s : same(x.label, s.label))).length;
+  for (const x of list.filter((x) => !x.s && !x.begun).sort(byAge)) {
+    const speaks = !!x.speak;
+    x.s = sessions.filter((s) => held(s) < s.seats && getSessionMinutes(s.label) > clock).sort((a, b) => (a.speaking === speaks ? 0 : 1) - (b.speaking === speaks ? 0 : 1) || far(a.label, x.label) - far(b.label, x.label))[0] || null;
+    x.away = true;
+    if (!x.s) x.stuck = "session";
+  }
+  // Who keeps their speaking time, then a new one for the rest, the earliest first.
+  const used = {}, lost = [], take = (t) => { if (t) used[t] = (used[t] || 0) + 1; };
+  for (const x of list) if (x.begun || x.stuck) take(x.speak);
+  for (const x of list.filter((x) => x.s).sort(byAge)) {
+    if (!x.s.speaking) { x.to = ""; continue; }
+    if (!x.speak && !x.away) { x.to = ""; continue; } // they choose it themselves, the page asks for it
+    if (x.speak && (grid[x.s.id] || []).includes(x.speak) && (used[x.speak] || 0) < cap) { x.to = x.speak; take(x.speak); } else lost.push(x);
+  }
+  for (const x of lost.sort((a, b) => (a.speak || a.label).localeCompare(b.speak || b.label) || byAge(a, b))) {
+    x.to = nearest(x.s, x.speak || x.label, used);
+    if (x.to) take(x.to); else { x.stuck = "speaking"; x.to = x.speak; }
+  }
+
+  const set = (r, s, speak) => {
+    const main = s.label + " (est.)";
+    r.Session = main;
+    r.SpeakingTime = r.speakingtime = speak ? speak + " (est.)" : "";
+    r.MainTime = r.maintime = speak ? main : "";
+    r.ExamType = speak ? (getSessionMinutes(speak) < getSessionMinutes(s.label) ? "Speaking" : "Main") : "";
+  };
+  for (const x of list) {
+    // The confirmed seat kept beside a change that waits for the bot has to exist too.
+    const kept = x.r.Before && typeof x.r.Before === "object" ? x.r.Before : null, ks = kept && !x.begun ? home(plainLabel(kept.Session)) || x.s : null;
+    if (ks) {
+      const t = normalizeTimeLabel(kept.SpeakingTime), ok = !t || (ks.speaking && (grid[ks.id] || []).includes(t));
+      if (!ok || plainLabel(kept.Session) !== ks.label) { set(kept, ks, ok ? t : ks.speaking ? nearest(ks, t, used) : ""); out.changed = true; }
+    }
+    if (x.begun) continue;
+    const row = { cn: x.cn, name: String(x.r.Name || x.r.name || ""), from: { session: normalizeTimeLabel(x.label), speak: x.speak } };
+    if (x.stuck) out.stuck.push(Object.assign(row, { why: x.stuck }));
+    if (!x.s || (plainLabel(x.r.Session || x.r.session) === x.s.label && x.to === x.speak)) continue;
+    set(x.r, x.s, x.to);
+    out.changed = true;
+    const to = { session: normalizeTimeLabel(x.s.label), speak: x.to };
+    if (!x.stuck && (to.session !== row.from.session || to.speak !== row.from.speak)) out.moves.push(Object.assign(row, { to }));
+    else if (x.stuck && to.session !== row.from.session) row.to = to;
+  }
+  return out;
+}
+
+async function applySeatMoves(env, was, settings) {
+  const db = env.MOCK_DB, moved = {};
+  let stuck = [];
+  // A second look: somebody may have booked one of the old times in the meantime.
+  for (let round = 0; round < 2; round++) {
+    const regs = await readRegistrations(db), plan = planSeatMoves(regs, round ? settings : was, settings);
+    stuck = plan.stuck;
+    if (!plan.changed) break;
+    await db.put("Registrations", JSON.stringify(regs));
+    for (const m of plan.moves) moved[m.cn] = Object.assign({}, m, moved[m.cn] ? { from: moved[m.cn].from } : {});
+  }
+  const moves = Object.values(moved);
+  if (!moves.length) return { moves, stuck, told: [], left: 0 };
+  // Kept in the store until sent, so a message is not lost when this request is cut short.
+  const waiting = (await db.get("MoveNotices", "json")) || {};
+  for (const m of moves) waiting[m.cn] = { from: waiting[m.cn] ? waiting[m.cn].from : m.from, to: m.to, at: Date.now() };
+  await db.put("MoveNotices", JSON.stringify(waiting));
+  const sent = await sendMoveNotices(env), untold = moves.filter((m) => sent.failed.includes(m.cn));
+  const line = (m) => "• " + escHtml(m.name) + " · <code>" + m.cn + "</code>: " + (m.from.session !== m.to.session ? "session " + m.from.session + " → " + m.to.session + (m.to.speak ? ", " : "") : "") +
+    (m.to.speak ? "speaking " + (m.from.speak && m.from.speak !== m.to.speak ? m.from.speak + " → " : "") + m.to.speak : m.from.speak ? ", no speaking" : "");
+  const some = (l, f) => l.slice(0, 30).map(f).join("\n") + (l.length > 30 ? "\n… and " + (l.length - 30) + " more" : "");
+  await tellAdmins(env, "🕒 <b>" + moves.length + (moves.length === 1 ? " seat was" : " seats were") + " moved</b>\nTheir time is not in the timetable any more.\n\n" + some(moves, line) +
+    (untold.length ? "\n\n📵 <b>Not told, please call them:</b>\n" + some(untold, (m) => "• " + escHtml(m.name) + " · <code>" + m.cn + "</code>") : "") +
+    (stuck.length ? "\n\n⚠️ <b>No free time left for:</b>\n" + some(stuck, (m) => "• " + escHtml(m.name) + " · <code>" + m.cn + "</code>") : ""));
+  return { moves, stuck, told: sent.told, failed: sent.failed, left: sent.left };
+}
+
+const NOTICE_BATCH = 20;
+async function sendMoveNotices(env) {
+  const db = env.MOCK_DB, waiting = (await db.get("MoveNotices", "json")) || {}, cns = Object.keys(waiting).slice(0, NOTICE_BATCH), out = { told: [], failed: [], left: 0 };
+  if (!cns.length || !env.BOT_TOKEN) return out;
+  // Taken off the list first: a message sent twice is worse than one the admin is told about.
+  const later = Object.assign({}, waiting);
+  for (const cn of cns) delete later[cn];
+  await db.put("MoveNotices", JSON.stringify(later));
+  out.left = Object.keys(later).length;
+  const regs = await readRegistrations(db), users = (await db.get("TelegramUsers", "json")) || {}, settings = await readSettings(db);
+  const closed = registrationClosed(settings), date = testDateLabel(settings), button = closed ? null : await appButton(env, "Choose another time");
+  await Promise.all(cns.map(async (cn) => {
+    const row = regs.find((r) => cnOf(r) === cn), n = waiting[cn];
+    if (!row || (n.from.session === n.to.session && n.from.speak === n.to.speak)) return; // cancelled, or moved back
+    const change = (icon, label, a, b) => icon + " " + label + ": " + (a === b ? "<b>" + b + "</b> (as before)" : (a ? "<s>" + a + "</s> → " : "") + "<b>" + b + "</b>") + "\n";
+    const text = "🕒 <b>Your " + (n.from.session === n.to.session ? "speaking time" : "test time") + " has changed</b>\n\nThe test centre changed the timetable, and your earlier time is not in it any more. We moved you to the nearest free one.\n\n" +
+      "👤 " + escHtml(row.Name || row.name || "") + "\n" + (date ? "📅 " + escHtml(date) + "\n" : "") + change("📝", "Test", n.from.session, n.to.session) +
+      (n.to.speak ? change("🗣", "Speaking", n.from.speak, n.to.speak) : n.from.speak ? "🗣 Speaking: not part of your session any more\n" : "") +
+      (button ? "\nDoes it not suit you? Choose another free time below." : "\nIf you can't come at this time, please tell the test centre.");
+    let ok = false;
+    for (const c of regChats(users, row)) {
+      try { const r = await sendTelegram(env.BOT_TOKEN, "sendMessage", Object.assign({ chat_id: c, text, parse_mode: "HTML" }, button ? { reply_markup: { inline_keyboard: [[button]] } } : {})); if (r && r.ok) ok = true; }
+      catch (e) { console.error("New time not told to candidate " + cn, String(e)); }
+    }
+    (ok ? out.told : out.failed).push(cn);
+  }));
   return out;
 }
 
@@ -5150,6 +5391,15 @@ async function miniRegister(db, user, body) {
   return { cn: saved.cn, row: saved.row, edited: !!editing };
 }
 
+async function tellRegistered(env, chat, row, edited) {
+  const settings = await readSettings(env.MOCK_DB), texts = await loadBotTexts(env.MOCK_DB);
+  await sendTelegram(env.BOT_TOKEN, "sendMessage", {
+    chat_id: chat, parse_mode: "HTML", disable_web_page_preview: true, reply_markup: getReplyKeyboard(),
+    text: registrationText(row, settings, texts, edited ? texts.bot_text_registration_updated_prefix : texts.bot_text_registration_success_prefix),
+  });
+  await announceRegistration(env, settings, row, edited ? "Registration changed" : "New registration");
+}
+
 async function handleTgApi(request, env, subPath, body, ctx) {
   const db = env.MOCK_DB, token = env.BOT_TOKEN;
   const params = await verifyTelegramData(request.headers.get("X-Telegram-Init-Data") || "", token);
@@ -5176,15 +5426,8 @@ async function handleTgApi(request, env, subPath, body, ctx) {
   if (subPath === "/tg/register") {
     const r = await miniRegister(db, user, b);
     if (r.error) return jsonResp({ ok: false, error: r.error, state: await miniState(db, user) }, 409);
-    later((async () => {
-      const settings = await readSettings(db);
-      const texts = await loadBotTexts(db);
-      await sendTelegram(token, "sendMessage", {
-        chat_id: user.id, parse_mode: "HTML", disable_web_page_preview: true, reply_markup: getReplyKeyboard(),
-        text: registrationText(r.row, settings, texts, r.edited ? texts.bot_text_registration_updated_prefix : texts.bot_text_registration_success_prefix),
-      });
-      await announceRegistration(env, settings, r.row, r.edited ? "Registration changed" : "New registration");
-    })());
+    later(tellRegistered(env, user.id, r.row, r.edited));
+    if (env.ACCOUNTS) later(askAccounts(env, { op: "seen", user: accountUser(user) }));
     return jsonResp({ ok: true, cn: r.cn, state: await miniState(db, user, { row: r.row }) }, 200);
   }
 
@@ -5228,7 +5471,7 @@ async function handleTgApi(request, env, subPath, body, ctx) {
 // ============================================================
 const SIGNIN_MS = 10 * 60 * 1000, SESSION_MS = 90 * 24 * 3600 * 1000, SESSION_COOKIE = "mf_s";
 const SIGNIN_RE = /^w[A-Za-z0-9]{20}$/;
-const NEXT_PAGES = ["/me", "/register", "/results"];
+const NEXT_PAGES = ["/me", "/register", "/results", "/teacher"];
 
 function randomText(n, abc) {
   const set = abc || "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
@@ -5248,6 +5491,7 @@ export class Accounts {
     this.sql.exec(`CREATE TABLE IF NOT EXISTS keys (h TEXT PRIMARY KEY, uid INTEGER, until INTEGER, next TEXT, signin TEXT, twin TEXT)`);
     this.sql.exec(`CREATE TABLE IF NOT EXISTS misses (who TEXT, at INTEGER)`);
     this.sql.exec(`CREATE TABLE IF NOT EXISTS answers (attempt TEXT, module TEXT, cn TEXT, test TEXT, at INTEGER, marks TEXT, PRIMARY KEY (attempt, module))`);
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS teachers (uid INTEGER PRIMARY KEY, since INTEGER)`);
     this.sql.exec(`CREATE INDEX IF NOT EXISTS answers_cn ON answers (cn)`);
     this.sql.exec(`CREATE INDEX IF NOT EXISTS sessions_uid ON sessions (uid)`);
   }
@@ -5300,13 +5544,30 @@ export class Accounts {
     if (k.signin) this.sql.exec("UPDATE signins SET stage = 'done' WHERE id = ?", k.signin);
     this.sql.exec("INSERT INTO sessions VALUES (?, ?, ?, ?, ?)", b.session, k.uid, now, now, b.device);
     this.sql.exec("DELETE FROM sessions WHERE uid = ?1 AND h NOT IN (SELECT h FROM sessions WHERE uid = ?1 ORDER BY seen DESC LIMIT 20)", k.uid);
-    return { ok: true, next: k.next };
+    return { ok: true, next: k.next === "/me" && this.do_teacher({ uid: k.uid }) ? "/teacher" : k.next };
+  }
+  // Somebody who came in through Telegram's own window: an account too, written only when new or renamed.
+  do_seen(b, now) {
+    this.sql.exec("INSERT INTO users VALUES (?1, ?2, ?3, ?4, ?4) ON CONFLICT(id) DO UPDATE SET name = ?2, username = ?3 WHERE name <> ?2 OR username <> ?3", b.user.id, b.user.name, b.user.username, now);
+    return { ok: true };
+  }
+  do_teacher(b) { return this.all("SELECT uid FROM teachers WHERE uid = ?", b.uid).length > 0; }
+  do_people() {
+    const on = new Set(this.all("SELECT uid FROM teachers").map((t) => t.uid));
+    return this.all("SELECT * FROM users ORDER BY created DESC LIMIT 5000").map((u) => ({ id: u.id, name: u.name, username: u.username, created: u.created, seen: u.seen, teacher: on.has(u.id) }));
+  }
+  do_setteacher(b, now) {
+    if (!this.all("SELECT id FROM users WHERE id = ?", b.uid).length) return { error: "NOT_FOUND" };
+    const was = this.do_teacher(b);
+    if (b.on && !was) this.sql.exec("INSERT INTO teachers VALUES (?, ?)", b.uid, now);
+    if (!b.on && was) this.sql.exec("DELETE FROM teachers WHERE uid = ?", b.uid);
+    return { ok: true, changed: was !== !!b.on };
   }
   do_who(b, now) {
     const u = this.all("SELECT u.*, s.seen AS last FROM sessions s JOIN users u ON u.id = s.uid WHERE s.h = ?", b.h)[0];
     if (!u || now - u.last > SESSION_MS) return null;
     if (now - u.last > 3600 * 1000) { this.sql.exec("UPDATE sessions SET seen = ? WHERE h = ?", now, b.h); this.sql.exec("UPDATE users SET seen = ? WHERE id = ?", now, u.id); }
-    return { id: u.id, name: u.name, username: u.username, created: u.created };
+    return { id: u.id, name: u.name, username: u.username, created: u.created, teacher: this.do_teacher({ uid: u.id }) };
   }
   do_devices(b) { return this.all("SELECT h, created, seen, device FROM sessions WHERE uid = ? ORDER BY seen DESC", b.uid).map((s) => ({ created: s.created, seen: s.seen, device: s.device, here: s.h === b.h })); }
   do_out(b) {
@@ -5314,7 +5575,7 @@ export class Accounts {
     return { ok: true };
   }
   do_remove(b) {
-    for (const t of ["sessions", "keys"]) this.sql.exec("DELETE FROM " + t + " WHERE uid = ?", b.uid);
+    for (const t of ["sessions", "keys", "teachers"]) this.sql.exec("DELETE FROM " + t + " WHERE uid = ?", b.uid);
     this.sql.exec("DELETE FROM users WHERE id = ?", b.uid);
     return { ok: true };
   }
@@ -5325,13 +5586,14 @@ export class Accounts {
     }
     return { ok: true };
   }
-  do_dump() { return { users: this.all("SELECT * FROM users"), answers: this.all("SELECT * FROM answers") }; }
+  do_dump() { return { users: this.all("SELECT * FROM users"), answers: this.all("SELECT * FROM answers"), teachers: this.all("SELECT * FROM teachers") }; }
   // All or nothing: a fault half way leaves everything as it was.
   do_load(b) {
     const put = (t, cols, rows) => { for (const x of rows) this.sql.exec(`INSERT INTO ${t} (${cols.join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`, ...cols.map((c) => (x[c] === undefined ? null : x[c]))); };
     this.state.storage.transactionSync(() => {
       this.sql.exec("DELETE FROM users"); this.sql.exec("DELETE FROM answers");
       put("users", ["id", "name", "username", "created", "seen"], b.data.users);
+      if (Array.isArray(b.data.teachers)) { this.sql.exec("DELETE FROM teachers"); put("teachers", ["uid", "since"], b.data.teachers); } // copies made before there were teachers change nothing here
       put("answers", ["attempt", "module", "cn", "test", "at", "marks"], b.data.answers);
     });
     return { ok: true };
@@ -5459,9 +5721,13 @@ async function handleAccountApi(request, env, url, subPath, body, ctx) {
       return out(SIGNIN_RE.test(id) ? await askAccounts(env, { op: "wait", id }) : { stage: "gone" });
     }
     const user = await sessionUser(request, env);
-    if (op === "info") return out({ ok: true, user: user ? { name: user.name } : null, test: await publicTest(db) });
+    if (op === "info") return out({ ok: true, user: user ? { name: user.name, teacher: await isTeacher(env, user) } : null, test: await publicTest(db) });
     if (!user) return out({ ok: false, error: "SIGN_IN" }, 401);
-    if (op === "me") return out(await accountPage(env, user));
+    if (op === "me") {
+      if (request.headers.get("X-Telegram-Init-Data")) ctx.waitUntil(askAccounts(env, { op: "seen", user }).catch((e) => console.error("Account not kept", String(e))));
+      const page = await accountPage(env, user);
+      return out(Object.assign(page, { checking: await lookForMarks(env, ctx, page.tests) }));
+    }
     if (op === "devices") return out({ ok: true, devices: await askAccounts(env, { op: "devices", uid: user.id, h: await sha256Text(sessionToken(request)) }) });
     return out({ ok: false, error: "UNKNOWN" }, 404);
   }
@@ -5496,4 +5762,207 @@ async function handleAccountApi(request, env, url, subPath, body, ctx) {
   }
   if (op === "remove") { await askAccounts(env, { op: "remove", uid: user.id }); return out({ ok: true }, 200, cookie("", 0)); }
   return out({ ok: false, error: "UNKNOWN" }, 404);
+}
+
+// ============================================================
+// MARKING — /api/teacher/* (public/teacher.html)
+// A teacher is an account the admin switched on. The page works like the Google Sheet: a
+// line for every candidate, Writing and Speaking to type, the overall band by itself.
+// A mark goes to Results and TestHistory at once, so the candidate sees it on the next look,
+// and then to the sheet. "SiteMarks" remembers each mark until the sheet has it, so a sheet
+// read a moment too early never takes a new mark away. After that whichever was typed last
+// counts, here or in the sheet.
+//   {"<cn>|<testId>": {Writing, Speaking, Overall, by: {Writing: name}, at: ms, sheet: ms}}
+//   "<cn>|": Speaking marked before the candidate started a test.
+// ============================================================
+const SHEET_LAG_MS = 2 * 60 * 1000, SHEET_LOOK_MS = 3 * 60 * 1000, SITE_MARKS_KEEP_MS = 90 * 86400_000;
+const markKey = (r) => String(r.CandidateNumber || "").trim() + "|" + String(r.TestID || "").trim();
+
+async function withSiteMarks(db, rows) {
+  const marks = (await db.get("SiteMarks", "json")) || {}, out = rows.slice();
+  for (const k in marks) {
+    const m = marks[k], [cn, testId] = k.split("|");
+    if (!testId || (m.sheet && Date.now() - m.sheet > SHEET_LAG_MS)) continue;
+    const mine = {};
+    for (const f of ["Writing", "Speaking", "Overall"]) if (m[f] !== undefined) mine[f] = m[f];
+    const i = out.findIndex((r) => markKey(r) === k);
+    if (i >= 0) out[i] = Object.assign({}, out[i], mine);
+    else out.push(Object.assign({ CandidateNumber: cn, Name: m.name || "", Listening: "-", Reading: "-", TestID: testId, Timestamp: new Date(m.at).toISOString() }, mine));
+  }
+  return out;
+}
+
+// The sheet as it is now, with everything newer from here on top. null: nothing was read.
+async function pullSheet(env, db, ctx, path) {
+  if (!gasUrl(env)) return null;
+  const gas = await readResultsSheet(env, db, ctx, path);
+  if (!gas.ok || !Array.isArray(gas.body) || !gas.body.length) return null;
+  const list = await withLiveResults(db, gas.body);
+  await db.put("Results", JSON.stringify(list));
+  await recordHistory(db, list); // bands typed by teachers reach the history too
+  return list;
+}
+
+// Somebody looks at a result that is not fully marked: see whether the sheet has the marks,
+// at most once in a few minutes for everybody together. true: worth asking again in a moment.
+async function lookForMarks(env, ctx, tests) {
+  const open = tests.some((t) => t.state !== "taking" && (t.writing === "-" || t.speaking === "-") && Date.now() - Date.parse(t.at) < 60 * 86400_000);
+  if (!open || !env.ROSTER || !gasUrl(env) || !ctx) return false;
+  try {
+    if (!(await askRoster(env, { op: "due", key: "sheet", value: SHEET_LOOK_MS }))) return false;
+    ctx.waitUntil(pullSheet(env, env.MOCK_DB, ctx).catch((e) => console.error("Sheet not read", String(e))));
+    return true;
+  } catch (e) { return false; }
+}
+
+// Marks the sheet does not have yet. Each line is read again right before and after it is
+// sent: when it changed on the way, it is sent once more, so the last mark is what stays.
+async function pushMarks(env, only) {
+  if (!gasUrl(env)) return 0;
+  const db = env.MOCK_DB, all = (await db.get("SiteMarks", "json")) || {}, dir = await candidateDirectory(db), done = {};
+  const todo = Object.keys(all).filter((k) => !k.endsWith("|") && !all[k].sheet && (!only || only.includes(k))).slice(0, 40);
+  const send = async (k) => {
+    for (let i = 0; i < 4; i++) {
+      const m = ((await db.get("SiteMarks", "json")) || {})[k], [cn, testId] = k.split("|");
+      if (!m || m.sheet || m.at === done[k]) return;
+      const data = { CandidateNumber: cn, TestID: testId };
+      if (m.name) data.Name = m.name;
+      for (const f of ["Writing", "Speaking", "Overall"]) if (m[f] !== undefined) data[f] = m[f];
+      const r = await gasCallWithRetry(env, { method: "UPSERT", sheet: "Results", body: { match: ["CandidateNumber", "TestID"], textColumns: RESULT_TEXT_COLUMNS, data: resultForSheet(data, (dir[cn] || {}).phone) } });
+      if (!r || !r.ok) { delete done[k]; return; } // the hourly run tries again
+      done[k] = m.at;
+    }
+  };
+  for (let i = 0; i < todo.length; i += 4) await Promise.all(todo.slice(i, i + 4).map(send));
+  if (!Object.keys(done).length) return 0;
+  const now = (await db.get("SiteMarks", "json")) || {};
+  for (const k in done) if (now[k] && now[k].at === done[k]) now[k].sheet = Date.now();
+  for (const k in now) if (now[k].at < Date.now() - SITE_MARKS_KEEP_MS && (now[k].sheet || k.endsWith("|"))) delete now[k];
+  await db.put("SiteMarks", JSON.stringify(now));
+  return Object.keys(done).length;
+}
+
+async function isTeacher(env, user) { return user.teacher !== undefined ? user.teacher : askAccounts(env, { op: "teacher", uid: user.id }); }
+
+async function accountsForAdmin(env) {
+  const db = env.MOCK_DB, people = await askAccounts(env, { op: "people" }), idx = await tgAccessIndex(db), dir = await candidateDirectory(db), regs = await readRegistrations(db), by = {};
+  const note = (chat, key, v) => { const e = (by[chat] = by[chat] || { names: [], phone: "", seat: "" }); if (key === "names") { if (v && !e.names.includes(v)) e.names.push(v); } else if (v) e[key] = v; };
+  for (const cn in idx.byCn) for (const c of idx.byCn[cn]) note(c, "names", (dir[cn] || {}).name);
+  for (const p in idx.byPhone) for (const c of idx.byPhone[p]) note(c, "phone", formatPhoneForSheet(p));
+  for (const r of regs) for (const c of Array.isArray(r.TgChats) ? r.TgChats : []) { note(c, "names", String(r.Name || "")); note(c, "seat", plainLabel(r.Session)); }
+  return people.map((p) => Object.assign({ names: [], phone: "", seat: "" }, by[p.id], p, by[p.id] ? { names: by[p.id].names.slice(-3) } : {}));
+}
+
+const dayInTashkent = (ms) => (ms ? new Date(ms + UZT_OFFSET_MS).toISOString().slice(0, 10) : "");
+
+// Everybody there is to mark: the tests taken, and who is registered but has not started.
+async function markingList(env) {
+  const db = readTogether(env.MOCK_DB, ["Results", "TestHistory", "LiveResults", "TestAssignments", "TestCatalog", "Registrations", "CandidateLedger", "SiteMarks", "Settings"]);
+  const dir = await candidateDirectory(db), marks = (await db.get("SiteMarks", "json")) || {}, regs = await readRegistrations(db), settings = await readSettings(db);
+  const sessions = parseSessions(settings), seat = {}, started = new Set(), rows = [];
+  for (const r of regs) seat[cnOf(r)] = r;
+  const line = (e) => {
+    const r = seat[e.cn], s = r && sessions.find((x) => x.label === plainLabel(r.Session || r.session)), m = marks[e.cn + "|" + e.testId], by = {};
+    for (const f of ["Writing", "Speaking"]) if (m && m.by && m.by[f] && m[f] === e[f.toLowerCase()]) by[f.toLowerCase()] = m.by[f];
+    return Object.assign(e, { by, name: (dir[e.cn] && dir[e.cn].name) || e.name || "", speakAt: r ? normalizeTimeLabel(r.SpeakingTime || r.speakingtime) : "", only: s && !s.speaking ? "lr" : "" });
+  };
+  for (const e of (await resultEntries(db)).slice(0, 1500)) {
+    const early = marks[e.cn + "|"];
+    if (early && !started.has(e.cn) && e.state === "taking" && e.speaking === "-") e.speaking = early.Speaking;
+    started.add(e.cn);
+    rows.push(line({ cn: e.cn, testId: e.testId, test: e.test, name: e.name, at: e.at ? new Date(e.at).toISOString() : "", day: dayInTashkent(e.at), state: e.state, listening: e.listening, reading: e.reading, writing: e.writing, speaking: e.speaking, overall: e.overall }));
+  }
+  const day = dayInTashkent(Date.parse(testAnchor(settings)) || 0);
+  for (const r of regs) {
+    const cn = cnOf(r);
+    if (r.Confirmed !== true || !cn || started.has(cn)) continue;
+    const early = marks[cn + "|"], e = line({ cn, testId: "", test: "", name: "", at: "", day, state: "waiting", listening: "-", reading: "-", writing: "-", speaking: early ? early.Speaking : "-", overall: "-" });
+    if (early && early.by) e.by.speaking = early.by.Speaking;
+    rows.push(e);
+  }
+  return { ok: true, rows, day, today: dayInTashkent(Date.now()) };
+}
+
+// marks: [{cn, testId, field: "writing" | "speaking", band: "6.5" | ""}]. Returns the lines as they are now.
+async function saveMarks(env, ctx, who, list) {
+  const db = env.MOCK_DB, dir = await candidateDirectory(db), entries = Object.fromEntries((await resultEntries(db)).map((e) => [e.cn + "|" + e.testId, e]));
+  const marks = (await db.get("SiteMarks", "json")) || {}, refused = [], touched = {}, now = Date.now();
+  for (const x of list) {
+    const cn = String((x && x.cn) || "").trim(), testId = String((x && x.testId) || "").trim(), key = cn + "|" + testId, field = { writing: "Writing", speaking: "Speaking" }[x && x.field], band = cleanBandScore(x && x.band);
+    const no = !field || band === null ? "BAND" : testId ? (entries[key] ? "" : "NOT_FOUND") : field !== "Speaking" ? "NOT_STARTED" : dir[cn] ? "" : "NOT_FOUND";
+    if (no) { refused.push({ cn, testId, field: x && x.field, error: no }); continue; }
+    const m = marks[key] || {};
+    marks[key] = Object.assign({}, m, { [field]: band, at: now, sheet: 0, name: (dir[cn] && dir[cn].name) || (entries[key] && entries[key].name) || "", by: Object.assign({}, m.by, { [field]: band === "-" ? "" : who.name }) });
+    touched[key] = Object.assign(touched[key] || {}, { [field]: band });
+    if (!testId && band === "-") delete marks[key];
+    // The mark given before the test began is this one now.
+    if (testId && field === "Speaking") delete marks[cn + "|"];
+  }
+  const keys = Object.keys(touched);
+  if (!keys.length) return { ok: !refused.length, refused, rows: [] };
+  let results = (await db.get("Results", "json")) || [];
+  if (!Array.isArray(results)) results = [];
+  const rows = [], lines = [];
+  for (const k of keys) {
+    const e = entries[k];
+    if (!e) { const [cn] = k.split("|"); rows.push({ cn, testId: "", speaking: touched[k].Speaking, overall: "-" }); continue; }
+    for (const f in touched[k]) e[f.toLowerCase()] = touched[k][f];
+    const overall = overallOf(e), i = results.findIndex((r) => markKey(r) === k), add = Object.assign({}, touched[k], { Overall: overall });
+    marks[k].Overall = overall;
+    if (i >= 0) results[i] = Object.assign({}, results[i], add);
+    else results.push(Object.assign({ CandidateNumber: e.cn, Name: marks[k].name, Listening: e.listening, Reading: e.reading, TestID: e.testId, Timestamp: new Date(e.at || now).toISOString() }, add));
+    lines.push(Object.assign({ CandidateNumber: e.cn, TestID: e.testId }, add));
+    rows.push({ cn: e.cn, testId: e.testId, writing: e.writing, speaking: e.speaking, overall });
+  }
+  await db.put("SiteMarks", JSON.stringify(marks));
+  if (lines.length) {
+    await db.put("Results", JSON.stringify(results));
+    await recordHistory(db, lines);
+    ctx.waitUntil(pushMarks(env, keys).catch((e) => console.error("Marks not in the sheet yet", String(e))));
+  }
+  return { ok: true, refused, rows };
+}
+
+async function handleTeacherApi(request, env, url, subPath, body, ctx) {
+  const op = subPath.slice("/teacher/".length), out = (o, status) => new Response(JSON.stringify(o), { status: status || 200, headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
+  if (!env.MOCK_DB || !env.ACCOUNTS) return out({ ok: false, error: "NOT_READY" }, 503);
+  // Asked again on every call: a teacher who was switched off is out at once.
+  const admin = isAdminRequest(request), user = await sessionUser(request, env);
+  if (!admin && !user) return out({ ok: false, error: "SIGN_IN" }, 401);
+  if (!admin && !(await isTeacher(env, user))) return out({ ok: false, error: "NOT_A_TEACHER" }, 403);
+  const who = user || { id: 0, name: "Test centre" };
+
+  if (request.method === "GET") {
+    if (op === "list") {
+      const list = await markingList(env);
+      return out(Object.assign(list, { me: who.name, checking: await lookForMarks(env, ctx, list.rows) }));
+    }
+    if (op === "paper") return handlePaper(env, url, out);
+    return out({ ok: false, error: "UNKNOWN" }, 404);
+  }
+  if (request.method !== "POST" || request.headers.get("Origin") !== url.origin || !/^application\/json/i.test(request.headers.get("Content-Type") || "")) return out({ ok: false, error: "NOT_ALLOWED" }, 403);
+  if (op === "mark") {
+    const list = body && Array.isArray(body.marks) ? body.marks.slice(0, 200) : [];
+    return list.length ? out(await saveMarks(env, ctx, who, list)) : out({ ok: false, error: "BAD_REQUEST" }, 400);
+  }
+  return out({ ok: false, error: "UNKNOWN" }, 404);
+}
+
+// What the candidate wrote: the document the test computer put into Drive.
+async function handlePaper(env, url, out) {
+  const db = env.MOCK_DB, cn = String(url.searchParams.get("cn") || ""), testId = String(url.searchParams.get("test") || "");
+  if (!isCandidateNumber(cn)) return out({ ok: false, error: "BAD_REQUEST" }, 400);
+  const mine = (await resultEntries(db)).filter((e) => e.cn === cn), e = mine.find((x) => x.testId === testId);
+  if (!e) return out({ ok: false, error: "NOT_FOUND" }, 404);
+  const cache = (await db.get("doc:" + cn, "json")) || {};
+  let html = mine.length === 1 && cache.html ? await db.get("dochtml:" + cn) : null;
+  if (!html) {
+    const file = await latestDriveFile(env, cn, mine.length > 1 ? e.at : 0);
+    if (file === undefined) return out({ ok: false, error: "NO_ANSWER" }, 502);
+    if (file === null) return out({ ok: false, error: "NOT_YET" }, 404);
+    const data = await driveHtml(env, file.id);
+    if (!data) return out({ ok: false, error: "NO_ANSWER" }, 502);
+    html = data.html;
+  }
+  return out({ ok: true, html });
 }

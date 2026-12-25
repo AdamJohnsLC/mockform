@@ -153,6 +153,7 @@ const SESSION_CONFIG = [
 function settingsSeed(extra = {}) {
   return {
     session_config: JSON.stringify(SESSION_CONFIG),
+    session_day_config: JSON.stringify({ dayStart: "08:00", dayClose: "18:00", dayCloseOverride: true }),
     test_date: "",
     ...extra,
   };
@@ -335,7 +336,7 @@ test("DELETE requires the exact candidate name", async () => {
 test("a new registration returns a 6-digit candidate number and is unconfirmed", async () => {
   const env = makeEnv({ Settings: settingsSeed(), Registrations: [] });
   reset();
-  const res = await call(env, { method: "POST", query: "sheet=Registrations", body: { data: candidate({ phone: "901555555" }) } });
+  const res = await call(env, { method: "POST", query: "sheet=Registrations", headers: { Cookie: ADMIN_COOKIE }, body: { data: candidate({ phone: "901555555" }) } });
   assert.equal(res.status, 201, res.text);
   assert.match(String(res.json.candidateNumber), /^\d{6}$/);
   assert.equal(res.json.requiresTelegram, true);
@@ -349,9 +350,9 @@ test("re-registering the same person takes the newest slots instead of adding a 
   const env = makeEnv({ Settings: settingsSeed(), Registrations: [] });
   reset();
   const phone = "901666666";
-  const first = await call(env, { method: "POST", query: "sheet=Registrations", body: { data: candidate({ name: "Alice A", phone, speak: "12:00" }) } });
+  const first = await call(env, { method: "POST", query: "sheet=Registrations", headers: { Cookie: ADMIN_COOKIE }, body: { data: candidate({ name: "Alice A", phone, speak: "12:00" }) } });
   assert.equal(first.status, 201);
-  const second = await call(env, { method: "POST", query: "sheet=Registrations", body: { data: candidate({ name: "Alice A", phone, speak: "14:00" }) } });
+  const second = await call(env, { method: "POST", query: "sheet=Registrations", headers: { Cookie: ADMIN_COOKIE }, body: { data: candidate({ name: "Alice A", phone, speak: "14:00" }) } });
   assert.equal(second.status, 200);
   assert.equal(second.json.updated, 1);
   assert.equal(second.json.candidateNumber, first.json.candidateNumber);
@@ -366,8 +367,8 @@ test("one phone number can hold two different people", async () => {
   const env = makeEnv({ Settings: settingsSeed(), Registrations: [] });
   reset();
   const phone = "901777777";
-  const a = await call(env, { method: "POST", query: "sheet=Registrations", body: { data: candidate({ name: "Alice A", phone, speak: "12:00" }) } });
-  const b = await call(env, { method: "POST", query: "sheet=Registrations", body: { data: candidate({ name: "Bob B", phone, speak: "13:00" }) } });
+  const a = await call(env, { method: "POST", query: "sheet=Registrations", headers: { Cookie: ADMIN_COOKIE }, body: { data: candidate({ name: "Alice A", phone, speak: "12:00" }) } });
+  const b = await call(env, { method: "POST", query: "sheet=Registrations", headers: { Cookie: ADMIN_COOKIE }, body: { data: candidate({ name: "Bob B", phone, speak: "13:00" }) } });
   assert.equal(a.status, 201);
   assert.equal(b.status, 201);
   assert.notEqual(a.json.candidateNumber, b.json.candidateNumber);
@@ -378,9 +379,9 @@ test("one phone number can hold two different people", async () => {
 test("a speaking slot with one seat cannot be double-booked", async () => {
   const env = makeEnv({ Settings: settingsSeed(), Registrations: [] });
   reset();
-  const a = await call(env, { method: "POST", query: "sheet=Registrations", body: { data: candidate({ name: "Alice A", phone: "901888881", speak: "12:00" }) } });
+  const a = await call(env, { method: "POST", query: "sheet=Registrations", headers: { Cookie: ADMIN_COOKIE }, body: { data: candidate({ name: "Alice A", phone: "901888881", speak: "12:00" }) } });
   assert.equal(a.status, 201, a.text);
-  const b = await call(env, { method: "POST", query: "sheet=Registrations", body: { data: candidate({ name: "Bob B", phone: "901888882", speak: "12:00" }) } });
+  const b = await call(env, { method: "POST", query: "sheet=Registrations", headers: { Cookie: ADMIN_COOKIE }, body: { data: candidate({ name: "Bob B", phone: "901888882", speak: "12:00" }) } });
   assert.equal(b.status, 409, "second candidate must be refused");
   assert.equal(b.json.error, "SPEAKING_SLOT_FULL");
   const rows = await env.MOCK_DB.get("Registrations", "json");
@@ -391,9 +392,9 @@ test("a candidate holding a seat is not blocked by their own seat when re-regist
   const env = makeEnv({ Settings: settingsSeed(), Registrations: [] });
   reset();
   const phone = "901888883";
-  const a = await call(env, { method: "POST", query: "sheet=Registrations", body: { data: candidate({ name: "Alice A", phone, speak: "12:00" }) } });
+  const a = await call(env, { method: "POST", query: "sheet=Registrations", headers: { Cookie: ADMIN_COOKIE }, body: { data: candidate({ name: "Alice A", phone, speak: "12:00" }) } });
   assert.equal(a.status, 201);
-  const again = await call(env, { method: "POST", query: "sheet=Registrations", body: { data: candidate({ name: "Alice A", phone, speak: "12:00" }) } });
+  const again = await call(env, { method: "POST", query: "sheet=Registrations", headers: { Cookie: ADMIN_COOKIE }, body: { data: candidate({ name: "Alice A", phone, speak: "12:00" }) } });
   assert.equal(again.status, 200, again.text);
   const rows = await env.MOCK_DB.get("Registrations", "json");
   assert.equal(rows.length, 1);
@@ -402,11 +403,11 @@ test("a candidate holding a seat is not blocked by their own seat when re-regist
 
 test("main session capacity is enforced", async () => {
   const cfg = [{ ...SESSION_CONFIG[0], mainSeats: 1 }];
-  const env = makeEnv({ Settings: { session_config: JSON.stringify(cfg), test_date: "" }, Registrations: [] });
+  const env = makeEnv({ Settings: settingsSeed({ session_config: JSON.stringify(cfg) }), Registrations: [] });
   reset();
-  const a = await call(env, { method: "POST", query: "sheet=Registrations", body: { data: candidate({ name: "Alice A", phone: "901888884", speak: "12:00" }) } });
+  const a = await call(env, { method: "POST", query: "sheet=Registrations", headers: { Cookie: ADMIN_COOKIE }, body: { data: candidate({ name: "Alice A", phone: "901888884", speak: "12:00" }) } });
   assert.equal(a.status, 201, a.text);
-  const b = await call(env, { method: "POST", query: "sheet=Registrations", body: { data: candidate({ name: "Bob B", phone: "901888885", speak: "13:00" }) } });
+  const b = await call(env, { method: "POST", query: "sheet=Registrations", headers: { Cookie: ADMIN_COOKIE }, body: { data: candidate({ name: "Bob B", phone: "901888885", speak: "13:00" }) } });
   assert.equal(b.status, 409);
   assert.equal(b.json.error, "SESSION_FULL");
 });
@@ -747,7 +748,7 @@ test("requests without a known sheet are refused, not passed to Apps Script", as
 test("every Apps Script call carries the shared secret", async () => {
   const env = makeEnv({ Settings: settingsSeed(), Registrations: [] });
   reset();
-  await call(env, { method: "POST", query: "sheet=Registrations", body: { data: candidate({ phone: "901212121" }) } });
+  await call(env, { method: "POST", query: "sheet=Registrations", headers: { Cookie: ADMIN_COOKIE }, body: { data: candidate({ phone: "901212121" }) } });
   const calls = gasCalls();
   assert.ok(calls.length > 0);
   for (const c of calls) assert.equal(c.secret, TEST_GAS_SECRET);
@@ -759,7 +760,7 @@ test("every Apps Script call carries the shared secret", async () => {
 test("a registration mirrors the whole sheet with the phone as text", async () => {
   const env = makeEnv({ Settings: settingsSeed(), Registrations: [] });
   reset();
-  const res = await call(env, { method: "POST", query: "sheet=Registrations", body: { data: candidate({ name: "Ali V", phone: "901234500" }) } });
+  const res = await call(env, { method: "POST", query: "sheet=Registrations", headers: { Cookie: ADMIN_COOKIE }, body: { data: candidate({ name: "Ali V", phone: "901234500" }) } });
   assert.equal(res.status, 201);
   const mirrors = gasCalls().filter((c) => c.method === "REPLACE" && c.sheet === "Registrations");
   assert.ok(mirrors.length >= 1, "sheet mirror sent");
@@ -932,7 +933,7 @@ test("candidate numbers from earlier tests are never issued again", async () => 
   const realRandom = Math.random;
   Math.random = () => (picks.length ? picks.shift() : realRandom());
   try {
-    const res = await call(env, { method: "POST", query: "sheet=Registrations", body: { data: candidate({ phone: "901999000" }) } });
+    const res = await call(env, { method: "POST", query: "sheet=Registrations", headers: { Cookie: ADMIN_COOKIE }, body: { data: candidate({ phone: "901999000" }) } });
     assert.equal(res.json.candidateNumber, "444444");
   } finally {
     Math.random = realRandom;
@@ -986,7 +987,7 @@ test("the payment reminder is not repeated when a scheduled reminder fires the s
 test("the private link code confirms the registration and links the chat", async () => {
   const env = makeEnv({ Settings: settingsSeed(), Registrations: [] });
   reset();
-  const res = await call(env, { method: "POST", query: "sheet=Registrations", body: { data: candidate({ name: "Tok En", phone: "901313131" }) } });
+  const res = await call(env, { method: "POST", query: "sheet=Registrations", headers: { Cookie: ADMIN_COOKIE }, body: { data: candidate({ name: "Tok En", phone: "901313131" }) } });
   assert.match(res.json.linkToken, /^k[A-Za-z0-9]{20}$/);
   await botSays(env, 4242, "/start " + res.json.linkToken);
   const rows = await env.MOCK_DB.get("Registrations", "json");

@@ -11,7 +11,7 @@
     // Links from before this page existed led here for registration and for the staff.
     if (/^#(\/admin|\/history|step\d)/.test(location.hash)) location.replace("/register" + location.hash);
     // Whoever has an account goes to "My test"; this page is for newcomers.
-    else try { if (localStorage.getItem("mf-in")) location.replace("/register"); } catch (e) {}
+    else try { if (localStorage.getItem("mf-in")) location.replace(localStorage.getItem("mf-t") ? "/teacher" : "/register"); } catch (e) {}
     // Phones and small tablets get a short page of its own kind (see "phone" in home.css and home.js).
     document.documentElement.className = matchMedia("(max-width: 900px), (max-height: 500px)").matches ? "js phone" : "js";
   </script>

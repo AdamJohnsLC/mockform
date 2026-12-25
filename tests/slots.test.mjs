@@ -220,7 +220,7 @@ const seat = (cn, name, phone, session, speak, more = {}) => ({ CandidateNumber:
 const two = (rows, more = {}) => world({ Settings: { ...settings, session_config: JSON.stringify(TWO), ...more }, Registrations: rows });
 const patch = (at, phone, name, data, headers = {}) => at.call("PATCH", "/api/Phone/998" + phone + "?sheet=Registrations", { data }, { "X-Candidate-Name": name, ...headers });
 const move = { Session: "09:00 (est.)", MainTime: "09:00 (est.)", SpeakingTime: "12:00 (est.)", ExamType: "Main" };
-const web = (at, name, phone, session, speak) => at.call("POST", "/api/?sheet=Registrations", { data: { Name: name, Phone: "998" + phone, School: "Other", Session: session + " (est.)", MainTime: session + " (est.)", SpeakingTime: speak + " (est.)", Timestamp: new Date().toISOString() } });
+const web = (at, name, phone, session, speak) => at.call("POST", "/api/?sheet=Registrations", { data: { Name: name, Phone: "998" + phone, School: "Other", Session: session + " (est.)", MainTime: session + " (est.)", SpeakingTime: speak + " (est.)", Timestamp: new Date().toISOString() } }, { Cookie: ADMIN_COOKIE }); // the staff at the desk
 const at = (rows, cn) => rows.find((r) => r.CandidateNumber === cn);
 
 test("a seat can't be moved into a full session", async () => {

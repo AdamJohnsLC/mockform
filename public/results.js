@@ -225,11 +225,11 @@
   }
   function board() {
     var me = show("board", 290), all = null, prev = {}, when = "", q = "", sort = "at", down = true, sig = "", opened = "", heads = {};
-    links(el("a", { href: "/register#/admin" }, "Admin"));
+    links(el("a", { href: "/teacher" }, "Marking"), el("a", { href: "/register#/admin" }, "Admin"));
     var facts = el("header", { class: "facts" }, el("h1", {}, "Results")), body = el("tbody"), empty = el("p", { class: "empty" }, "Loading…");
     var box = el("div", { class: "when", role: "group", "aria-label": "Period" });
     var search = el("input", { type: "search", placeholder: "Name, number or test", "aria-label": "Search", oninput: function () { q = search.value.trim().toLowerCase(); rows(); } });
-    var again = el("button", { class: "btn quiet", type: "button", title: "Brings Writing, Speaking and Overall over from the Google Sheet", onclick: function () { sync(); } }, "Get teacher's marks");
+    var again = el("button", { class: "btn quiet", type: "button", title: "Brings the marks typed in the Google Sheet over now. It also happens by itself every hour", onclick: function () { sync(); } }, "Get teacher's marks");
     [["today", "Today"], ["week", "7 days"], ["all", "All"]].forEach(function (x) { box.append(el("button", { type: "button", onclick: function () { when = x[0]; rows(); }, "data-w": x[0] }, x[1])); });
     var tr = el("tr");
     [["name", "Candidate"], ["at", "Test"]].concat(SKILLS.concat("overall").map(function (s) { return [s, NAMES[s]]; })).forEach(function (x) {

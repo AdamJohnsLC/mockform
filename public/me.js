@@ -11,6 +11,9 @@
   function tests() { return names().length > 1 ? data.tests.filter(function (t) { return t.name === who; }) : data.tests; }
   function people() { var n = names(); return n.length < 2 ? "" : '<div class="who" role="group" aria-label="Whose tests">' + n.map(function (x) { return '<button type="button" aria-pressed="' + (x === who) + '" data-who="' + esc(x) + '">' + esc(x) + "</button>"; }).join("") + "</div>"; }
 
+  // Writing and Speaking come from a teacher, usually within days.
+  function waits(x, s) { return (s === "writing" || s === "speaking") && x.state !== "taking" && !/^\d/.test(x[s]) && (/^\d/.test(x.listening) || /^\d/.test(x.reading)) && Date.now() - Date.parse(x.at) < 14 * 864e5; }
+
   // ---------- Results ----------
   function results() {
     var t = data.test, seat = data.seats[0], list = tests(), date = esc((t.weekday ? t.weekday + ", " : "") + t.date);
@@ -19,7 +22,7 @@
     return "<h1>Your results</h1>" + people() + (list.length ? '<ul class="tests">' + list.map(function (x) {
       return "<li><h2>" + esc(x.test) + "<small>" + esc(x.state === "taking" ? "Being taken now" : day(x.at)) + "</small></h2>" + ALL.map(function (s) {
         var in1 = "<span>" + NAME[s] + "</span><b>" + band(x[s]) + "</b>";
-        return Breakdown.has(x, s) ? '<a class="cell" href="#' + [x.cn, x.testId, s].map(encodeURIComponent).join("/") + '" aria-label="' + NAME[s] + " " + band(x[s]) + ', see the stats">' + in1 + "<em>See stats</em></a>" : '<div class="cell">' + in1 + "</div>";
+        return Breakdown.has(x, s) ? '<a class="cell" href="#' + [x.cn, x.testId, s].map(encodeURIComponent).join("/") + '" aria-label="' + NAME[s] + " " + band(x[s]) + ', see the stats">' + in1 + "<em>See stats</em></a>" : '<div class="cell">' + in1 + (waits(x, s) ? "<em>Not marked yet</em>" : "") + "</div>";
       }).join("") + "</li>";
     }).join("") + "</ul>" + (list.some(function (x) { return !x.marks && x.state !== "taking"; }) ? '<p class="quiet">Tests without “See stats” were taken before question stats existed. Only their bands were kept.</p>' : "")
       : '<div class="empty"><h2>No results yet</h2>' + book + (data.phone ? "" : '<p class="quiet">Took a test before? <a data-telegram href="https://t.me/ajmockbot?start=results" target="_blank" rel="noopener">Confirm your phone number in the bot</a> to find it.</p>') + "</div>");
@@ -109,7 +112,12 @@
 
   function load() {
     Account.ask("me").then(function (r) {
-      if (r.ok) { r.tests = Stats.newest(r.tests); data = r; return draw(); }
+      if (r.ok) {
+        r.tests = Stats.newest(r.tests); data = r;
+        // The teacher's sheet is being looked at right now: new marks are here in a few seconds.
+        if (r.checking) setTimeout(again, 7000);
+        return draw();
+      }
       var out = r.error === "SIGN_IN";
       if (out && window.TgWindow) { page.innerHTML = '<div class="empty"><h1>This window is too old</h1><p>Close it and open it again from the bot.</p></div>'; page.setAttribute("aria-busy", "false"); return; }
       page.innerHTML = '<div class="empty"><h1>' + (out ? "Your own page" : "The page could not be loaded") + "</h1><p>" + (out ? "Sign in to see your results and your progress." : "Check your internet connection and try again.") + "</p>" + (out ? '<button type="button" class="go" data-signin="/me">Sign in with Telegram</button>' : '<button type="button" class="go" onclick="location.reload()">Try again</button>') + "</div>";
@@ -117,7 +125,8 @@
     });
   }
   document.addEventListener("account-in", load);
+  function again() { Account.ask("me").then(function (r) { if (!r.ok) return; r.tests = Stats.newest(r.tests); r.checking = data.checking; if (JSON.stringify(r) !== JSON.stringify(data)) { data = r; draw(true); } }); }
   // A test may be going on: the page follows it.
-  setInterval(function () { if (data && !document.hidden && data.tests.some(function (t) { return t.state === "taking"; })) Account.ask("me").then(function (r) { if (!r.ok) return; r.tests = Stats.newest(r.tests); if (JSON.stringify(r) !== JSON.stringify(data)) { data = r; draw(true); } }); }, 20000);
+  setInterval(function () { if (data && !document.hidden && data.tests.some(function (t) { return t.state === "taking"; })) again(); }, 20000);
   load();
 })();

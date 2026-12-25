@@ -137,7 +137,7 @@ test("the bot stays silent in groups", async () => {
 // ===========================================================================
 test("the first chat on a new website registration sees its results without confirming the number", async () => {
   const env = makeEnv({ Settings: settings(), Registrations: [] });
-  const res = await call(env, "POST", "/api?sheet=Registrations", { data: { Name: "Ali V", Phone: "998901234567", Session: "09:00 (est.)", SpeakingTime: "12:00 (est.)", MainTime: "09:00 (est.)" } });
+  const res = await call(env, "POST", "/api?sheet=Registrations", { data: { Name: "Ali V", Phone: "998901234567", Session: "09:00 (est.)", SpeakingTime: "12:00 (est.)", MainTime: "09:00 (est.)" } }, { Cookie: ADMIN_COOKIE });
   assert.match(await says(env, 11, "/start " + res.json.linkToken), /confirmed/i);
   env.MOCK_DB.store.set("Results", JSON.stringify([score(res.json.candidateNumber)]));
   assert.match(await says(env, 11, "My results"), /7,5/);
@@ -145,7 +145,7 @@ test("the first chat on a new website registration sees its results without conf
 
 test("repeating somebody's registration on the website does not open their results", async () => {
   const env = makeEnv({ Settings: settings(), Registrations: [row("111111", "Ali V", "901234567", { TgChats: [11] })], Results: [score("111111")] });
-  const res = await call(env, "POST", "/api?sheet=Registrations", { data: { Name: "Ali V", Phone: "998901234567", Session: "09:00 (est.)", SpeakingTime: "12:15 (est.)", MainTime: "09:00 (est.)" } });
+  const res = await call(env, "POST", "/api?sheet=Registrations", { data: { Name: "Ali V", Phone: "998901234567", Session: "09:00 (est.)", SpeakingTime: "12:15 (est.)", MainTime: "09:00 (est.)" } }, { Cookie: ADMIN_COOKIE });
   assert.match(textsTo(11).join(), /changed on the website/, "the linked chat is told");
   await says(env, 66, "/start " + res.json.linkToken);
   assert.match(textsTo(11).join(), /Another Telegram account/);
@@ -157,7 +157,7 @@ test("repeating somebody's registration on the website does not open their resul
 
 test("the client cannot mark its own registration as fresh, linked or confirmed", async () => {
   const env = makeEnv({ Settings: settings(), Registrations: [] });
-  await call(env, "POST", "/api?sheet=Registrations", { data: { Name: "Ali V", Phone: "998901234567", Session: "14:00 (est.)", TgChats: [66], Confirmed: true, CandidateNumber: "111111" } });
+  await call(env, "POST", "/api?sheet=Registrations", { data: { Name: "Ali V", Phone: "998901234567", Session: "14:00 (est.)", TgChats: [66], Confirmed: true, CandidateNumber: "111111" } }, { Cookie: ADMIN_COOKIE });
   const r = (await regs(env))[0];
   assert.equal(r.TgChats, undefined);
   assert.equal(r.Confirmed, false);

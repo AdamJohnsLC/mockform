@@ -5,9 +5,12 @@ var Account = (function () {
   var wire = "BroadcastChannel" in window ? new BroadcastChannel("mock-account") : null;
   var api = {};
   // A small mark in this browser: the front page then opens the person's own page at once.
-  function remember(yes) {
-    try { if (yes) localStorage.setItem("mf-in", "1"); else localStorage.removeItem("mf-in"); } catch (e) {}
-    Array.prototype.forEach.call(document.querySelectorAll("a.mark"), function (a) { a.setAttribute("href", window.TgWindow ? "/mini" : yes ? "/register" : "/"); });
+  function remember(yes, teacher) {
+    try {
+      if (yes) localStorage.setItem("mf-in", "1"); else localStorage.removeItem("mf-in");
+      if (teacher) localStorage.setItem("mf-t", "1"); else if (teacher === false || !yes) localStorage.removeItem("mf-t");
+    } catch (e) {}
+    Array.prototype.forEach.call(document.querySelectorAll("a.mark"), function (a) { a.setAttribute("href", window.TgWindow ? "/mini" : teacher ? "/teacher" : yes ? "/register" : "/"); });
   }
 
   // Signed out, perhaps on a shared computer: the seat and the half-filled form go too.
@@ -111,7 +114,7 @@ var Account = (function () {
   }
 
   api.info = ask("info");
-  api.info.then(function (i) { if (i.ok) remember(!!i.user); });
+  api.info.then(function (i) { if (i.ok) remember(!!i.user, !!(i.user && i.user.teacher)); });
   api.ask = function (op, body) { return ask(op, body).then(function (r) { if (r.ok && (op === "out" || op === "remove")) { remember(false); forget(); } return r; }); };
   api.signIn = signIn; api.openTelegram = openTelegram; api.closeTelegram = closeTelegram;
   api.tell = function () { if (wire) wire.postMessage("in"); };

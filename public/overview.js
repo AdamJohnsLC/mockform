@@ -3,7 +3,7 @@
 
 var ADMIN_NAV = [
   ["", [["home", "Today"]]],
-  ["People", [["students", "Registrations"], ["results", "Results"], ["candidates", "Test history"]]],
+  ["People", [["students", "Registrations"], ["results", "Results"], ["candidates", "Test history"], ["accounts", "Accounts and teachers"]]],
   ["Test day", [["deadline", "Dates"], ["sessions", "Sessions"], ["mode", "Registration type"]]],
   ["Site", [["bot", "Telegram bot"], ["backups", "Backups"]]],
 ];
@@ -37,6 +37,8 @@ var ADMIN_ACTIONS = [
   ["Payment reminder", "adminBotSubtab='reminders';adminFindGo('bot')"],
   ["Is the bot connected?", "adminBotSubtab='health';adminFindGo('bot')"],
   ["Make a backup now", "adminFindGo('backups');backupsMake()"],
+  ["Mark Writing and Speaking", "location.href='/teacher'"],
+  ["Make somebody a teacher", "adminFindGo('accounts')"],
   ["Results page", "location.href='/results'"],
 ];
 function adminFindStart() {
@@ -112,6 +114,7 @@ async function adminHomeTick() {
   if (adminActiveTab !== "home" && adminActiveTab !== "students") return;
   var jobs = [];
   if (!roster.open && !roster.busy) jobs.push(adminLoadStudents(true, true));
+  if (adminActiveTab === "home") jobs.push(seatLook());
   if (adminActiveTab === "home") jobs.push(adminApi("results").then(function (d) { homeResults = d.results; render(); }), followSeats(true).then(render));
   await Promise.all(jobs.map(function (p) { return p.catch(function () {}); }));
 }
@@ -138,7 +141,9 @@ function adminNeeds() {
   if (none) out.push([many(none, "person is not on Telegram", "people are not on Telegram"), "Reminders and results do not reach them. Call them.", "Copy phones", "adminCopyFiltered('notg')"]);
   if (silent && days !== null && days >= 0 && days <= 3) out.push([many(silent, "person has not said they will come", "people have not said they will come"), "The test is " + daysText() + ".", "Show them", "adminShow('silent')"]);
   var unmarked = (homeResults || []).filter(function (r) { return r.state === "in" && r.writing === "-" && r.stages && r.stages.done && Date.now() - Date.parse(r.at) < 14 * 864e5; }).length;
-  if (unmarked) out.push([many(unmarked, "test waits for a Writing mark", "tests wait for a Writing mark"), "Type the marks into the Google Sheet, then bring them over on the results page.", "Open results", "location.href='/results'"]);
+  if (unmarked) out.push([many(unmarked, "test waits for a Writing mark", "tests wait for a Writing mark"), "Type the bands on the marking page, or in the Google Sheet.", "Open marking", "location.href='/teacher'"]);
+  var gone = seatPlan.now ? seatPlan.now.moves.length + seatPlan.now.stuck.length : 0;
+  if (gone) out.unshift([many(gone, "person has a time that does not exist", "people have a time that does not exist"), "The timetable was changed after they registered.", "Show them", "adminSwitchTab('sessions')"]);
   return out;
 }
 

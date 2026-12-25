@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' https://telegram.org; style-src 'self' 'unsafe-inline'; font-src 'self'; connect-src 'self'; img-src 'self' data:;">
+  <meta name="robots" content="noindex">
+  <meta name="theme-color" content="#12213a">
+  <title>Marking, Mock Test</title>
+  <link rel="preload" href="/fonts/geist-variable.woff2" as="font" type="font/woff2" crossorigin>
+  <script>try{var t=localStorage.getItem('theme');document.documentElement.dataset.theme=t||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light')}catch(e){}</script>
+  <script src="/tg.js"></script>
+  <link rel="stylesheet" href="/account.css">
+  <link rel="stylesheet" href="/teacher.css">
+  <link rel="stylesheet" href="/shell.css">
+</head>
+<body>
+  <header class="bar">
+    <a class="mark" href="/">Mock Test</a>
+    <nav id="tabs" aria-label="Your pages" hidden></nav>
+    <div class="bar-side"><button type="button" id="bar-in" data-signin="/teacher" hidden>Sign in</button><button id="theme-toggle-btn" type="button" aria-label="Light or dark"></button></div>
+  </header>
+  <main id="page" tabindex="-1">
+    <div class="top"><h1>Marking</h1><p id="state" role="status"></p><button type="button" id="undo" hidden>Undo</button></div>
+    <div class="tools" id="tools" hidden>
+      <input id="find" type="search" placeholder="Name or number" aria-label="Find a candidate" autocomplete="off">
+      <select id="day" aria-label="Test day"></select>
+      <div class="show" role="group" aria-label="Show"><button type="button" data-show="todo"></button><button type="button" data-show="all"></button></div>
+    </div>
+    <div class="split"><div id="sheet"><div class="load" aria-label="Loading"><i></i><i></i><i></i><i></i></div></div>
+      <aside id="paper" aria-label="What the candidate wrote" hidden></aside></div>
+  </main>
+  <noscript><p style="padding:40px">This page needs JavaScript.</p></noscript>
+  <script src="/account.js"></script>
+  <script src="/shell.js"></script>
+  <script src="/teacher.js"></script>
+</body>
+</html>
