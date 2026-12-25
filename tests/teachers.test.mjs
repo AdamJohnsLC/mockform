@@ -11,7 +11,7 @@ import { adminCookie } from "./signed-in.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url)), dir = await mkdtemp(path.join(tmpdir(), "mock-teachers-"));
 await writeFile(path.join(dir, "worker.mjs"), await readFile(path.join(HERE, "..", "worker.js"), "utf8"));
-for (const f of ["auth.js", "marking.js", "backup.js"]) await writeFile(path.join(dir, f), await readFile(path.join(HERE, "..", f), "utf8"));
+for (const f of ["auth.js", "marking.js", "report.js", "backup.js"]) await writeFile(path.join(dir, f), await readFile(path.join(HERE, "..", f), "utf8"));
 const mod = await import(pathToFileURL(path.join(dir, "worker.mjs")).href);
 const O = "https://app.test", TOKEN = "1:x", HASH = "a".repeat(64), ADMIN = { Cookie: await adminCookie(HASH) }, DAY = 864e5;
 
@@ -262,6 +262,28 @@ async function school(more = {}) {
   const on = (id, v) => s.call("POST", "/api/admin/teacher", { id, on: v }, ADMIN), mark = (h, ...m) => s.call("POST", "/api/teacher/mark", { marks: m.map(([cn, testId, field, band]) => ({ cn, testId, field, band })) }, h);
   return Object.assign(s, { on, mark, T: tg(900, "Teacher") });
 }
+test("a result file: from the site's own store to the bot, the teacher and the account, without Drive", async () => {
+  const s = await school(), real = globalThis.fetch, up = [], asked = []; await s.on(900, true);
+  s.kv.set("testkey:test-1", JSON.stringify({ testId: "test-1", listening: Object.fromEntries(Array.from({ length: 40 }, (_, i) => [i + 1, "word" + (i + 1)])) }));
+  globalThis.fetch = async (u, i) => {
+    if (i.body instanceof FormData) { up.push({ chat: i.body.get("chat_id"), name: i.body.get("document").name, html: await i.body.get("document").text() }); return new Response(JSON.stringify({ ok: true, result: { document: { file_id: "F1" } } })); }
+    const b = JSON.parse(i.body); if (b.action || b.html) asked.push(b.action || "save"); return b.html ? new Response(JSON.stringify({ ok: true })) : real(u, i);
+  };
+  try {
+    const paper = { CandidateNumber: "100001", TestID: "test-1", AttemptID: "aaaaaaaa-1", First: "Ali", Last: "V", Answers: { listening: { answers: { 1: "word1" } } }, Writing: { task1: "My first essay", task2: "My second essay" } };
+    assert.equal((await s.call("POST", "/api/results/report", paper)).json.ok, true); assert.deepEqual(asked, ["save"]);
+    const ali = tg(100001, "Ali"), ask = () => s.call("POST", "/api/tg/document", { cn: "100001" }, ali);
+    assert.equal((await ask()).status, 200); assert.equal(up.length, 1); assert.equal(up[0].chat, "100001"); assert.match(up[0].name, /^IELTS_100001_Ali_V_L1_R0_/); assert.match(up[0].html, /My second essay/);
+    sent.length = 0; await ask(); assert.equal(up.length, 1, "the second time Telegram has it already"); assert.equal(sent[0].document, "F1");
+    await s.call("POST", "/api/results/report", { ...paper, AttemptID: "aaaaaaaa-2", Writing: { task1: "Newer" } }); await ask(); assert.equal(up.length, 2); assert.match(up[1].html, /Newer/);
+    assert.match((await s.call("GET", "/api/teacher/paper?cn=100001&test=test-1", null, s.T)).json.html, /Newer/);
+    assert.equal((await s.call("GET", "/api/account/me", null, ali)).json.tests.find((t) => t.testId === "test-1").file, true);
+    const page = (cn, h) => mod.default.fetch(new Request(O + "/api/account/file?cn=" + cn + "&test=test-1", { headers: h }), s.env, { waitUntil() {} });
+    const mine = await page("100001", ali); assert.equal(mine.status, 200); assert.match(await mine.text(), /Newer/); assert.match(mine.headers.get("Content-Security-Policy"), /^sandbox allow-scripts/);
+    assert.equal((await page("100001", tg(100002, "Bek"))).status, 403, "nobody else's"); assert.equal((await page("100001", {})).status, 401);
+    assert.ok(!asked.includes("search") && !asked.includes("getFile"), "Drive was not asked");
+  } finally { globalThis.fetch = real; }
+});
 test("the admin sees the accounts and switches a teacher on and off", async () => {
   const s = await school();
   assert.equal((await s.call("GET", "/api/admin/accounts")).status, 403); assert.equal((await s.call("POST", "/api/admin/teacher", { id: 900, on: true }, s.T)).status, 403);

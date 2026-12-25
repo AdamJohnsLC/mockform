@@ -20,7 +20,7 @@ main { padding: 0 clamp(16px, 3.6vw, 56px) 60px; }
 table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
 th { position: sticky; top: 64px; z-index: 5; height: 42px; padding: 0 12px; border-bottom: 1px solid var(--line); background: var(--head); box-shadow: 0 1px 0 var(--line); color: var(--soft); font-size: 14.5px; font-weight: 560; text-align: center; white-space: nowrap; } th:first-child { text-align: left; padding: 0 0 0 4px; } th button { height: 42px; padding: 0 10px; border: 0; background: none; color: inherit; font-weight: inherit; } th button:hover, th[aria-sort] button { color: var(--ink); } th[aria-sort] button::after { content: " ↓"; } th[aria-sort=descending] button::after { content: " ↑"; }
 td { height: 54px; padding: 0 12px; border-top: 1px solid var(--line); text-align: center; } td + td, th + th { border-left: 1px solid var(--line); } tr:first-child td { border-top: 0; } tbody tr:hover td { background: var(--row); } tbody tr.on td { background: var(--cell); }
-td:first-child, td.test { text-align: left; } td strong { display: block; font-weight: 600; overflow-wrap: anywhere; } td small { display: block; color: var(--soft); font-size: 14px; line-height: 1.3; } td.o { font-weight: 660; font-size: 17px; } .none { color: var(--soft); }
+td:first-child, td.test { text-align: left; } td strong { display: block; font-weight: 600; overflow-wrap: break-word; } td small { display: block; color: var(--soft); font-size: 14px; line-height: 1.3; } td.o { font-weight: 660; font-size: 17px; } .none { color: var(--soft); }
 .sort { white-space: nowrap; } td.when { white-space: nowrap; }
 
 /* a cell to type in */

@@ -11,7 +11,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url)), dir = await mkdtemp(path.join(os.tmpdir(), "mock-safety-"));
 await writeFile(path.join(dir, "worker.mjs"), await readFile(path.join(HERE, "..", "worker.js"), "utf8"));
-for (const f of ["auth.js", "marking.js", "backup.js"]) await writeFile(path.join(dir, f), await readFile(path.join(HERE, "..", f), "utf8"));
+for (const f of ["auth.js", "marking.js", "report.js", "backup.js"]) await writeFile(path.join(dir, f), await readFile(path.join(HERE, "..", f), "utf8"));
 const mod = await import(pathToFileURL(path.join(dir, "worker.mjs")).href);
 
 const PASSWORD = "unit-test-placeholder", HASH = createHash("sha256").update(PASSWORD).digest("hex");
@@ -104,8 +104,35 @@ test("the teacher's report is made here, with the right answers, and the page on
   assert.deepEqual(r.json, { ok: true });
   const f = s.drive[0];
   assert.match(f.filename, /^IELTS_100001_Ali__b_V_L5_R0_.*\.html$/); assert.equal(f.attemptId, A);
-  assert.ok(f.html.includes("word40") && f.html.includes("One two three") && f.html.includes("5 / 40"));
-  assert.ok(!f.html.includes("<script>") && !f.html.includes("<b>V"));
+  assert.ok(f.html.includes("word40") && f.html.includes("One two three") && f.html.includes("5 of 40 right"));
+  assert.ok(!f.html.includes("<script>") && !f.html.includes("<b>V")); assert.ok(f.html.includes("&lt;script&gt;"));
+  assert.equal((f.html.match(/<script/g) || []).length, 1, "only its own script"); assert.match(f.html, /default-src 'none'/);
+  assert.ok(!/(src|href)="https?:/.test(f.html), "nothing is loaded from outside");
+});
+
+const PAPER = { CandidateNumber: "100001", TestID: "test-1", AttemptID: A, First: "Ali", Last: "Valiyev", Answers: { listening: said(5) }, Writing: { task1: "One two three", task1Question: "What does the chart show?", task2: "Four", task2Question: "Do you agree?", submittedAt: new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), new Date().getUTCDate(), 6, 5)).toISOString() } };
+const papers = (s, op, value) => s.env.ROSTER.get().fetch("https://p/", { method: "POST", body: JSON.stringify({ op, value }) }).then((r) => r.json()).then((r) => r.value);
+
+test("a hand-in is kept here: the test computer does not wait for Drive, and Drive gets its copy later", async () => {
+  const s = site(), real = globalThis.fetch; let down = true, asked = 0;
+  globalThis.fetch = async (u, o) => { if (JSON.parse(o.body).html) asked++; return down ? new Response("busy", { status: 500 }) : real(u, o); };
+  const r = await s.call("POST", "/api/results/report", PAPER); assert.deepEqual(r.json, { ok: true });
+  await new Promise((f) => setTimeout(f, 20)); assert.equal(asked, 1); assert.equal(s.drive.length, 0);
+  assert.equal((await papers(s, "paperWaiting")).length, 1, "it still has to go to Drive");
+  assert.equal((await papers(s, "paperList", ["100001"])).length, 1); assert.equal((await papers(s, "paperList", ["10000"])).length, 0);
+  // the hour comes, and Drive answers again
+  down = false; const now = Date.now; Date.now = () => now() + 5 * 60000; let jobs = [];
+  try { await mod.default.scheduled({}, s.env, { waitUntil: (p) => jobs.push(p) }); await Promise.all(jobs); } finally { Date.now = now; }
+  assert.equal(s.drive.length, 1); assert.equal(s.drive[0].attemptId, A); assert.match(s.drive[0].html, /What does the chart show\?/); assert.match(s.drive[0].html, /, 11:05</, "Tashkent time");
+  assert.equal((await papers(s, "paperWaiting")).length, 0);
+  await s.call("POST", "/api/results/report", PAPER); assert.equal((await papers(s, "paperList", ["100001"])).length, 1, "sent twice, kept once");
+});
+
+test("without the store the file goes to Drive as before", async () => {
+  const s = site(); delete s.env.ROSTER;
+  assert.equal((await s.call("POST", "/api/results/report", PAPER)).status, 200); assert.equal(s.drive.length, 1);
+  globalThis.fetch = async () => new Response("busy", { status: 500 });
+  assert.equal((await s.call("POST", "/api/results/report", PAPER)).status, 502);
 });
 
 test("signing in: the password works, its hash doesn't, and the cookie can't be made up", async () => {

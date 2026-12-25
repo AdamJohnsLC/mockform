@@ -20,7 +20,7 @@ const HOOK_SECRET = createHmac("sha256", "mock-webhook").update(TOKEN).digest("h
 
 const dir = await mkdtemp(path.join(tmpdir(), "mock-bot-"));
 await writeFile(path.join(dir, "worker.mjs"), await readFile(path.join(HERE, "..", "worker.js"), "utf8"));
-for (const f of ["auth.js", "marking.js", "backup.js"]) await writeFile(path.join(dir, f), await readFile(path.join(HERE, "..", f), "utf8"));
+for (const f of ["auth.js", "marking.js", "report.js", "backup.js"]) await writeFile(path.join(dir, f), await readFile(path.join(HERE, "..", f), "utf8"));
 const worker = (await import(pathToFileURL(path.join(dir, "worker.mjs")).href)).default;
 
 // --- network: Telegram and the two Apps Scripts ---

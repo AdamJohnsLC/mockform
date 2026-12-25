@@ -2,7 +2,8 @@
 
 // Replace this URL once you deploy your Google Apps Script!
 import { rightPassword, newSession, sessionCookie, signedIn, guesser } from "./auth.js";
-import { markModule, reportHtml, fileSafe } from "./marking.js";
+import { markModule } from "./marking.js";
+import { reportHtml, fileSafe } from "./report.js";
 import { dailyBackup, listBackups, makeBackup, restoreBackup, PARTS } from "./backup.js";
 
 const APP_SCRIPT_URL="https://script.google.com/macros/s/AKfycbxRzENke9rtXj2GPdZU7ztYEUlim3f8n0SB_7Nas1rJ4GVOwb-y-eq_Sko28OI2kc-v/exec";
@@ -278,6 +279,7 @@ export class Roster {
     return this.state.blockConcurrencyWhile(async () => {
       try {
         const { op, key, value, seen, wrote = [], miss, guard } = await request.json();
+        if (op.startsWith("paper")) return new Response(JSON.stringify({ value: await this.paper(op, key, value) }));
         if (op === "gate") return new Response(JSON.stringify({ value: await this.gate(key, !!miss) }));
         if (op === "due") return new Response(JSON.stringify({ value: this.due(key, Number(value) || 0) }));
         if (op === "adminTry" || op === "adminOk") return new Response(JSON.stringify({ value: await this.adminGate(key, op === "adminOk") }));
@@ -300,6 +302,19 @@ export class Roster {
         return new Response(JSON.stringify({ error: String(e) }), { status: 500 });
       }
     });
+  }
+  // ---- hand-ins (see RESULT FILES): p: the marks, answers and essays; w: who has which;
+  // d: still to be copied to Drive. key = "<number>:<test>:<attempt>".
+  async paper(op, key, value) {
+    const st = this.state.storage;
+    if (op === "paperPut") { await st.put({ ["p:" + key]: value, ["w:" + key]: value.at, ["d:" + key]: value.at }); return true; }
+    if (op === "paperGet") return (await st.get("p:" + key)) || null;
+    if (op === "paperDone") { await st.delete("d:" + key); return true; }
+    if (op === "paperWaiting") return [...(await st.list({ prefix: "d:" }))].map(([k, at]) => ({ key: k.slice(2), at }));
+    // the hand-ins of these numbers, newest first
+    const out = [];
+    for (const cn of [].concat(value || [])) for (const [k, at] of await st.list({ prefix: "w:" + cn + ":" })) out.push({ key: k.slice(2), cn, testId: k.slice(2).split(":")[1], at });
+    return out.sort((a, b) => b.at - a.at);
   }
   // Has it been this long since the last time? Kept in memory only, so asking costs no write.
   due(key, ms) {
@@ -521,6 +536,7 @@ export default {
     env = withRegistrationMirror(env, ctx);
     ctx.waitUntil(handleScheduled(env, ctx));
     ctx.waitUntil(backupOfTheDay(env));
+    ctx.waitUntil(copyWaiting(env).catch((e) => console.error("Drive copies not made", String(e))));
   },
 };
 
@@ -617,7 +633,7 @@ async function handleApi(request, env, url, ctx) {
   }
 
   // POST /results/report: the answers and the writing, for the teacher's file in Drive.
-  if (subPath === "/results/report" && request.method === "POST") return handleResultReport(env, parsedBody);
+  if (subPath === "/results/report" && request.method === "POST") return handleResultReport(env, parsedBody, ctx);
 
   // POST /tests/key — answer key for one module of a platform test, handed to the
   // test page only when the student submits (the page itself never contains it).
@@ -783,23 +799,92 @@ async function markSheet(env, testId, module, sheet) {
 }
 const sheetsOf = (b) => (b.Answers && typeof b.Answers === "object" ? { listening: cleanSheet(b.Answers.listening), reading: cleanSheet(b.Answers.reading) } : null);
 
-async function handleResultReport(env, body) {
+// The day and time in Tashkent; a page that says neither gets the text it sent, as before.
+function handedIn(iso, said) {
+  const t = Date.parse(String(iso || ""));
+  return t > Date.now() - 60 * 864e5 && t < Date.now() + 864e5
+    ? new Date(t).toLocaleString("en-GB", { timeZone: "Asia/Tashkent", day: "numeric", month: "long", year: "numeric", hour: "2-digit", minute: "2-digit" }).replace(" at ", ", ")
+    : String(said || "").slice(0, 40);
+}
+// The site's own letters go into the file, so it looks the same without internet.
+let reportFontNow = "";
+async function reportFont(env) {
+  if (reportFontNow || !env.ASSETS) return reportFontNow;
+  try {
+    const r = await env.ASSETS.fetch("https://assets.local/fonts/geist-variable.woff2");
+    if (!r.ok) return "";
+    const b = new Uint8Array(await r.arrayBuffer());
+    let s = "";
+    for (let i = 0; i < b.length; i += 8192) s += String.fromCharCode.apply(null, b.subarray(i, i + 8192));
+    reportFontNow = btoa(s);
+  } catch (e) { console.warn("The result file goes without its font", String(e)); }
+  return reportFontNow;
+}
+
+// ------------------------------------------------------------
+// RESULT FILES
+// A hand-in (marks, answers, essays) is kept once, here, as plain data in its own store. The
+// file is made from it whenever somebody asks: for the bot, the teacher's page and the account.
+// That takes a moment, where asking Google Drive took many seconds. Drive still gets a copy of
+// every file, after the test computer has its answer, and again every hour until it worked.
+// Files from before this are still read from Drive.
+// ------------------------------------------------------------
+const PAPER_GIVE_UP_MS = 14 * 864e5;
+async function askPapers(env, body) {
+  const res = await env.ROSTER.get(env.ROSTER.idFromName("papers")).fetch("https://papers/", { method: "POST", body: JSON.stringify(body) });
+  if (!res.ok) throw new Error("Papers answered " + res.status);
+  return (await res.json()).value;
+}
+async function papersOf(env, cns) {
+  if (!env.ROSTER || !cns.length) return [];
+  try { return await askPapers(env, { op: "paperList", value: cns }); }
+  catch (e) { console.error("Hand-ins not read", String(e)); return []; }
+}
+async function paperFile(env, key) {
+  const p = await askPapers(env, { op: "paperGet", key });
+  return p && { name: p.filename, paper: p, html: reportHtml(Object.assign({}, p, { font: await reportFont(env) })) };
+}
+async function copyToDrive(env, key, file, here = true) {
+  const f = file || (await paperFile(env, key));
+  if (f) {
+    const p = f.paper, r = await gasCall(env, { attemptId: p.attempt, filename: p.filename, candidateNumber: p.cn, candidate: (p.first + " " + p.last).trim(), testID: p.testId, html: f.html }, env.RESULTS_UPLOAD_URL || DRIVE_RESULTS_URL);
+    if (!r.ok || !r.body || r.body.ok !== true) return false;
+  }
+  if (here) await askPapers(env, { op: "paperDone", key });
+  return true;
+}
+// Every hour: the copies that did not reach Drive.
+async function copyWaiting(env) {
+  if (!env.ROSTER) return;
+  const now = Date.now(), list = (await askPapers(env, { op: "paperWaiting" })).filter((x) => now - x.at > 2 * 60_000).sort((a, b) => a.at - b.at);
+  for (const x of list.slice(0, 10)) {
+    if (now - x.at > PAPER_GIVE_UP_MS) { console.error("No Drive copy of hand-in, given up", x.key.split(":")[0]); await askPapers(env, { op: "paperDone", key: x.key }); continue; }
+    if (!(await copyToDrive(env, x.key))) break; // Drive does not answer: next hour
+  }
+}
+
+async function handleResultReport(env, body, ctx) {
   const b = body || {}, cn = String(b.CandidateNumber || "").trim(), testId = String(b.TestID || "").trim(), attempt = String(b.AttemptID || "").trim();
   const sheets = sheetsOf(b);
   if (!isCandidateNumber(cn) || !TEST_ID.test(testId) || !/^[\w-]{8,64}$/.test(attempt) || !sheets) return jsonResp({ ok: false, error: "BAD_REQUEST" }, 400);
   const got = {};
   for (const m of ["listening", "reading"]) if (sheets[m] && !(got[m] = await markSheet(env, testId, m, sheets[m]))) return jsonResp({ ok: false, error: "NO_KEY" }, 503);
   const w = b.Writing && typeof b.Writing === "object" ? b.Writing : {}, writing = {};
-  for (const f of ["task1", "task2", "task2Question"]) if (typeof w[f] === "string") writing[f] = w[f].slice(0, 30000);
+  for (const f of ["task1", "task2", "task1Question", "task2Question"]) if (typeof w[f] === "string") writing[f] = w[f].slice(0, 30000);
   const text = (v, d) => String(v || "").trim().replace(/\s+/g, " ").slice(0, 60) || d;
   // Without internet the test page only knows the number; the registration has the name.
   const kept = b.First ? "" : String(((await candidateDirectory(env.MOCK_DB))[cn] || {}).name || "").trim().replace(/\s+/g, " ");
   const first = text(b.First || kept.split(" ")[0], "Candidate"), last = text(b.Last || kept.split(" ").slice(1).join(" "), b.First || kept ? "" : cn);
-  const html = reportHtml({ cn, first, last, testId, listening: got.listening, reading: got.reading, writing, when: String(b.Timestamp || "").slice(0, 40) });
   const stamp = new Date(Date.now() + 5 * 3600e3).toISOString().slice(0, 16).replace("T", "_").replace(":", "-");
   const filename = `IELTS_${cn}_${fileSafe(first)}_${fileSafe(last)}_L${got.listening ? got.listening.score : 0}_R${got.reading ? got.reading.score : 0}_${stamp}.html`;
-  const r = await gasCall(env, { attemptId: attempt, filename, candidateNumber: cn, candidate: (first + " " + last).trim(), testID: testId, html }, env.RESULTS_UPLOAD_URL || DRIVE_RESULTS_URL);
-  return r.ok && r.body && r.body.ok === true ? jsonResp({ ok: true }, 200) : jsonResp({ ok: false, error: "NOT_KEPT" }, 502);
+  const part = (m) => m && { score: m.score, rows: m.rows };
+  const paper = { cn, first, last, testId, attempt, filename, at: Date.now(), listening: part(got.listening), reading: part(got.reading), writing, when: handedIn(w.submittedAt, b.Timestamp) };
+  const key = [cn, testId, attempt].join(":"), file = { name: filename, paper, html: reportHtml(Object.assign({}, paper, { font: await reportFont(env) })) };
+  let stored = false;
+  try { if (env.ROSTER) stored = (await askPapers(env, { op: "paperPut", key, value: paper })) === true; } catch (e) { console.error("Hand-in not kept here", String(e)); }
+  const copy = copyToDrive(env, key, file, stored).catch((e) => { console.error("No Drive copy yet", String(e)); return false; });
+  if (stored) { if (ctx && ctx.waitUntil) ctx.waitUntil(copy); else await copy; return jsonResp({ ok: true }, 200); }
+  return (await copy) ? jsonResp({ ok: true }, 200) : jsonResp({ ok: false, error: "NOT_KEPT" }, 502); // Drive alone, as before
 }
 
 // ------------------------------------------------------------
@@ -2592,6 +2677,16 @@ async function deliverDocument(db, token, chatId, env, cn) {
   const cache = (await db.get("doc:" + cn, "json")) || {};
   const caption = "📄 Result document · candidate " + cn;
   let shown = "";
+  const own = (await papersOf(env, [cn]))[0];
+  if (own) { // kept here: made and sent at once, and from Telegram's own copy the next time
+    const id = "own:" + own.key + ":" + own.at;
+    if (cache.tg && cache.id === id) {
+      const r = await sendTelegram(token, "sendDocument", { chat_id: chatId, document: cache.tg, caption });
+      if (r && r.ok) return "sent";
+    }
+    const file = await paperFile(env, own.key);
+    if (file) return (await sendFresh(file.html, file.name, id, caption)) ? "sent" : "error";
+  }
   if (cache.tg) {
     const r = await sendTelegram(token, "sendDocument", { chat_id: chatId, document: cache.tg, caption });
     if (r && r.ok) shown = cache.id;
@@ -2628,6 +2723,7 @@ async function deliverDocument(db, token, chatId, env, cn) {
 // Fetch result files from Drive before anyone asks, so the first request is quick
 // too. Returns false when Drive did not answer.
 async function warmResultDoc(env, db, cn) {
+  if ((await papersOf(env, [cn])).length) return true; // kept here, nothing to fetch
   const cache = (await db.get("doc:" + cn, "json")) || {};
   const file = await latestDriveFile(env, cn);
   if (file === undefined) return false;
@@ -2646,9 +2742,11 @@ async function warmResultDocs(env, db, limit) {
   const since = Date.now() - 7 * 24 * 3600_000;
   const rows = (await allResultRows(db)).filter((r) => rowTime(r) > since).sort((a, b) => rowTime(b) - rowTime(a));
   const cns = rows.map((r) => String(r.CandidateNumber || "").trim()).filter((v, i, a) => isCandidateNumber(v) && a.indexOf(v) === i);
+  const here = new Set((await papersOf(env, cns)).map((p) => p.cn));
   let done = 0;
   for (const cn of cns) {
     if (done >= limit) break;
+    if (here.has(cn)) continue;
     const cache = (await db.get("doc:" + cn, "json")) || {};
     if (cache.id || (cache.none && Date.now() - cache.at < 6 * 3600_000)) continue;
     done++;
@@ -5796,7 +5894,8 @@ async function accountPage(env, user) {
   const regs = await readRegistrations(db);
   const mine = regsOfChat(regs, user.id, access.rec, (await db.get("TelegramUsers", "json")) || {});
   const nameOf = (e) => (access.dir[e.cn] && access.dir[e.cn].name) || e.name || "";
-  const own = (await resultEntries(db)).filter((e) => cns.has(e.cn)).slice(0, 60), tests = (await withMarks(env, own)).map((t, i) => Object.assign(t, { name: nameOf(own[i]) }));
+  const own = (await resultEntries(db)).filter((e) => cns.has(e.cn)).slice(0, 60), files = new Set((await papersOf(env, [...new Set(own.map((e) => e.cn))])).map((p) => p.cn + "|" + p.testId));
+  const tests = (await withMarks(env, own)).map((t, i) => Object.assign(t, { name: nameOf(own[i]), file: files.has(own[i].cn + "|" + own[i].testId) }));
   return { ok: true, user: { name: user.name, username: user.username, since: user.created }, phone: access.rec.p ? formatPhoneForSheet(access.rec.p) : "", test: await publicTest(db), seats: mine.map(ticketOf), tests };
 }
 
@@ -5818,6 +5917,15 @@ async function handleAccountApi(request, env, url, subPath, body, ctx) {
       if (request.headers.get("X-Telegram-Init-Data")) ctx.waitUntil(askAccounts(env, { op: "seen", user }).catch((e) => console.error("Account not kept", String(e))));
       const page = await accountPage(env, user);
       return out(Object.assign(page, { checking: await lookForMarks(env, ctx, page.tests) }));
+    }
+    // Their own answers and essays, as a page. It stands alone: nothing in it can act for them.
+    if (op === "file") {
+      const cn = String(url.searchParams.get("cn") || ""), testId = String(url.searchParams.get("test") || "");
+      if (!isCandidateNumber(cn) || (await chatAccess(db, user.id)).cns.indexOf(cn) === -1) return out({ ok: false, error: "NOT_YOURS" }, 403);
+      const p = (await papersOf(env, [cn])).find((x) => x.testId === testId), file = p && (await paperFile(env, p.key));
+      if (!file) return out({ ok: false, error: "NOT_FOUND" }, 404);
+      return new Response(file.html, { headers: { "Content-Type": "text/html;charset=utf-8", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer",
+        "Content-Disposition": 'inline; filename="' + file.name + '"', "Content-Security-Policy": "sandbox allow-scripts allow-modals allow-downloads; frame-ancestors 'none'" } });
     }
     if (op === "devices") return out({ ok: true, devices: await askAccounts(env, { op: "devices", uid: user.id, h: await sha256Text(sessionToken(request)) }) });
     return out({ ok: false, error: "UNKNOWN" }, 404);
@@ -6039,12 +6147,14 @@ async function handleTeacherApi(request, env, url, subPath, body, ctx) {
   return out({ ok: false, error: "UNKNOWN" }, 404);
 }
 
-// What the candidate wrote: the document the test computer put into Drive.
+// What the candidate wrote. A hand-in from before RESULT FILES is still in Drive only.
 async function handlePaper(env, url, out) {
   const db = env.MOCK_DB, cn = String(url.searchParams.get("cn") || ""), testId = String(url.searchParams.get("test") || "");
   if (!isCandidateNumber(cn)) return out({ ok: false, error: "BAD_REQUEST" }, 400);
   const mine = (await resultEntries(db)).filter((e) => e.cn === cn), e = mine.find((x) => x.testId === testId);
   if (!e) return out({ ok: false, error: "NOT_FOUND" }, 404);
+  const own = (await papersOf(env, [cn])).find((p) => p.testId === testId), file = own && (await paperFile(env, own.key));
+  if (file) return out({ ok: true, html: file.html });
   const cache = (await db.get("doc:" + cn, "json")) || {};
   let html = mine.length === 1 && cache.html ? await db.get("dochtml:" + cn) : null;
   if (!html) {

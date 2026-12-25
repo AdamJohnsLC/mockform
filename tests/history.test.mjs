@@ -18,7 +18,7 @@ const ADMIN_COOKIE = await adminCookie(ADMIN_HASH);
 const src = await readFile(path.join(HERE, "..", "worker.js"), "utf8");
 const dir = await mkdtemp(path.join(tmpdir(), "mock-hist-"));
 await writeFile(path.join(dir, "worker.mjs"), src);
-for (const f of ["auth.js", "marking.js", "backup.js"]) await writeFile(path.join(dir, f), await readFile(path.join(HERE, "..", f), "utf8"));
+for (const f of ["auth.js", "marking.js", "report.js", "backup.js"]) await writeFile(path.join(dir, f), await readFile(path.join(HERE, "..", f), "utf8"));
 const worker = (await import(pathToFileURL(path.join(dir, "worker.mjs")).href)).default;
 
 globalThis.fetch = async () => new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "Content-Type": "application/json" } });

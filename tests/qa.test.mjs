@@ -34,7 +34,7 @@ async function loadWorker() {
   const dir = await mkdtemp(path.join(tmpdir(), "mock-qa-"));
   const file = path.join(dir, "worker.mjs");
   await writeFile(file, src);
-  for (const f of ["auth.js", "marking.js", "backup.js"]) await writeFile(path.join(dir, f), await readFile(path.join(HERE, "..", f), "utf8"));
+  for (const f of ["auth.js", "marking.js", "report.js", "backup.js"]) await writeFile(path.join(dir, f), await readFile(path.join(HERE, "..", f), "utf8"));
   const mod = await import(pathToFileURL(file).href);
   return mod.default;
 }

@@ -16,7 +16,7 @@ const TOKEN = "unit-test-placeholder", ADMIN_HASH = "a".repeat(64);
 const ADMIN_COOKIE = await adminCookie(ADMIN_HASH);
 const dir = await mkdtemp(path.join(tmpdir(), "mock-slots-"));
 await writeFile(path.join(dir, "worker.mjs"), await readFile(path.join(HERE, "..", "worker.js"), "utf8"));
-for (const f of ["auth.js", "marking.js", "backup.js"]) await writeFile(path.join(dir, f), await readFile(path.join(HERE, "..", f), "utf8"));
+for (const f of ["auth.js", "marking.js", "report.js", "backup.js"]) await writeFile(path.join(dir, f), await readFile(path.join(HERE, "..", f), "utf8"));
 const mod = await import(pathToFileURL(path.join(dir, "worker.mjs")).href);
 const worker = mod.default;
 globalThis.fetch = async () => new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200, headers: { "Content-Type": "application/json" } });

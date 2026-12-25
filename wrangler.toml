@@ -6,6 +6,8 @@ main = "worker.js"
 # Only public/ is served. Source code, Apps Script copies, tests and reports
 # stay private: worker.js used to be downloadable from the live site.
 directory = "./public"
+# The Worker reads the site's font from here for the results file.
+binding = "ASSETS"
 
 [[kv_namespaces]]
 binding = "MOCK_DB"

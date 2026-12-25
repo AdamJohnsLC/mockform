@@ -199,9 +199,11 @@
       var p = paper.querySelector(".say");
       if (!d.ok) { p.textContent = d.error === "NOT_YET" ? "The test computer has not sent the writing yet. It arrives a minute after the end of the test." : d.error === "OFFLINE" ? "No internet connection." : "The writing could not be loaded."; p.insertAdjacentHTML("beforeend", '<br><button type="button" class="read">Try again</button>'); p.querySelector("button").onclick = function () { closePaper(); openPaper(k); }; return; }
       papers[k] = d;
-      var f = document.createElement("iframe"); f.setAttribute("sandbox", "allow-same-origin"); f.title = "Writing of " + (r.name || r.cn); // no scripts run in it
-      f.onload = function () { try { var x = f.contentDocument, h = x.querySelector(".module-head.writing") || [].filter.call(x.querySelectorAll("h1,h2,h3"), function (e) { return /writing/i.test(e.textContent); })[0]; if (h) x.defaultView.scrollTo(0, h.getBoundingClientRect().top - 8); } catch (e) {} };
-      f.srcdoc = d.html; p.replaceWith(f);
+      var f = document.createElement("iframe"), fresh = d.html.indexOf('<html lang="en">') !== -1 && d.html.indexOf('id="writing"') !== -1; f.title = "Writing of " + (r.name || r.cn);
+      // Its copy buttons work, but it can't reach this page. An older file runs no scripts at all.
+      f.setAttribute("sandbox", fresh ? "allow-scripts" : "allow-same-origin"); if (fresh) f.setAttribute("allow", "clipboard-write");
+      if (!fresh) f.onload = function () { try { var x = f.contentDocument, h = x.querySelector(".module-head.writing") || [].filter.call(x.querySelectorAll("h1,h2,h3"), function (e) { return /writing/i.test(e.textContent); })[0]; if (h) x.defaultView.scrollTo(0, h.getBoundingClientRect().top - 8); } catch (e) {} };
+      f.srcdoc = fresh ? d.html.replace('<html lang="en">', '<html lang="en" data-open="writing">') : d.html; p.replaceWith(f);
     });
   }
 
