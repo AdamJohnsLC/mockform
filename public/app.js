@@ -575,17 +575,20 @@ function lacksSpeaking(reg) {
 }
 function seatToReg(s) {
   var slot = SLOTS.find(function (x) { return x.label === s.session || sheetTime(x.label) === s.session; });
-  var reg = { name: s.name, phone: phoneDashes(s.phone), slotLabel: slot ? slot.label : s.session, school: s.school, candidateNumber: s.cn, linkToken: "", confirmed: s.confirmed };
+  var reg = { name: s.name, phone: phoneDashes(s.phone), slotLabel: slot ? slot.label : s.session, school: s.school, candidateNumber: s.cn, linkToken: "", confirmed: s.confirmed, noSeat: s.noSeat || "" };
   if (slot) reg.slotId = slot.id;
   if (registrationMode === "regular") reg.regular = true;
-  if (s.speak) { reg.speakTime = s.speak; reg.mainTime = reg.slotLabel; reg.examType = toMin(s.speak) < toMin(reg.slotLabel) ? "speaking" : "main"; }
+  if (s.speak && reg.noSeat !== "session") { reg.speakTime = s.speak; reg.mainTime = reg.slotLabel; reg.examType = toMin(s.speak) < toMin(reg.slotLabel) ? "speaking" : "main"; }
   return reg;
 }
 // The seat belongs to the person, not to the browser it was booked in.
 function adoptSeat() {
   if (!person || !person.seats.length) return;
   var kept = getRegistration();
-  if (!kept || isStaleRegistration(kept)) saveRegistration(seatToReg(person.seats[0]));
+  if (!kept || isStaleRegistration(kept)) return saveRegistration(seatToReg(person.seats[0]));
+  // The test centre may have moved it since this browser saw it.
+  var same = person.seats.find(function (s) { return s.cn === String(kept.candidateNumber || "").trim(); });
+  if (same) saveRegistration(Object.assign(seatToReg(same), { linkToken: kept.linkToken || "", heldUntil: kept.heldUntil, instructions: kept.instructions }));
 }
 async function showSeat(cn) {
   var now = await Account.ask("me"); // it may have been changed in the bot meanwhile
@@ -1513,6 +1516,11 @@ function renderManage() {
       '</div>'
     );
   }
+  if (reg.noSeat === "session") {
+    stopTgStatusPolling();
+    return '<div class="success-screen"><div class="success-icon" style="background:#fef3c7;color:#92400e">!</div><div class="manage-title">We are sorry: you have no seat now</div>' +
+      '<div class="manage-sub">The test centre had to cancel the ' + esc(slotLabel) + " session of " + esc(reg.name) + ", and the other sessions are full. If a seat becomes free, we give it to you and write to you in Telegram.</div></div>";
+  }
   if (pending) startTgStatusPolling(reg);
   else stopTgStatusPolling();
   var cnText = String(reg.candidateNumber || reg.CandidateNumber || reg.candidatenumber || "");
@@ -1532,7 +1540,7 @@ function renderManage() {
         ? "<span>Held" + (held ? " <br>until " + held : "") + "</span>"
         : '<svg viewBox="0 0 48 48" fill="none" aria-hidden="true"><circle cx="24" cy="24" r="21"/><path d="M14 25l7 7 14-16"/></svg><span>Confirmed</span>') + "</div>" +
       "<dl>" +
-        row(reg.regular ? "Arrival" : "Test", esc(slotLabel)) + row("Speaking", esc(speakTime)) +
+        row(reg.regular ? "Arrival" : "Test", esc(slotLabel)) + row("Speaking", reg.noSeat ? "No free time yet, we write to you" : esc(speakTime)) +
         '<div class="wide"><dt>Where</dt><dd><a href="https://maps.app.goo.gl/TTibuZHDg4HzDf4E8" target="_blank" rel="noopener">24th School Branch, open the map</a></dd></div>' +
         '<div class="wide"><dt>Phone</dt><dd>+998 ' + esc(reg.phone) + "</dd></div>" +
         (reg.regular && (reg.instructions || regularConfig.instructions) ? '<div class="wide"><dt>Instructions</dt><dd>' + esc(reg.instructions || regularConfig.instructions) + "</dd></div>" : "") +

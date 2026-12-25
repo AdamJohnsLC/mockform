@@ -72,27 +72,33 @@ function seatList(list, untold) {
       (untold && untold.indexOf(m.cn) !== -1 ? '<button type="button" class="ro-btn" onclick="adminFindPerson(\'' + esc(m.cn) + "',true)\">Not told, show the phone</button>" : "") + "</li>";
   }).join("") + "</ul>";
 }
-function seatStuck(list) {
-  return list.length ? '<p class="seat-warn"><b>No free time for ' + (list.length === 1 ? "one person" : list.length + " people") + ".</b> Let speaking end later or add a teacher, or call them.</p>" + seatList(list) : "";
+// What nobody could be found a place for. told: the bot has written to them already.
+function seatStuck(list, told, untold) {
+  var part = function (l, head, what) { return l.length ? '<p class="seat-warn"><b>' + head + " for " + (l.length === 1 ? "one person" : l.length + " people") + ".</b> " + what + "</p>" + seatList(l, untold) : ""; };
+  var say = told ? "The bot apologises to them, and they get the next free one by themselves. " : "They get an apology in Telegram, and the next free one by themselves. ";
+  return part(list.filter(function (m) { return m.why === "session"; }), "No seat left", say + "To help them now, add seats to a session.") +
+    part(list.filter(function (m) { return m.why !== "session" && (!m.crowd || m.to); }), "No free speaking time", say + "To help them now, let speaking end later or add a teacher.") +
+    part(list.filter(function (m) { return m.why !== "session" && m.crowd && !m.to; }), "No other speaking time", "They keep their time, though it has more people than teachers.");
 }
+function seatSorry(p) { return p.stuck.some(function (m) { return m.why === "session" || !m.crowd || m.to; }); }
 function seatCrowd(p) { return p.moves.concat(p.stuck).some(function (m) { return m.crowd; }); }
 function seatPeople(n) { return n === 1 ? "1 person" : n + " people"; }
 function seatPlanHTML() {
   var p = seatPlan.ask, html = "";
   if (p) {
     return '<section class="seat-plan" id="seat-plan" tabindex="-1"><h2>' + (p.moves.length ? seatPeople(p.moves.length) + (p.moves.length === 1 ? " needs" : " need") + " another time" : "Some seats don't fit any more") + "</h2>" +
-      (p.moves.length ? "<p>" + (seatCrowd(p) ? "There will be fewer teachers. Whoever registered first keeps the time, the others" : "They") + " move to the nearest free time and get a message in Telegram, with a button to choose another.</p>" + seatList(p.moves) : "") + seatStuck(p.stuck) +
-      '<div class="ro-tools"><button type="button" class="ro-btn strong" onclick="adminSaveSessions(true)"' + (seatPlan.busy ? " disabled" : "") + ">" + (seatPlan.busy ? "Saving…" : p.moves.length ? "Save and tell them" : "Save anyway") + '</button><button type="button" class="ro-btn" onclick="seatPlan.ask=null;render()">Go back</button></div></section>';
+      (p.moves.length ? "<p>" + (seatCrowd(p) ? "There will be fewer teachers. Whoever registered first keeps the time, the others" : "They") + " move to the nearest free time and get a message in Telegram, with a button to choose another.</p>" + seatList(p.moves) : "") + seatStuck(p.stuck, false) +
+      '<div class="ro-tools"><button type="button" class="ro-btn strong" onclick="adminSaveSessions(true)"' + (seatPlan.busy ? " disabled" : "") + ">" + (seatPlan.busy ? "Saving…" : p.moves.length || seatSorry(p) ? "Save and tell them" : "Save anyway") + '</button><button type="button" class="ro-btn" onclick="seatPlan.ask=null;render()">Go back</button></div></section>';
   }
   var d = seatPlan.done, n = seatPlan.now;
   if (d && (d.moves.length || d.stuck.length)) {
-    var bad = d.failed.length;
+    var bad = d.failed.filter(function (cn) { return d.moves.some(function (m) { return m.cn === cn; }); }).length;
     html += '<section class="seat-plan" id="seat-plan" tabindex="-1" role="status"><h2>' + (d.moves.length ? seatPeople(d.moves.length) + (d.moves.length === 1 ? " was" : " were") + " moved" : "Nobody was moved") + "</h2>" +
-      (d.moves.length ? "<p>" + (d.left ? "Telling them now, " + d.left + " to go…" : bad ? seatPeople(d.moves.length - bad) + " got a message in Telegram. " + seatPeople(bad) + " could not be reached there: please call them." : "Everybody got a message in Telegram.") + "</p>" + seatList(d.moves, d.failed) : "") + seatStuck(d.stuck) +
+      (d.moves.length ? "<p>" + (d.left ? "Telling them now, " + d.left + " to go…" : bad ? seatPeople(d.moves.length - bad) + " got a message in Telegram. " + seatPeople(bad) + " could not be reached there: please call them." : "Everybody got a message in Telegram.") + "</p>" + seatList(d.moves, d.failed) : "") + seatStuck(d.stuck, true, d.failed) +
       '<button type="button" class="ro-btn" onclick="seatPlan.done=null;render()">Close</button></section>';
   } else if (n && (n.moves.length || n.stuck.length)) {
     html += '<section class="seat-plan"><h2>' + seatPeople(n.moves.length + n.stuck.length) + (n.moves.length + n.stuck.length === 1 ? " needs" : " need") + " another time</h2>" +
-      (n.moves.length ? "<p>" + (seatCrowd(n) ? "More people share a time than there are teachers. Move the ones who registered later" : "Their time is not in the timetable any more. Move them") + " to the nearest free time; they get a message in Telegram.</p>" + seatList(n.moves) : "") + seatStuck(n.stuck) +
+      (n.moves.length ? "<p>" + (seatCrowd(n) ? "More people share a time than there are teachers. Move the ones who registered later" : "Their time is not in the timetable any more. Move them") + " to the nearest free time; they get a message in Telegram.</p>" + seatList(n.moves) : "") + seatStuck(n.stuck, true) +
       (n.moves.length ? '<button type="button" class="ro-btn strong" onclick="seatFix()"' + (seatPlan.busy ? " disabled" : "") + ">" + (seatPlan.busy ? "Moving…" : "Move and tell them") + "</button>" : "") + "</section>";
   }
   return html;

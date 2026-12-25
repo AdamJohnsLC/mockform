@@ -130,13 +130,14 @@
     var s = sessionBy("label", t.session);
     var acts = "";
     if (!t.confirmed) acts += '<button class="strong" data-do="confirm" data-cn="' + esc(t.cn) + '">Confirm my seat</button>';
-    else if (!S.closed && !S.regular) acts += '<button data-do="change" data-cn="' + esc(t.cn) + '">Change time</button>';
+    else if (!S.closed && !S.regular && t.noSeat !== "session") acts += '<button data-do="change" data-cn="' + esc(t.cn) + '">Change time</button>';
     acts += '<button data-do="ask-cancel" data-cn="' + esc(t.cn) + '">Cancel seat</button>';
     return '<article class="ticket"><div class="t-top"><div class="t-head"><span>IELTS mock test</span><span>' + esc(S.testDate) + "</span></div>" +
       '<div class="t-name">' + esc(t.name) + '</div><div class="t-cn">' + esc(t.cn) + '</div><div class="t-cnl">Candidate number</div>' +
       (t.confirmed ? "" : '<div class="t-wait">This seat is only held for you. Confirm it now or it goes to someone else.</div>') +
+      (t.noSeat ? '<div class="t-wait">' + (t.noSeat === "session" ? "We are sorry: your session was cancelled and the others are full. If a seat becomes free, we give it to you and write to you." : "We are sorry: there is no free speaking time yet. If one becomes free, we give it to you and write to you.") + "</div>" : "") +
       '</div><div class="t-cut"></div><div class="t-low">' +
-      (s ? dayView(s, t.speak) : "<div>" + esc(S.regular && S.arrival ? "Arrive by " + S.arrival : t.session + (t.speak ? ", speaking " + t.speak : "")) + "</div>") +
+      (t.noSeat === "session" ? "" : s ? dayView(s, t.speak) : "<div>" + esc(S.regular && S.arrival ? "Arrive by " + S.arrival : t.session + (t.speak ? ", speaking " + t.speak : "")) + "</div>") +
       '<div class="t-acts">' + acts + "</div></div></article>";
   }
 

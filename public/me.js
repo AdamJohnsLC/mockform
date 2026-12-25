@@ -17,7 +17,8 @@
   // ---------- Results ----------
   function results() {
     var t = data.test, seat = data.seats[0], list = tests(), date = esc((t.weekday ? t.weekday + ", " : "") + t.date);
-    var book = seat ? "<p>Your test is on <b>" + date + "</b> at <b>" + esc(seat.session) + "</b>. The bands for Listening and Reading appear here as soon as you finish.</p>"
+    var book = seat && seat.noSeat === "session" ? "<p>We are sorry: your session was cancelled and the others are full. If a seat becomes free, we give it to you and write to you in Telegram.</p>"
+      : seat ? "<p>Your test is on <b>" + date + "</b> at <b>" + esc(seat.session) + "</b>. The bands for Listening and Reading appear here as soon as you finish.</p>"
       : "<p>The bands for Listening and Reading appear here as soon as you finish a test.</p>" + (!t.closed && t.date ? '<p><a class="go" href="/register">Register for ' + date + "</a></p>" : "");
     return "<h1>Your results</h1>" + people() + (list.length ? '<ul class="tests">' + list.map(function (x) {
       return "<li><h2>" + esc(x.test) + "<small>" + esc(x.state === "taking" ? "Being taken now" : day(x.at)) + "</small></h2>" + ALL.map(function (s) {

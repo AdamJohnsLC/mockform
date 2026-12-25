@@ -107,6 +107,7 @@ function dayChoice() {
   var c = { slot: form.slot, speak: form.speak }, reg = getRegistration();
   if (reg && (step === 3 || step === 4 || step === 7)) {
     var label = plainTime(reg.mainTime || reg.slotLabel);
+    if (reg.noSeat === "session") return { slot: null, speak: null };
     var s = SLOTS.find(function (x) { return x.id === reg.slotId || x.label === label; });
     c = { slot: s ? s.id : null, speak: plainTime(reg.speakTime) || null };
     if (step === 4 && newSlotChoice) c = { slot: newSlotChoice, speak: null };
@@ -167,6 +168,7 @@ function headline() {
   if (step === 10) return ["A new test is open", "Your details are kept. Choose a time for this test."];
   if (step === 3 && reg) {
     if (reg.expired === true) return ["Your seat was released", reg.confirmed === true ? "" : "It was not confirmed in time."];
+    if (reg.noSeat === "session") return ["Your session was cancelled", "We are sorry for this."];
     if (reg.confirmed !== true) return ["One tap left", "Your seat is held. Confirm it in Telegram to keep it."];
     if (lacksSpeaking(reg)) return ["One thing is missing", "Your seat is safe, but you have no speaking time yet."];
     var n = daysToTest();

@@ -97,7 +97,7 @@ const REG_COLUMN_ORDER = [
 ];
 // Old sync artefacts and lowercase mirrors that must not show as columns.
 const REG_HIDDEN_KEYS = [
-  "data", "PhoneText", "PendingSince", "LinkToken", "TgChats", "Fresh", "Before", "speakingtime", "maintime",
+  "data", "PhoneText", "PendingSince", "LinkToken", "TgChats", "Fresh", "Before", "NoSeat", "speakingtime", "maintime",
   "candidatenumber", "phone", "name", "session", "examtype", "school",
   "confirmed", "timestamp",
 ];
@@ -359,7 +359,7 @@ function seatTaken(next, now, guard) {
   const others = rows.filter((r) => r !== row);
   const session = (r) => (r ? plainLabel(r.Session || r.session) : ""), speak = (r) => (r ? normalizeTimeLabel(r.SpeakingTime || r.speakingtime) || "" : "");
   if (guard.main && session(row) && session(row) !== session(was) && others.filter((r) => session(r) === session(row)).length >= guard.main) return "SESSION_FULL";
-  if (guard.speak && speak(row) && speak(row) !== speak(was) && others.filter((r) => speak(r) === speak(row)).length >= guard.speak) return "SPEAKING_SLOT_FULL";
+  if (guard.speak && speak(row) && speak(row) !== speak(was) && others.filter((r) => r.NoSeat !== "session" && speak(r) === speak(row)).length >= guard.speak) return "SPEAKING_SLOT_FULL";
   return "";
 }
 function plainLabel(v) { return String(v || "").replace(/ \(est\.\)$/, "").trim(); }
@@ -3473,6 +3473,8 @@ async function sendAllReminders(db, token, opts) {
 
   var regs = await readRegistrations(db);
   if (o.only) regs = regs.filter(function (r) { return cnOf(r) === o.only; });
+  // "Come tomorrow" is wrong for somebody whose session was removed.
+  regs = regs.filter(function (r) { return r.NoSeat !== "session"; }).map(function (r) { return r.NoSeat ? Object.assign({}, r, { SpeakingTime: "", speakingtime: "" }) : r; });
   var users = (await db.get("TelegramUsers", "json")) || {};
   var botTexts = await loadBotTexts(db);
   var when = whenPhrase(settings);
@@ -4381,6 +4383,7 @@ function countSpeakingHolders(registrations, slotLabel, excludeCn) {
   if (!target) return 0;
   let held = 0;
   for (const r of registrations || []) {
+    if (r.NoSeat === "session") continue; // their session is gone, so is the talk
     const rs = normalizeTimeLabel(r.SpeakingTime || r.speakingtime);
     if (rs !== target) continue;
     if (excludeCn && String(r.CandidateNumber || r.candidatenumber || "").trim() === excludeCn) continue;
@@ -4646,7 +4649,7 @@ async function sendPaymentReminders(db, token, settings) {
   var sent = 0, failed = 0, unlinked = 0;
   var seen = {};
   for (const reg of regs) {
-    if (reg.Confirmed !== true) continue; // a held seat is not a registration yet
+    if (reg.Confirmed !== true || reg.NoSeat === "session") continue; // a held seat is not a registration yet, a removed one not any more
     var cids = regChats(users, reg);
     if (!cids.length) { unlinked++; continue; }
     var msg = renderPaymentReminderText(template, reg, settings);
@@ -4975,6 +4978,7 @@ async function handleChangeSpeakingSlot(request, env, parsedBody, ctx) {
   const formattedNewTime = newTime.indexOf("(est.)") !== -1 ? newTime : (newTime + " (est.)");
   rows[regIndex].SpeakingTime = formattedNewTime;
   rows[regIndex].speakingtime = formattedNewTime;
+  if (rows[regIndex].NoSeat === "speaking") delete rows[regIndex].NoSeat; // they found one themselves
   if (await db.put("Registrations", JSON.stringify(rows), { guard: seatGuard(settings, rows[regIndex]) })) return taken();
 
   // Update Seats KV map
@@ -5134,6 +5138,8 @@ function speakingGrid(sessions, settings) {
 // (same id). Nobody is moved after the test, or once their own time has begun.
 // Fewer teachers: where a time now has more people than teachers, whoever registered first keeps
 // it and the others move (`crowd`). With as many teachers as before, or more, nobody moves.
+// Nothing free for somebody: they are told once, with an apology, and get the next free time
+// with the hourly check. Until then the row says so in NoSeat ("session" or "speaking").
 // ============================================================
 const TIMETABLE_KEYS = ["session_config", "session_day_config", "registration_mode"];
 const poolSize = (settings) => speakingSlotTeachers(parseSessions(settings).map((s) => ({ speakingEnabled: s.speaking, teachers: s.teachers })));
@@ -5172,7 +5178,7 @@ function holdDay(was, settings, regs) {
 
 // Changes the rows in `regs` and returns {moves, stuck, changed}.
 function planSeatMoves(regs, was, settings, crowd, nowMs) {
-  const out = { moves: [], stuck: [], changed: false }, now = nowMs || Date.now(), anchor = testAnchor(settings);
+  const out = { moves: [], stuck: [], sorry: [], changed: false }, now = nowMs || Date.now(), anchor = testAnchor(settings);
   const sessions = parseSessions(settings);
   if (String(settings.registration_mode || "").trim() === "regular" || !sessions.length || (anchor && testDayIsOver(anchor, now))) return out;
   const grid = speakingGrid(sessions, settings), cap = poolSize(settings);
@@ -5196,7 +5202,7 @@ function planSeatMoves(regs, was, settings, crowd, nowMs) {
   }
   // Who keeps their speaking time, then a new one for the rest, the earliest first.
   const used = {}, lost = [], take = (t) => { if (t) used[t] = (used[t] || 0) + 1; };
-  for (const x of list) if (x.begun || x.stuck) take(x.speak);
+  for (const x of list) if (x.begun) take(x.speak);
   for (const x of list.filter((x) => x.s).sort(byAge)) {
     if (!x.s.speaking) { x.to = ""; continue; }
     if (!x.speak && !x.away) { x.to = ""; continue; } // they choose it themselves, the page asks for it
@@ -5226,6 +5232,14 @@ function planSeatMoves(regs, was, settings, crowd, nowMs) {
     const row = { cn: x.cn, name: String(x.r.Name || x.r.name || ""), from: { session: normalizeTimeLabel(x.label), speak: x.speak } };
     if (x.crowd) row.crowd = true;
     if (x.stuck) out.stuck.push(Object.assign(row, { why: x.stuck }));
+    const had = x.r.NoSeat || "", need = x.stuck === "session" ? "session" : x.stuck && (!x.crowd || plainLabel(x.r.Session || x.r.session) !== x.s.label) ? "speaking" : "";
+    if (had !== need) {
+      if (need) { x.r.NoSeat = need; out.sorry.push(row); } else delete x.r.NoSeat;
+      out.changed = true;
+      if (need) row.sorry = need;
+      else if (had === "session") row.back = true;
+    }
+    if (row.back && plainLabel(x.r.Session || x.r.session) === x.s.label && x.to === x.speak) out.moves.push(Object.assign(row, { to: row.from })); // the session is there again
     if (!x.s || (plainLabel(x.r.Session || x.r.session) === x.s.label && x.to === x.speak)) continue;
     set(x.r, x.s, x.to);
     out.changed = true;
@@ -5237,7 +5251,7 @@ function planSeatMoves(regs, was, settings, crowd, nowMs) {
 }
 
 async function applySeatMoves(env, was, settings, crowd) {
-  const db = env.MOCK_DB, moved = {};
+  const db = env.MOCK_DB, moved = {}, sorry = {};
   let stuck = [];
   // A second look: somebody may have booked one of the old times in the meantime.
   for (let round = 0; round < 2; round++) {
@@ -5246,21 +5260,30 @@ async function applySeatMoves(env, was, settings, crowd) {
     if (!plan.changed) break;
     await db.put("Registrations", JSON.stringify(regs));
     for (const m of plan.moves) moved[m.cn] = Object.assign({}, m, moved[m.cn] ? { from: moved[m.cn].from } : {});
+    for (const m of plan.sorry) sorry[m.cn] = m;
+    for (const m of plan.moves) delete sorry[m.cn];
   }
-  const moves = Object.values(moved);
-  if (!moves.length) return { moves, stuck, told: [], left: 0 };
+  const moves = Object.values(moved), sorries = Object.values(sorry);
+  if (!moves.length && !sorries.length) return { moves, stuck, sorry: [], told: [], failed: [], left: 0 };
   // Kept in the store until sent, so a message is not lost when this request is cut short.
   const waiting = (await db.get("MoveNotices", "json")) || {};
-  for (const m of moves) waiting[m.cn] = { from: waiting[m.cn] ? waiting[m.cn].from : m.from, to: m.to, at: Date.now() };
+  for (const m of moves) waiting[m.cn] = { from: waiting[m.cn] ? waiting[m.cn].from : m.from, to: m.to, at: Date.now(), ...(m.back ? { back: true } : {}) };
+  for (const m of sorries) waiting[m.cn] = { from: m.from, to: m.to || null, at: Date.now(), sorry: m.sorry };
   await db.put("MoveNotices", JSON.stringify(waiting));
-  const sent = await sendMoveNotices(env), untold = moves.filter((m) => sent.failed.includes(m.cn));
+  const sent = await sendMoveNotices(env), untold = moves.concat(sorries).filter((m) => sent.failed.includes(m.cn));
   const line = (m) => "• " + escHtml(m.name) + " · <code>" + m.cn + "</code>: " + (m.from.session !== m.to.session ? "session " + m.from.session + " → " + m.to.session + (m.to.speak ? ", " : "") : "") +
     (m.to.speak ? "speaking " + (m.from.speak && m.from.speak !== m.to.speak ? m.from.speak + " → " : "") + m.to.speak : m.from.speak ? ", no speaking" : "");
   const some = (l, f) => l.slice(0, 30).map(f).join("\n") + (l.length > 30 ? "\n… and " + (l.length - 30) + " more" : "");
-  await tellAdmins(env, "🕒 <b>" + moves.length + (moves.length === 1 ? " seat was" : " seats were") + " moved</b>\n" + (moves.some((m) => m.crowd) ? "There are fewer teachers now, so not everybody could keep their time." : "Their time is not in the timetable any more.") + "\n\n" + some(moves, line) +
+  const nowhere = sorries.filter((m) => m.sorry === "session"), silent = sorries.filter((m) => m.sorry !== "session"), who = (m) => "• " + escHtml(m.name) + " · <code>" + m.cn + "</code>, " + m.from.session + (m.from.speak ? ", speaking " + m.from.speak : "");
+  const lines = [];
+  if (moves.length) lines.push("🕒 <b>" + moves.length + (moves.length === 1 ? " seat was" : " seats were") + " moved</b>\n" + (moves.some((m) => m.crowd) ? "There are fewer teachers now, so not everybody could keep their time." : "Their time is not in the timetable any more.") + "\n\n" + some(moves, line));
+  if (nowhere.length) lines.push("😔 <b>No seat left for " + nowhere.length + (nowhere.length === 1 ? " person" : " people") + "</b>\nTheir session was removed and the others are full. They got an apology and will get the next free seat.\n\n" + some(nowhere, who));
+  if (silent.length) lines.push("😔 <b>No free speaking time for " + silent.length + (silent.length === 1 ? " person" : " people") + "</b>\nThey got an apology and will get the next free time.\n\n" + some(silent, who));
+  const older = stuck.filter((m) => !sorry[m.cn]);
+  await tellAdmins(env, lines.join("\n\n") +
     (untold.length ? "\n\n📵 <b>Not told, please call them:</b>\n" + some(untold, (m) => "• " + escHtml(m.name) + " · <code>" + m.cn + "</code>") : "") +
-    (stuck.length ? "\n\n⚠️ <b>No free time left for:</b>\n" + some(stuck, (m) => "• " + escHtml(m.name) + " · <code>" + m.cn + "</code>") : ""));
-  return { moves, stuck, told: sent.told, failed: sent.failed, left: sent.left };
+    (older.length ? "\n\n⚠️ <b>Still no free time for:</b>\n" + some(older, (m) => "• " + escHtml(m.name) + " · <code>" + m.cn + "</code>") : ""));
+  return { moves, stuck, sorry: sorries.map((m) => m.cn), told: sent.told, failed: sent.failed, left: sent.left };
 }
 
 const NOTICE_BATCH = 20;
@@ -5276,15 +5299,25 @@ async function sendMoveNotices(env) {
   const closed = registrationClosed(settings), date = testDateLabel(settings), button = closed ? null : await appButton(env, "Choose another time");
   await Promise.all(cns.map(async (cn) => {
     const row = regs.find((r) => cnOf(r) === cn), n = waiting[cn];
-    if (!row || (n.from.session === n.to.session && n.from.speak === n.to.speak)) return; // cancelled, or moved back
+    if (!row || (n.sorry ? row.NoSeat !== n.sorry : !n.back && n.from.session === n.to.session && n.from.speak === n.to.speak)) return; // cancelled, or settled meanwhile
     const change = (icon, label, a, b) => icon + " " + label + ": " + (a === b ? "<b>" + b + "</b> (as before)" : (a ? "<s>" + a + "</s> → " : "") + "<b>" + b + "</b>") + "\n";
-    const text = "🕒 <b>Your " + (n.from.session === n.to.session ? "speaking time" : "test time") + " has changed</b>\n\nThe test centre changed the timetable, and your earlier time is not free any more. We moved you to the nearest free one.\n\n" +
-      "👤 " + escHtml(row.Name || row.name || "") + "\n" + (date ? "📅 " + escHtml(date) + "\n" : "") + change("📝", "Test", n.from.session, n.to.session) +
+    const person = "👤 " + escHtml(row.Name || row.name || "") + "\n" + (date ? "📅 " + escHtml(date) + "\n" : "");
+    const text = n.sorry === "session" ? "😔 <b>We are sorry: your session was cancelled</b>\n\nThe test centre had to cancel the session you registered for, and the other sessions are full, so you have no seat now. We apologise for this.\n\n" +
+      person + "📝 Test: <s>" + n.from.session + "</s>\n" + (n.from.speak ? "🗣 Speaking: <s>" + n.from.speak + "</s>\n" : "") +
+      "\nYou don't have to do anything. If a seat becomes free, we give it to you and write to you here. If you have a question, please contact the test centre."
+      : n.sorry ? "😔 <b>We are sorry: there is no free speaking time for you</b>\n\nThe test centre changed the timetable, your earlier speaking time is gone and all the others are taken. We apologise for this.\n\n" +
+      person + change("📝", "Test", n.from.session, (n.to || n.from).session) + "🗣 Speaking: <s>" + n.from.speak + "</s>\n" +
+      "\nPlease come to your test as planned. If a speaking time becomes free, we give it to you and write to you here. If you have a question, please contact the test centre."
+      : n.back ? "🎉 <b>You have a seat again</b>\n\nThank you for waiting, and sorry once more. Your new time:\n\n" +
+      person + "📝 Test: <b>" + n.to.session + "</b>\n" + (n.to.speak ? "🗣 Speaking: <b>" + n.to.speak + "</b>\n" : "") + (button ? "\nDoes it not suit you? Choose another free time below." : "\nIf you can't come at this time, please tell the test centre.")
+      : "🕒 <b>Your " + (n.from.session === n.to.session ? "speaking time" : "test time") + " has changed</b>\n\nThe test centre changed the timetable, and your earlier time is not free any more. We moved you to the nearest free one.\n\n" +
+      person + change("📝", "Test", n.from.session, n.to.session) +
       (n.to.speak ? change("🗣", "Speaking", n.from.speak, n.to.speak) : n.from.speak ? "🗣 Speaking: not part of your session any more\n" : "") +
       (button ? "\nDoes it not suit you? Choose another free time below." : "\nIf you can't come at this time, please tell the test centre.");
+    const b = n.sorry === "session" ? { text: "I don't want to wait, cancel", callback_data: "cx:" + cn } : n.sorry ? null : button;
     let ok = false;
     for (const c of regChats(users, row)) {
-      try { const r = await sendTelegram(env.BOT_TOKEN, "sendMessage", Object.assign({ chat_id: c, text, parse_mode: "HTML" }, button ? { reply_markup: { inline_keyboard: [[button]] } } : {})); if (r && r.ok) ok = true; }
+      try { const r = await sendTelegram(env.BOT_TOKEN, "sendMessage", Object.assign({ chat_id: c, text, parse_mode: "HTML" }, b ? { reply_markup: { inline_keyboard: [[b]] } } : {})); if (r && r.ok) ok = true; }
       catch (e) { console.error("New time not told to candidate " + cn, String(e)); }
     }
     (ok ? out.told : out.failed).push(cn);
@@ -5296,7 +5329,7 @@ function ticketOf(r) {
   const strip = (v) => String(v || "").replace(/ \(est\.\)$/, "");
   return {
     cn: cnOf(r), name: String(r.Name || r.name || ""), phone: formatPhoneForSheet(r.Phone || r.phone), school: String(r.School || r.school || ""),
-    session: strip(r.Session || r.session), speak: normalizeTimeLabel(r.SpeakingTime || r.speakingtime), confirmed: r.Confirmed === true,
+    session: strip(r.Session || r.session), speak: r.NoSeat === "speaking" ? "" : normalizeTimeLabel(r.SpeakingTime || r.speakingtime), confirmed: r.Confirmed === true, noSeat: r.NoSeat || "",
   };
 }
 
@@ -5358,6 +5391,7 @@ async function saveRegistration(db, rows, usedNumbers, payload, existingRow, own
     if (payload.MainTime !== undefined) existingRow.maintime = payload.MainTime;
     existingRow.Timestamp = payload.Timestamp || new Date().toISOString();
     existingRow.CandidateNumber = cn;
+    delete existingRow.NoSeat; // they chose a time themselves
     if (!existingRow.LinkToken) existingRow.LinkToken = newLinkToken();
     if (!owner) {
       if (existingRow.Confirmed === true) existingRow.Before = seatBefore(JSON.parse(before));
@@ -5368,7 +5402,7 @@ async function saveRegistration(db, rows, usedNumbers, payload, existingRow, own
   } else {
     cn = generateUniqueCandidateNumber(rows, usedNumbers);
     // Only the server decides these, whatever the request says.
-    ["TgChats", "Attending", "Before", "candidatenumber", "confirmed"].forEach((k) => { delete payload[k]; });
+    ["TgChats", "Attending", "Before", "NoSeat", "candidatenumber", "confirmed"].forEach((k) => { delete payload[k]; });
     payload.CandidateNumber = cn;
     payload.Confirmed = false; // from the website: complete only after the bot link
     payload.PendingSince = new Date().toISOString();

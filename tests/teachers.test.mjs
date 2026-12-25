@@ -95,13 +95,17 @@ test("the admin sees who would move before anything is saved", async () => {
   assert.deepEqual(speaks(await s.rows()), { 100002: "13:00" });
   assert.equal((await s.call("POST", "/api/admin/seatcheck", { Settings: {} })).status, 403);
 });
-test("no free time left: the seat stays, the candidate is not told, the admin is", async () => {
+test("no free time left: the candidate gets one apology and the next free time, the admin knows", async () => {
   const s = site({ Registrations: [seat("100001", "Ali", "12:00"), seat("100002", "Bek", "13:00")], Settings: settings({ session_config: JSON.stringify([S({ bufferMinutes: 10 })]) }) });
   const r = await s.save({ session_day_config: JSON.stringify({ dayStart: "11:45", dayClose: "12:15", dayCloseOverride: true }) });
   assert.deepEqual(speaks(await s.rows()), { 100001: "12:00", 100002: "11:45" });
   const again = await s.save({ session_day_config: JSON.stringify({ dayStart: "12:00", dayClose: "12:15", dayCloseOverride: true }) });
   assert.equal(r.json.seats.stuck.length, 0); assert.deepEqual(again.json.seats.stuck.map((m) => [m.cn, m.why]), [["100002", "speaking"]]);
-  assert.equal(told(100002).length, 1);
+  assert.equal(told(100002).length, 2); assert.match(told(100002)[1], /We are sorry: there is no free speaking time[\s\S]*Speaking: <s>11:45<\/s>[\s\S]*come to your test as planned/);
+  assert.match(told(85075658).at(-1), /No free speaking time for 1 person/); assert.ok(!sent.at(-1).text.includes("undefined"));
+  await mark(s, { at: Date.now() - 36e5, fewer: false }); await s.cron(); await s.cron(); assert.equal(told(100002).length, 2, "said once");
+  await s.save({ session_day_config: JSON.stringify({ dayStart: "12:00", dayClose: "12:30", dayCloseOverride: true }) });
+  assert.deepEqual(speaks(await s.rows()), { 100001: "12:00", 100002: "12:15" }); assert.match(told(100002)[2], /<s>11:45<\/s> → <b>12:15<\/b>/); assert.equal((await s.rows())[1].NoSeat, undefined);
 });
 test("one examiner instead of two: the later booking moves, the first stays", async () => {
   const s = site({ Settings: settings({ session_config: JSON.stringify([S({ teachers: 2 })]) }), Registrations: [seat("100002", "Late", "12:00"), seat("100001", "First", "12:00")] });
@@ -152,6 +156,34 @@ test("a session taken away never overfills the one that stays", async () => {
   const r = await s.save({ session_config: JSON.stringify([A]) }); await s.cron();
   const at = (await s.rows()).map((x) => x.Session.slice(0, 5)); assert.equal(at.filter((x) => x === "09:00").length, 3);
   assert.deepEqual(r.json.seats.stuck.map((m) => [m.cn, m.why]), [["100004", "session"]]);
+});
+
+const twoDays = () => { const A = S({ mainSeats: 2, teachers: 2 }), B = S({ id: "main_1300", label: "13:00", mainSeats: 3, teachers: 2 }), b = (cn, name, t) => ({ ...seat(cn, name, t), Session: "13:00 (est.)", MainTime: "13:00 (est.)", ExamType: "Speaking" });
+  return { A, B, s: site({ Settings: settings({ session_config: JSON.stringify([A, B]), session_day_config: hours("18:00") }), Registrations: [seat("100001", "Ali", "12:00"), b("100003", "Vali", "10:00"), b("100004", "Gani", "10:15")] }) }; };
+test("no seat after a session was removed: one apology, no reminder, and the next free seat", async () => {
+  const { A, s } = twoDays(), r = await s.save({ session_config: JSON.stringify([A]) });
+  assert.deepEqual(r.json.seats.sorry, ["100004"]); assert.equal(told(100004).length, 1);
+  assert.match(told(100004)[0], /We are sorry: your session was cancelled[\s\S]*We apologise[\s\S]*Gani[\s\S]*<s>13:00<\/s>[\s\S]*<s>10:15<\/s>/);
+  assert.equal(sent.find((m) => m.chat_id === 100004).reply_markup.inline_keyboard[0][0].callback_data, "cx:100004");
+  assert.match(told(100003)[0], /test time has changed/); assert.match(told(85075658)[0], /1 seat was moved[\s\S]*No seat left for 1 person/);
+  await mark(s, { at: Date.now() - 36e5, fewer: false }); await s.cron(); assert.equal(told(100004).length, 1);
+  const me = (await s.call("GET", "/api/account/me", null, tg(100004, "Gani"))).json.seats[0]; assert.equal(me.noSeat, "session");
+  assert.ok(!(await s.rows()).some((x) => x.NoSeat && x.CandidateNumber !== "100004"));
+  const rem = await s.call("POST", "/api/admin/reminders", {}, ADMIN); assert.equal(rem.status, 200); assert.equal(told(100003).length, 2, "the others are reminded"); assert.equal(told(100004).filter((t) => /cancelled/.test(t)).length, told(100004).length, "nothing that says come");
+  // somebody gives a seat back
+  await s.call("DELETE", "/api/Phone/998901000011?sheet=Registrations", null, ADMIN); await s.cron();
+  const row = (await s.rows()).find((x) => x.CandidateNumber === "100004"); assert.equal(row.Session, "09:00 (est.)"); assert.equal(row.NoSeat, undefined);
+  assert.match(told(100004).at(-1), /You have a seat again[\s\S]*Test: <b>09:00<\/b>/);
+});
+test("a free speaking time chosen on the site ends the waiting", async () => {
+  const { s } = twoDays(), rows = await s.rows(); rows[1].NoSeat = "speaking"; await s.env.MOCK_DB.put("Registrations", JSON.stringify(rows));
+  const r = await s.call("POST", "/api/change-speaking-slot", { CandidateNumber: "100003", Phone: "998901000031", NewSpeakingTime: "10:45" }, ADMIN);
+  assert.equal(r.status, 200, JSON.stringify(r.json)); const row = (await s.rows()).find((x) => x.CandidateNumber === "100003"); assert.equal(row.SpeakingTime, "10:45 (est.)"); assert.equal(row.NoSeat, undefined);
+});
+test("the removed session comes back: they have their old seat and are told", async () => {
+  const { A, B, s } = twoDays(); await s.save({ session_config: JSON.stringify([A]) }); await s.save({ session_config: JSON.stringify([A, B]) });
+  const row = (await s.rows()).find((x) => x.CandidateNumber === "100004"); assert.equal(row.Session, "13:00 (est.)"); assert.equal(row.SpeakingTime, "10:15 (est.)"); assert.equal(row.NoSeat, undefined);
+  assert.equal(told(100004).length, 2); assert.match(told(100004)[1], /You have a seat again[\s\S]*<b>13:00<\/b>[\s\S]*<b>10:15<\/b>/);
 });
 
 // ------------------------------------------------------------------ the number of teachers
