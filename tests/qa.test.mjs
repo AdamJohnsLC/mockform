@@ -850,7 +850,7 @@ test("platform attempts: retries of one attempt update one row and record attemp
 });
 
 test("test keys are served only for a known test and module, and only for matching content", async () => {
-  const env = makeEnv(seeded());
+  const env = makeEnv(seeded()); env.__keysClose = Date.now() + 60000; // the real closing moment has passed
   await env.MOCK_DB.put("testkey:test-1", JSON.stringify({ contentHashes: { reading: "abc123" }, reading: { 1: "TRUE" } }));
   const ok = await call(env, { method: "POST", path: "/api/tests/key", body: { testId: "test-1", module: "reading", contentHash: "abc123" } });
   assert.equal(ok.status, 200, ok.text);
