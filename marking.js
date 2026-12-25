@@ -3,17 +3,63 @@
 // key never leaves the server.
 const L = (() => {
 function normalizeForCompare(text) {
-    return String(text).toLowerCase()
+    return String(text).normalize('NFKD').replace(/[\u0300-\u036f\u200b-\u200d\ufeff]/g, '').toLowerCase()
 .replace(/[-–—]/g, ' ')           // Hyphens/dashes to spaces
-.replace(/[.,\/#!$%\^&\*;:{}=_`~()'"]/g, '') // Strip punctuation
+.replace(/[.,\/#!$%\^&\*;:{}=_`~()'"\u2018\u2019\u201c\u201d\u02bc\u00a3\u20ac]/g, '') // Strip punctuation
 .replace(/\s{2,}/g, ' ')           // Collapse multiple spaces
 .trim();
+}
+
+function asFigures(text) {
+    const UNITS = 'one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen'.split(' ');
+    const TENS = 'twenty thirty forty fifty sixty seventy eighty ninety'.split(' ');
+    const ORDINALS = 'first second third fourth fifth sixth seventh eighth ninth tenth eleventh twelfth thirteenth fourteenth fifteenth sixteenth seventeenth eighteenth nineteenth'.split(' ');
+    const word = [...UNITS, ...TENS, 'hundred', 'thousand'].sort((a, b) => b.length - a.length).join('|');
+    const number = (run) => {
+let thousands = 0, n = 0;
+for (const w of run.replace(/^a /, 'one ').split(' ')) {
+    if (w === 'and') continue;
+    const rest = n % 100;
+    if (w === 'hundred') { if (n < 1 || n > 9) return run; n *= 100; }
+    else if (w === 'thousand') { if (n < 1 || thousands) return run; thousands = n * 1000; n = 0; }
+    else if (TENS.includes(w)) { if (rest) return run; n += (TENS.indexOf(w) + 2) * 10; }
+    else { const v = UNITS.indexOf(w) + 1; if (v > 9 ? rest : rest % 10 || rest === 10) return run; n += v; }
+}
+return String(thousands + n);
+    };
+    return String(text).normalize('NFKD').toLowerCase()
+.replace(/[\u0300-\u036f\u200b-\u200d\ufeff\u00ad\u00a3\u20ac$'"`\u2018\u2019\u201c\u201d\u02bc]/g, '')
+.replace(/[-\u2010-\u2015\u2212]/g, ' ')
+.replace(/\s+/g, ' ').trim()
+.replace(new RegExp('\\b(?:(' + TENS.join('|') + ') )?(' + ORDINALS.join('|') + ')\\b', 'g'), (all, ten, one) => {
+    const v = ORDINALS.indexOf(one) + 1;
+    if (ten && v > 9) return all;
+    return (ten ? (TENS.indexOf(ten) + 2) * 10 : 0) + v + (v === 1 ? 'st' : v === 2 ? 'nd' : v === 3 ? 'rd' : 'th');
+})
+.replace(new RegExp('\\b(?:a (?=hundred|thousand))?(?:' + word + ')(?: (?:and )?(?:' + word + '))*\\b', 'g'), number)
+.replace(/per ?cent\b|%/g, ' percent')
+.replace(/(\d)[.,](?=\d{3}(?!\d))/g, (all, d) => d)
+.replace(/(\d)[,:;](?=\d)/g, (all, d) => d + '.')
+.replace(/(\d)\.0{1,2}(?![\d.])/g, (all, d) => d)
+.replace(/(^|[^\d.])\.(?=\d)/g, (all, before) => before + '0.')
+.replace(/\.(?!\d)|[^\w.\s]|_/g, '')
+.replace(/\s+/g, '');
+}
+
+function numbersDiffer(a, b) {
+    if (!/\d/.test(a) || !/\d/.test(b)) return false;
+    const of = (text) => (asFigures(text).match(/\d+(?:\.\d+)*/g) || []).join(' ');
+    return of(a) !== of(b);
 }
 
 function checkAnswer(userRaw, keyRaw, stemCtx) {
     if (!userRaw || !keyRaw) return false;
     let user = String(userRaw).trim();
     let key = String(keyRaw).trim();
+
+    // 0. The same answer once numbers are written one way: "three pairs" = "3 pairs", "£8.30" = "8.30"
+    const plain = asFigures(user);
+    if (plain && plain === asFigures(key)) return true;
 
     // 1. TIME LOGIC: stem-aware comparison across ":", ".", ";", ".0", leading zero, 12h/24h, o'clock, worded times, and ranges
     const timeMatch = compareTimes(user, key, stemCtx);
@@ -31,8 +77,11 @@ const withOptional = key.replace(/\(([^)]+)\)/g, '$1');
 const withoutOptional = key.replace(/\(([^)]+)\)\s*/g, '');
 const variants = [withOptional, withoutOptional];
 const uNorm = normalizeForCompare(user);
-if (variants.some(v => normalizeForCompare(v) === uNorm)) return true;
+if (variants.some(v => !numbersDiffer(v, user) && (normalizeForCompare(v) === uNorm || asFigures(v) === plain))) return true;
     }
+
+    // Different numbers are never the same answer: 2.5 is not 25
+    if (numbersDiffer(user, key)) return false;
 
     // 4. NORMALIZED COMPARISON (case-insensitive, punctuation-stripped, hyphen-normalized)
     const uNorm = normalizeForCompare(user);
@@ -245,16 +294,58 @@ return null;
     if (dUser && dKey) return dUser.d === dKey.d && dUser.m === dKey.m;
     return null;
 }
-return { checkAnswer };
+return { checkAnswer, asFigures };
 })();
 
 const R = (() => {
 function normalizeText(text) {
-return String(text).toLowerCase()
+return String(text).normalize("NFKD").replace(/[\u0300-\u036f\u200b-\u200d\ufeff]/g, "").toLowerCase()
   .replace(/[-–—]/g, " ")  // Convert hyphens/dashes to spaces first
-  .replace(/[.,\/#!$%\^&\*;:{}=_`~()'"]/g, "")  // Remove punctuation (but not hyphens)
+  .replace(/[.,\/#!$%\^&\*;:{}=_`~()'"\u2018\u2019\u201c\u201d\u02bc\u00a3\u20ac]/g, "")  // Remove punctuation (but not hyphens)
   .replace(/\s{2,}/g, " ")  // Collapse multiple spaces
   .trim();
+}
+
+function asFigures(text) {
+  const UNITS = 'one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen'.split(' ');
+  const TENS = 'twenty thirty forty fifty sixty seventy eighty ninety'.split(' ');
+  const ORDINALS = 'first second third fourth fifth sixth seventh eighth ninth tenth eleventh twelfth thirteenth fourteenth fifteenth sixteenth seventeenth eighteenth nineteenth'.split(' ');
+  const word = [...UNITS, ...TENS, 'hundred', 'thousand'].sort((a, b) => b.length - a.length).join('|');
+  const number = (run) => {
+      let thousands = 0, n = 0;
+      for (const w of run.replace(/^a /, 'one ').split(' ')) {
+          if (w === 'and') continue;
+          const rest = n % 100;
+          if (w === 'hundred') { if (n < 1 || n > 9) return run; n *= 100; }
+          else if (w === 'thousand') { if (n < 1 || thousands) return run; thousands = n * 1000; n = 0; }
+          else if (TENS.includes(w)) { if (rest) return run; n += (TENS.indexOf(w) + 2) * 10; }
+          else { const v = UNITS.indexOf(w) + 1; if (v > 9 ? rest : rest % 10 || rest === 10) return run; n += v; }
+      }
+      return String(thousands + n);
+  };
+  return String(text).normalize('NFKD').toLowerCase()
+      .replace(/[\u0300-\u036f\u200b-\u200d\ufeff\u00ad\u00a3\u20ac$'"`\u2018\u2019\u201c\u201d\u02bc]/g, '')
+      .replace(/[-\u2010-\u2015\u2212]/g, ' ')
+      .replace(/\s+/g, ' ').trim()
+      .replace(new RegExp('\\b(?:(' + TENS.join('|') + ') )?(' + ORDINALS.join('|') + ')\\b', 'g'), (all, ten, one) => {
+          const v = ORDINALS.indexOf(one) + 1;
+          if (ten && v > 9) return all;
+          return (ten ? (TENS.indexOf(ten) + 2) * 10 : 0) + v + (v === 1 ? 'st' : v === 2 ? 'nd' : v === 3 ? 'rd' : 'th');
+      })
+      .replace(new RegExp('\\b(?:a (?=hundred|thousand))?(?:' + word + ')(?: (?:and )?(?:' + word + '))*\\b', 'g'), number)
+      .replace(/per ?cent\b|%/g, ' percent')
+      .replace(/(\d)[.,](?=\d{3}(?!\d))/g, (all, d) => d)
+      .replace(/(\d)[,:;](?=\d)/g, (all, d) => d + '.')
+      .replace(/(\d)\.0{1,2}(?![\d.])/g, (all, d) => d)
+      .replace(/(^|[^\d.])\.(?=\d)/g, (all, before) => before + '0.')
+      .replace(/\.(?!\d)|[^\w.\s]|_/g, '')
+      .replace(/\s+/g, '');
+}
+
+function numbersDiffer(a, b) {
+  if (!/\d/.test(a) || !/\d/.test(b)) return false;
+  const of = (text) => (asFigures(text).match(/\d+(?:\.\d+)*/g) || []).join(' ');
+  return of(a) !== of(b);
 }
 
 function isCorrect(userVal, correctVal) {
@@ -266,12 +357,19 @@ return variants.some(v => matchVariant(userRaw, u, v));
 }
 
 function matchVariant(userRaw, u, key) {
+// 0. The same answer once numbers are written one way: "three pairs" = "3 pairs", "£8.30" = "8.30"
+const plain = asFigures(userRaw);
+if (plain && plain === asFigures(key)) return true;
 // 1. Time semantics: "8:00" matches "8.00", "8 am", "8 o'clock"
 const timeMatch = compareTimes(userRaw, key);
 if (timeMatch !== null) return timeMatch;
 // 2. Date semantics: "15/3" matches "15 March", "March 15" matches "15.3", etc.
 const dateMatch = compareDates(userRaw, key);
 if (dateMatch !== null) return dateMatch;
+// Different numbers are never the same answer: 2.5 is not 25
+const optional = /\([^)]+\)/.test(key) ? [key.replace(/\(([^)]+)\)/g, "$1"), key.replace(/\(([^)]+)\)\s*/g, "")] : [];
+if (optional.some(v => !numbersDiffer(v, userRaw) && (normalizeText(v) === u || asFigures(v) === plain))) return true;
+if (numbersDiffer(key, userRaw)) return false;
 // 3. Normalised equality
 const k = normalizeText(key);
 if (u === k) return true;
@@ -985,6 +1083,17 @@ export function markModule(module, key, answers, hints) {
       rows.push({ q: i, user: said(i), correct: key[i], ok });
     }
     rows.sort((a, b) => a.q - b.q);
+  }
+  // Two blanks next to each other with the same list of answers ("in any order"): each answer
+  // counts once, so the same word in both blanks gets one mark. Letters are left out: a box cannot
+  // be ticked twice, and two questions in a row can both have the answers B and D.
+  const list = (k) => [...new Set(String(k || "").split("/").map(L.asFigures).filter(Boolean))].sort().join("/");
+  for (let i = 0; i < rows.length; i++) {
+    const mine = list(rows[i].correct);
+    if (!rows[i].ok || !mine.includes("/") || /^[a-z](\/[a-z])*$/.test(mine)) continue;
+    for (let j = i - 1; j >= 0 && list(rows[j].correct) === mine; j--) {
+      if (rows[j].ok && L.asFigures(rows[j].user) === L.asFigures(rows[i].user)) { rows[i].ok = false; break; }
+    }
   }
   const score = rows.filter((r) => r.ok).length;
   return { score, rows, band: P.formatCommaScore(P.bandText(module === "listening" ? P.LISTENING_BAND_TABLE : P.READING_BAND_TABLE, score)) };
