@@ -15,9 +15,9 @@ for (const f of ["auth.js", "marking.js", "backup.js"]) await writeFile(path.joi
 const mod = await import(pathToFileURL(path.join(dir, "worker.mjs")).href);
 globalThis.fetch = async () => new Response('{"ok":true}', { status: 200, headers: { "Content-Type": "application/json" } });
 
-const ALI = { CandidateNumber: "100001", Name: "Ali Valiyev", Phone: "+998 90 111 11 11" };
-const SIS = { CandidateNumber: "100002", Name: "Guli Valiyeva", Phone: "901111111" }; // the family phone
-const OLIM = { CandidateNumber: "100003", Name: "Olim Karimov", Phone: "902222222" };
+const ALI = { CandidateNumber: "100001", Name: "Ali Valiyev", Phone: "+998 90 111 11 11", Confirmed: true };
+const SIS = { CandidateNumber: "100002", Name: "Guli Valiyeva", Phone: "901111111", Confirmed: true }; // the family phone
+const OLIM = { CandidateNumber: "100003", Name: "Olim Karimov", Phone: "902222222", Confirmed: true };
 const ATTEMPT = "11111111-2222-4333-8444-555555555555";
 
 function site(seed = {}) {

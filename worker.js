@@ -13,7 +13,7 @@ const APP_SCRIPT_URL="https://script.google.com/macros/s/AKfycbxRzENke9rtXj2GPdZ
 const GAS_ROUTE_CLEAR = "/" + "clear";
 
 const ALLOWED_PATH =
-  /^(\/?|\/search|\/change-speaking-slot|\/telegram-status|\/results\/submit|\/results\/view|\/results\/report|\/tests\/key|\/tests\/assign|\/tg\/[a-z]+|\/account\/[a-z]+|\/Slot\/[^/?]+|\/Phone\/[^/?]+|\/Key\/[^/?]+|\/admin\/.+)(\?.*)?$/;
+  /^(\/?|\/search|\/change-speaking-slot|\/telegram-status|\/results\/submit|\/results\/view|\/results\/report|\/tests\/key|\/tests\/assign|\/tests\/candidates|\/tg\/[a-z]+|\/account\/[a-z]+|\/Slot\/[^/?]+|\/Phone\/[^/?]+|\/Key\/[^/?]+|\/admin\/.+)(\?.*)?$/;
 
 // The admin password hash lives in a Worker secret (ADMIN_PASSWORD_HASH), never
 // in source: the old hard-coded hash was readable from the live site, and the
@@ -618,6 +618,13 @@ async function handleApi(request, env, url, ctx) {
     return handleTestKey(env, parsedBody);
   }
 
+  // GET /tests/candidates — lets a test PC tell a registered number from a mistyped
+  // one while it has no internet (see WHO MAY SIT A TEST).
+  if (subPath === "/tests/candidates" && request.method === "GET") {
+    if (!env.MOCK_DB) return jsonResp({ ok: false, error: "DB not bound" }, 500);
+    return jsonResp({ ok: true, at: new Date().toISOString(), tags: await candidateTags(env.MOCK_DB) }, 200);
+  }
+
   // POST /tests/assign — which platform test this candidate sits next: never one
   // they have already taken while unseen tests remain (see CANDIDATE HISTORY).
   if (subPath === "/tests/assign" && request.method === "POST") {
@@ -775,7 +782,9 @@ async function handleResultReport(env, body) {
   const w = b.Writing && typeof b.Writing === "object" ? b.Writing : {}, writing = {};
   for (const f of ["task1", "task2", "task2Question"]) if (typeof w[f] === "string") writing[f] = w[f].slice(0, 30000);
   const text = (v, d) => String(v || "").trim().replace(/\s+/g, " ").slice(0, 60) || d;
-  const first = text(b.First, "Candidate"), last = text(b.Last, b.First ? "" : cn);
+  // Without internet the test page only knows the number; the registration has the name.
+  const kept = b.First ? "" : String(((await candidateDirectory(env.MOCK_DB))[cn] || {}).name || "").trim().replace(/\s+/g, " ");
+  const first = text(b.First || kept.split(" ")[0], "Candidate"), last = text(b.Last || kept.split(" ").slice(1).join(" "), b.First || kept ? "" : cn);
   const html = reportHtml({ cn, first, last, testId, listening: got.listening, reading: got.reading, writing, when: String(b.Timestamp || "").slice(0, 40) });
   const stamp = new Date(Date.now() + 5 * 3600e3).toISOString().slice(0, 16).replace("T", "_").replace(":", "-");
   const filename = `IELTS_${cn}_${fileSafe(first)}_${fileSafe(last)}_L${got.listening ? got.listening.score : 0}_R${got.reading ? got.reading.score : 0}_${stamp}.html`;
@@ -915,11 +924,35 @@ async function repeatWindow(db) {
   return REPEAT_WINDOW;
 }
 
+// ------------------------------------------------------------
+// WHO MAY SIT A TEST
+// Only a number that is registered now. Old numbers stay in CandidateLedger for the
+// history and for late results, but they don't open a test any more.
+async function registeredNumbers(db) {
+  const regs = (await db.get("Registrations", "json")) || [];
+  // A seat that is only held isn't a registration; one that is being changed (Before) still is.
+  return (Array.isArray(regs) ? regs : []).filter((r) => r && (r.Confirmed === true || r.Before))
+    .map((r) => String(r.CandidateNumber || r.candidatenumber || "").trim()).filter(isCandidateNumber);
+}
+
+// This list is public, so it never holds the numbers themselves: only 14 bits of each
+// one's hash. Dozens of numbers share every tag, so nobody can read the real ones out of
+// it, and still fewer than 1 in 100 wrong numbers get past a PC that has no internet.
+// platform/src/roster.js makes the same tag. Sorted, so the order says nothing either.
+async function numberTag(cn) {
+  const h = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode("mock-candidate:" + cn)));
+  return ((h[0] << 8) | h[1]) >> 2;
+}
+async function candidateTags(db) {
+  return (await Promise.all((await registeredNumbers(db)).map(numberTag))).sort((a, b) => a - b);
+}
+
 async function handleTestAssign(env, body) {
   const db = env.MOCK_DB;
   const b = body || {};
   const cn = String(b.candidateNumber || b.CandidateNumber || "").trim();
   if (!isCandidateNumber(cn)) return jsonResp({ ok: false, error: "INVALID_CANDIDATE_NUMBER" }, 400);
+  if (!(await registeredNumbers(db)).includes(cn)) return jsonResp({ ok: false, error: "NOT_REGISTERED" }, 403);
   const catalog = await loadCatalog(db);
   if (catalog.length === 0) return jsonResp({ ok: false, error: "NO_TESTS_PUBLISHED" }, 503);
   const titles = Object.fromEntries(catalog.map((t) => [String(t.id), String(t.title || t.id)]));

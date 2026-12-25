@@ -63,7 +63,13 @@ async function call(env, method, p, body, headers = {}) {
 }
 
 const CATALOG = Array.from({ length: 12 }, (_, i) => ({ id: "test-" + (i + 1), title: "Test " + (i + 1) }));
-const assign = (env, cn) => call(env, "POST", "/api/tests/assign", { candidateNumber: cn });
+// Only somebody on the registration list gets a test, so each one is registered first.
+const register = async (env, cn) => {
+  const regs = (await env.MOCK_DB.get("Registrations", "json")) || [], old = ((await env.MOCK_DB.get("CandidateLedger", "json")) || {})[cn] || {};
+  if (/^\d{6}$/.test(cn) && !regs.some((r) => r.CandidateNumber === cn)) await env.MOCK_DB.put("Registrations", JSON.stringify([...regs, { CandidateNumber: cn, Name: old.n || "", Phone: old.p || "", Confirmed: true }]));
+};
+const ask = (env, cn) => call(env, "POST", "/api/tests/assign", { candidateNumber: cn });
+const assign = async (env, cn) => { await register(env, cn); return ask(env, cn); };
 const submit = (env, cn, testId, when) => call(env, "POST", "/api/results/submit", {
   CandidateNumber: cn, Name: "Ali", Listening: "6.5", Reading: "7", TestID: testId, Timestamp: when,
 });
@@ -74,7 +80,7 @@ function seeded(extra = {}) {
   return makeEnv(Object.assign({
     TestCatalog: CATALOG,
     CandidateLedger: { 100001: { p: "901234567", n: "Ali Valiyev", d: "2026-11-01" } },
-    Registrations: [{ CandidateNumber: "100002", Name: "Ali Valiyev", Phone: "+998 90 123 45 67" }],
+    Registrations: [{ CandidateNumber: "100002", Name: "Ali Valiyev", Phone: "+998 90 123 45 67", Confirmed: true }],
   }, extra));
 }
 
@@ -131,7 +137,7 @@ test("a bank no bigger than the window still assigns, oldest first, and says so"
 });
 
 test("neighbours with no history are spread over the bank", async () => {
-  const regs = Array.from({ length: 24 }, (_, i) => ({ CandidateNumber: String(200001 + i), Phone: "9000000" + String(i).padStart(2, "0") }));
+  const regs = Array.from({ length: 24 }, (_, i) => ({ CandidateNumber: String(200001 + i), Phone: "9000000" + String(i).padStart(2, "0"), Confirmed: true }));
   const env = seeded({ Registrations: regs });
   const got = new Set();
   for (const r of regs) got.add((await assign(env, r.CandidateNumber)).json.testId);
@@ -184,4 +190,35 @@ test("organizers see who took which test; the view needs the admin hash", async 
   assert.equal(p.pending.length, 1);
   assert.equal(p.testsLeft, 10);
   assert.equal(r.json.tests.find((t) => t.id === "test-3").taken, 1);
+});
+
+test("only a number that is registered now gets a test", async () => {
+  const env = makeEnv({
+    TestCatalog: [{ id: "test-1", title: "Test 1" }],
+    CandidateLedger: { 100009: { p: "901112233", n: "Last Month" } },
+    Registrations: [
+      { CandidateNumber: "100001", Name: "In Now", Phone: "901111111", Confirmed: true },
+      { CandidateNumber: "100002", Name: "Only Held", Phone: "902222222", PendingSince: new Date().toISOString() },
+      { CandidateNumber: "100003", Name: "Moving Seat", Phone: "903333333", PendingSince: new Date().toISOString(), Before: { Session: "09:00" } },
+    ],
+  });
+  const got = async (cn) => { const r = await ask(env, cn); return [r.status, r.json.error || r.json.testId]; };
+  assert.deepEqual(await got("100001"), [200, "test-1"]);
+  assert.deepEqual(await got("100003"), [200, "test-1"]);
+  for (const cn of ["100002", "100009", "123456"]) assert.deepEqual(await got(cn), [403, "NOT_REGISTERED"], cn);
+  const kept = JSON.stringify(await env.MOCK_DB.get("TestAssignments", "json"));
+  assert.ok(!/123456|100009|902222222/.test(kept), "nothing is written for a refused number");
+});
+
+test("the list for test PCs has a tag for each registered number and nothing that identifies anybody", async () => {
+  const env = makeEnv({ Registrations: [
+    { CandidateNumber: "100001", Name: "In Now", Phone: "901111111", Confirmed: true },
+    { CandidateNumber: "100004", Name: "Also In", Phone: "904444444", Confirmed: true },
+    { CandidateNumber: "100002", Name: "Only Held", Phone: "902222222", PendingSince: new Date().toISOString() },
+  ] });
+  const { status, json } = await call(env, "GET", "/api/tests/candidates");
+  assert.equal(status, 200);
+  assert.deepEqual(Object.keys(json).sort(), ["at", "ok", "tags"]);
+  // The same tags as platform/src/roster.js in IELTS-BUILDER: a change here must be made there.
+  assert.deepEqual(json.tags, [7220, 10965]);
 });
