@@ -324,6 +324,7 @@ function normalizeDayConfig() {
   });
   if (!dayConfig.dayStart) dayConfig.dayStart = toHHMM(earliestStart);
   if (!dayConfig.dayCloseOverride) {
+    if (dayConfig.keep) lastEnd = Math.max(lastEnd, toMin(dayConfig.keep)); // the last talk somebody has booked
     dayConfig.dayClose = toHHMM(lastEnd);
   }
 }
@@ -2581,6 +2582,7 @@ async function loadSessionConfig() {
           if (d.dayStart) dayConfig.dayStart = d.dayStart;
           if (d.dayClose) dayConfig.dayClose = d.dayClose;
           dayConfig.dayCloseOverride = !!d.dayCloseOverride;
+          dayConfig.keep = d.keep || "";
         }
       } catch (e) {}
     }
@@ -3155,7 +3157,7 @@ function renderAdminPanelHTML() {
     return "<label>" + label + "<span>" + input + (unit ? "<i>" + unit + "</i>" : "") + "</span></label>";
   };
   var number = function (i, name, value, min, max) {
-    return '<input class="session-input" type="number" min="' + min + '" max="' + max + '" value="' + esc(value) + '" oninput="adminUpdateSession(' + i + ",'" + name + "',this.value)\" />";
+    return '<input class="session-input"' + (name === "teachers" ? ' data-teachers="' + i + '"' : "") + ' type="number" min="' + min + '" max="' + max + '" value="' + esc(value) + '" oninput="adminUpdateSession(' + i + ",'" + name + "',this.value)\" />";
   };
   var auto = !adminDayDraft.dayCloseOverride;
   var dayRow =
@@ -3190,7 +3192,7 @@ function renderAdminPanelHTML() {
   return (
     '<div class="admin-panel">' +
     '<div class="admin-title">Sessions</div>' +
-    '<p class="ro-note">Speaking times are worked out from these settings. Nothing changes for candidates until you press Save. Whoever then has a time that is gone is moved to the nearest free one and told in Telegram.</p>' +
+    '<p class="ro-note">Speaking times are worked out from these settings. Nothing changes for candidates until you press Save. If a time disappears, or has fewer teachers, whoever does not fit is moved to the nearest free time and told in Telegram. More teachers move nobody.</p>' +
     (seatPlan.ask ? "" : seatPlanHTML()) +
     dayRow +
     rows +
@@ -3250,6 +3252,7 @@ function renderAdminFeasibility(draft, dc) {
         if (sessionFire > lastEnd) lastEnd = sessionFire;
       }
     });
+    if (dayConfig.keep) lastEnd = Math.max(lastEnd, toMin(dayConfig.keep));
     dcEff.dayClose = toHHMM(lastEnd);
     if (!dcEff.dayStart) dcEff.dayStart = toHHMM(toMin(sorted[0].label));
   }
@@ -3420,6 +3423,16 @@ function refreshCapacityPreview() {
   }, 150);
 }
 
+// The same teachers sit there all day, so their number is one for every session with speaking.
+function sameTeachers(n, except) {
+  adminSessionDraft.forEach(function (s, i) {
+    if (i === except || s.speakingEnabled === false) return;
+    s.teachers = n;
+    var box = document.querySelectorAll(".session-input[data-teachers]");
+    for (var k = 0; k < box.length; k++) if (Number(box[k].dataset.teachers) === i) box[k].value = n;
+  });
+}
+
 function adminUpdateSession(index, field, value) {
   if (!adminSessionDraft) return;
   if (ADMIN_NUMERIC_FIELDS[field]) {
@@ -3428,6 +3441,7 @@ function adminUpdateSession(index, field, value) {
     } else {
       adminSessionDraft[index][field] = Number(value);
     }
+    if (field === "teachers" && Number(value) > 0) sameTeachers(Number(value), index);
     refreshCapacityPreview();
   } else {
     adminSessionDraft[index][field] = value;
@@ -3448,7 +3462,11 @@ function adminToggleSessionSpeaking(index) {
   if (!adminSessionDraft || !adminSessionDraft[index]) return;
   var s = adminSessionDraft[index];
   s.speakingEnabled = !(s.speakingEnabled !== false); // current OR-defaulted-true → flip
-  if (s.speakingEnabled && (!s.teachers || s.teachers < 1)) s.teachers = 1;
+  if (s.speakingEnabled) {
+    var other = adminSessionDraft.filter(function (x) { return x !== s && x.speakingEnabled !== false && x.teachers > 0; })[0];
+    if (other) s.teachers = other.teachers;
+    else if (!s.teachers || s.teachers < 1) s.teachers = 1;
+  }
   if (!s.speakingEnabled) s.teachers = 0;
   render();
 }
@@ -3668,6 +3686,7 @@ async function adminSaveSessions(sure) {
       dayConfig.dayClose = dd.dayClose;
       dayConfig.dayCloseOverride = !!dd.dayCloseOverride;
     }
+    if (savedAs && savedAs.seats) dayConfig.keep = savedAs.seats.keep || "";
 
     // Apply to live state before syncing Seats so buildSpeakingGrid uses fresh data.
     SLOTS = configToSave.map(function (s) {

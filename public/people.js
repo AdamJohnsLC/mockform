@@ -75,12 +75,13 @@ function seatList(list, untold) {
 function seatStuck(list) {
   return list.length ? '<p class="seat-warn"><b>No free time for ' + (list.length === 1 ? "one person" : list.length + " people") + ".</b> Let speaking end later or add a teacher, or call them.</p>" + seatList(list) : "";
 }
+function seatCrowd(p) { return p.moves.concat(p.stuck).some(function (m) { return m.crowd; }); }
 function seatPeople(n) { return n === 1 ? "1 person" : n + " people"; }
 function seatPlanHTML() {
   var p = seatPlan.ask, html = "";
   if (p) {
-    return '<section class="seat-plan" id="seat-plan" tabindex="-1"><h2>' + (p.moves.length ? seatPeople(p.moves.length) + (p.moves.length === 1 ? " has" : " have") + " a time that will be gone" : "Some seats don't fit any more") + "</h2>" +
-      (p.moves.length ? "<p>They move to the nearest free time and get a message in Telegram, with a button to choose another.</p>" + seatList(p.moves) : "") + seatStuck(p.stuck) +
+    return '<section class="seat-plan" id="seat-plan" tabindex="-1"><h2>' + (p.moves.length ? seatPeople(p.moves.length) + (p.moves.length === 1 ? " needs" : " need") + " another time" : "Some seats don't fit any more") + "</h2>" +
+      (p.moves.length ? "<p>" + (seatCrowd(p) ? "There will be fewer teachers. Whoever registered first keeps the time, the others" : "They") + " move to the nearest free time and get a message in Telegram, with a button to choose another.</p>" + seatList(p.moves) : "") + seatStuck(p.stuck) +
       '<div class="ro-tools"><button type="button" class="ro-btn strong" onclick="adminSaveSessions(true)"' + (seatPlan.busy ? " disabled" : "") + ">" + (seatPlan.busy ? "Saving…" : p.moves.length ? "Save and tell them" : "Save anyway") + '</button><button type="button" class="ro-btn" onclick="seatPlan.ask=null;render()">Go back</button></div></section>';
   }
   var d = seatPlan.done, n = seatPlan.now;
@@ -90,8 +91,8 @@ function seatPlanHTML() {
       (d.moves.length ? "<p>" + (d.left ? "Telling them now, " + d.left + " to go…" : bad ? seatPeople(d.moves.length - bad) + " got a message in Telegram. " + seatPeople(bad) + " could not be reached there: please call them." : "Everybody got a message in Telegram.") + "</p>" + seatList(d.moves, d.failed) : "") + seatStuck(d.stuck) +
       '<button type="button" class="ro-btn" onclick="seatPlan.done=null;render()">Close</button></section>';
   } else if (n && (n.moves.length || n.stuck.length)) {
-    html += '<section class="seat-plan"><h2>' + seatPeople(n.moves.length + n.stuck.length) + (n.moves.length + n.stuck.length === 1 ? " has" : " have") + " a time that does not exist</h2>" +
-      (n.moves.length ? "<p>The timetable was changed after they registered. Move them to the nearest free time; they get a message in Telegram.</p>" + seatList(n.moves) : "") + seatStuck(n.stuck) +
+    html += '<section class="seat-plan"><h2>' + seatPeople(n.moves.length + n.stuck.length) + (n.moves.length + n.stuck.length === 1 ? " needs" : " need") + " another time</h2>" +
+      (n.moves.length ? "<p>" + (seatCrowd(n) ? "More people share a time than there are teachers. Move the ones who registered later" : "Their time is not in the timetable any more. Move them") + " to the nearest free time; they get a message in Telegram.</p>" + seatList(n.moves) : "") + seatStuck(n.stuck) +
       (n.moves.length ? '<button type="button" class="ro-btn strong" onclick="seatFix()"' + (seatPlan.busy ? " disabled" : "") + ">" + (seatPlan.busy ? "Moving…" : "Move and tell them") + "</button>" : "") + "</section>";
   }
   return html;
@@ -106,6 +107,7 @@ async function seatDone(seats) {
   seatPlan.ask = seatPlan.now = null;
   seatPlan.done = seats && Array.isArray(seats.moves) ? Object.assign({ failed: [] }, seats) : null;
   render();
+  if (seats && seats.failed === true) { showToast("Saved, but nobody was moved yet. Press “Move and tell them”.", "error"); seatLook(); }
   var el = document.getElementById("seat-plan"); if (el) { el.scrollIntoView({ block: "center" }); el.focus({ preventScroll: true }); }
   while (seatPlan.done && seatPlan.done.left > 0) {
     try {

@@ -143,7 +143,7 @@ function adminNeeds() {
   var unmarked = (homeResults || []).filter(function (r) { return r.state === "in" && r.writing === "-" && r.stages && r.stages.done && Date.now() - Date.parse(r.at) < 14 * 864e5; }).length;
   if (unmarked) out.push([many(unmarked, "test waits for a Writing mark", "tests wait for a Writing mark"), "Type the bands on the marking page, or in the Google Sheet.", "Open marking", "location.href='/teacher'"]);
   var gone = seatPlan.now ? seatPlan.now.moves.length + seatPlan.now.stuck.length : 0;
-  if (gone) out.unshift([many(gone, "person has a time that does not exist", "people have a time that does not exist"), "The timetable was changed after they registered.", "Show them", "adminSwitchTab('sessions')"]);
+  if (gone) out.unshift([many(gone, "person needs another time", "people need another time"), "Their time is gone from the timetable, or has fewer teachers now.", "Show them", "adminSwitchTab('sessions')"]);
   return out;
 }
 

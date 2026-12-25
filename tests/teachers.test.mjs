@@ -146,6 +146,58 @@ test("many people: everybody is told once, in groups", async () => {
   assert.ok(list.every((x) => told(x.TgChats[0]).length === 1));
 });
 
+// ------------------------------------------------------------------ the number of teachers
+const teach = (n, more = {}) => JSON.stringify([S({ teachers: n, ...more })]), auto = JSON.stringify({ dayStart: "08:00", dayClose: "", dayCloseOverride: false });
+const mark = (s, v) => s.env.ROSTER.get().fetch("https://r/", { method: "POST", body: JSON.stringify({ op: "put", key: "TimetableMark", value: JSON.stringify(v) }) });
+test("three teachers become one: the first keeps the time, the others get the nearest and a message", async () => {
+  const s = site({ Settings: settings({ session_config: teach(3) }), Registrations: [seat("100003", "Third", "12:00"), seat("100001", "First", "12:00"), seat("100002", "Second", "12:00"), seat("100004", "Alone", "13:00")] });
+  const ask = (await s.call("POST", "/api/admin/seatcheck", { Settings: { session_config: teach(1) } }, ADMIN)).json;
+  assert.deepEqual(ask.moves.map((m) => [m.cn, m.to.speak, m.crowd]), [["100003", "12:15", true], ["100002", "11:45", true]]);
+  const r = await s.save({ session_config: teach(1) });
+  assert.deepEqual(speaks(await s.rows()), { 100001: "12:00", 100002: "11:45", 100003: "12:15", 100004: "13:00" });
+  assert.deepEqual([1, 2, 3, 4].map((n) => told(100000 + n).length), [0, 1, 1, 0]); assert.equal(r.json.seats.moves.length, 2);
+  assert.match(told(100002)[0], /not free any more[\s\S]*<s>12:00<\/s> → <b>11:45<\/b>/); assert.match(told(85075658)[0], /fewer teachers/);
+  sent = []; await s.cron(); assert.equal(sent.filter((m) => /has changed/.test(m.text)).length, 0);
+});
+test("three become two: only the one who doesn't fit moves", async () => {
+  const s = site({ Settings: settings({ session_config: teach(3) }), Registrations: ["100001", "100002", "100003"].map((c) => seat(c, "P" + c, "12:00")) });
+  await s.save({ session_config: teach(2) }); assert.deepEqual(speaks(await s.rows()), { 100001: "12:00", 100002: "12:00", 100003: "11:45" });
+});
+test("more teachers move nobody, also when the end of the day is worked out", async () => {
+  for (const day of [hours("14:00"), auto]) {
+    const s = site({ Settings: settings({ session_config: teach(1), session_day_config: day }), Registrations: [seat("100001", "Ali", "12:00"), seat("100002", "Bek", "13:45")] });
+    assert.equal((await s.call("POST", "/api/admin/seatcheck", { Settings: { session_config: teach(4) } }, ADMIN)).json.moves.length, 0);
+    const r = await s.save({ session_config: teach(4) }); await s.cron();
+    assert.equal(r.json.seats.moves.length, 0); assert.deepEqual(speaks(await s.rows()), { 100001: "12:00", 100002: "13:45" }); assert.equal(sent.filter((m) => /has changed|moved/.test(m.text)).length, 0);
+    // the kept end is known to the page, and that time can still be booked
+    assert.equal(r.json.seats.keep, day === auto ? "14:00" : "");
+    assert.equal((await s.call("POST", "/api/change-speaking-slot", { CandidateNumber: "100001", Phone: "998901000011", NewSpeakingTime: "13:45" })).status, 200);
+  }
+});
+test("the kept end goes away when nobody needs it", async () => {
+  const s = site({ Settings: settings({ session_config: teach(1), session_day_config: auto }), Registrations: [seat("100002", "Bek", "13:45")] });
+  assert.equal((await s.save({ session_config: teach(4) })).json.seats.keep, "14:00");
+  assert.equal((await s.save({ session_config: teach(1) })).json.seats.keep, "");
+});
+test("fewer teachers on a worked-out day: the day gets longer and everybody finds a time", async () => {
+  const list = Array.from({ length: 10 }, (_, i) => seat(String(200000 + i), "P" + i, i < 5 ? "12:00" : "12:15"));
+  const s = site({ Settings: settings({ session_config: teach(5), session_day_config: auto }), Registrations: list });
+  const r = await s.save({ session_config: teach(1) }), times = Object.values(speaks(await s.rows()));
+  assert.equal(r.json.seats.stuck.length, 0); assert.equal(new Set(times).size, 10); assert.equal(r.json.seats.moves.length, 8);
+});
+test("as many teachers as before: a time with too many people is left alone", async () => {
+  const s = site({ Registrations: [seat("100001", "Ali", "12:00"), seat("100002", "Bek", "12:00")] });
+  assert.equal((await s.save({ session_day_config: hours("15:00") })).json.seats.moves.length, 0); await s.cron();
+  assert.deepEqual(speaks(await s.rows()), { 100001: "12:00", 100002: "12:00" }); assert.equal(sent.filter((m) => /has changed|moved/.test(m.text)).length, 0);
+  assert.equal((await s.call("POST", "/api/admin/seatcheck", { Settings: {} }, ADMIN)).json.moves.length, 1, "the admin sees it");
+  assert.equal((await s.call("POST", "/api/admin/seatfix", {}, ADMIN)).json.moves.length, 1); assert.equal(told(100002).length, 1);
+});
+test("a change that was cut short is finished by the hourly run, not in its first minutes", async () => {
+  const s = site({ Registrations: [seat("100001", "Ali", "12:00"), seat("100002", "Bek", "12:00")] });
+  await mark(s, { at: Date.now(), fewer: true }); await s.cron(); assert.equal(speaks(await s.rows())["100002"], "12:00");
+  await mark(s, { at: Date.now() - 36e5, fewer: true }); await s.cron(); assert.equal(speaks(await s.rows())["100002"], "11:45"); assert.equal(told(100002).length, 1);
+});
+
 // ------------------------------------------------------------------ registering needs an account
 const form = (name, phone, speak = "12:00") => ({ data: { Name: name, Phone: "998" + phone, Session: "09:00 (est.)", MainTime: "09:00 (est.)", SpeakingTime: speak + " (est.)", School: "Other", Timestamp: new Date().toISOString() } });
 test("no account, no seat; with one the seat is confirmed at once", async () => {

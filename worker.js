@@ -198,7 +198,7 @@ async function syncRegistrationsMirror(env, rows, version) {
 const STRONG_KEYS = {
   Registrations: ["CandidateNumber"], Results: ["CandidateNumber", "TestID"],
   TestHistory: null, TestAssignments: null, LiveResults: null, TelegramUsers: null, CandidateLedger: null,
-  SiteMarks: null, MoveNotices: null,
+  SiteMarks: null, MoveNotices: null, TimetableMark: null,
 };
 const GATE_MS = 15 * 60 * 1000, GATE_ONE = 8, GATE_ALL = 400;
 const PART = 400000; // characters; one stored value may hold 2 MB
@@ -2016,13 +2016,22 @@ async function handleKV(request, env, subPath, qsParams, parsedBody, ctx) {
     }
   }
 
+  const timetable = was && TIMETABLE_KEYS.some((k) => String(was[k] || "") !== String(dataObj[k] || ""));
+  if (timetable || (was && testAnchor(dataObj) !== prevAnchor)) holdDay(was, dataObj, await readRegistrations(db));
+  const fewer = !!timetable && poolSize(dataObj) < poolSize(was);
+  // The hourly check leaves a timetable alone that is a minute old, and finishes this one if we are cut short.
+  if (timetable) await db.put("TimetableMark", JSON.stringify({ at: Date.now(), fewer }));
+
   // WRITE STATE BACK TO EDGE
   await db.put(sheet, JSON.stringify(dataObj));
   // Other times: whoever holds one that is gone now gets the nearest free one and is told.
   let seats = null;
-  if (was && TIMETABLE_KEYS.some((k) => String(was[k] || "") !== String(dataObj[k] || ""))) {
-    try { seats = await applySeatMoves(env, was, dataObj); }
-    catch (e) { console.error("Seats not moved", String(e)); seats = { failed: true }; }
+  if (timetable) {
+    try {
+      seats = await applySeatMoves(env, was, dataObj, fewer);
+      if (fewer) await db.put("TimetableMark", JSON.stringify({ at: Date.now(), fewer: false }));
+    } catch (e) { console.error("Seats not moved", String(e)); seats = { failed: true }; }
+    try { seats.keep = JSON.parse(dataObj.session_day_config || "{}").keep || ""; } catch (e) {}
   }
   return new Response(JSON.stringify(Object.assign({ updated: 1, deleted: 1, clearedOldTest }, seats ? { seats } : {})), {
     status: 200,
@@ -3803,12 +3812,16 @@ async function handleAdminRoute(request, env, url, subPath, qsParams, ctx) {
   }
   // What a new timetable would do to the seats already taken: {Settings: {…}} as it would be saved.
   if (subPath === "/admin/seatcheck" && method === "POST") {
-    const was = await readSettings(db), plan = planSeatMoves(await readRegistrations(db), was, Object.assign({}, was, body && body.Settings));
+    const was = await readSettings(db), draft = (body && body.Settings) || {}, next = Object.assign({}, was, draft), regs = await readRegistrations(db);
+    holdDay(was, next, regs);
+    // Without a draft the question is who doesn't fit right now, whatever the reason.
+    const plan = planSeatMoves(regs, was, next, !Object.keys(draft).length || poolSize(next) < poolSize(was));
     return jsonResp({ ok: true, moves: plan.moves, stuck: plan.stuck }, 200);
   }
   if (subPath === "/admin/seatfix" && method === "POST") {
     const now = await readSettings(db);
-    return jsonResp(Object.assign({ ok: true }, await applySeatMoves(env, now, now)), 200);
+    if (holdDay(now, now, await readRegistrations(db))) await db.put("Settings", JSON.stringify(now));
+    return jsonResp(Object.assign({ ok: true }, await applySeatMoves(env, now, now, true)), 200);
   }
   if (subPath === "/admin/seatnotices" && method === "POST") return jsonResp(Object.assign({ ok: true }, await sendMoveNotices(env)), 200);
   if (subPath === "/admin/roster" && method === "GET") return jsonResp(await adminRoster(env), 200);
@@ -4737,7 +4750,12 @@ async function handleScheduled(env, ctx) {
     // Times that are gone (a seat booked while the timetable was being changed) and messages
     // about them that were not sent yet.
     try {
-      await applySeatMoves(env, settings, settings);
+      const mark = (await db.get("TimetableMark", "json")) || {};
+      if (!(Date.now() - mark.at < 2 * 60 * 1000)) { // the settings read above may still be the old ones
+        if (holdDay(settings, settings, await readRegistrations(db))) await db.put("Settings", JSON.stringify(settings));
+        await applySeatMoves(env, settings, settings, !!mark.fewer);
+        if (mark.fewer) await db.put("TimetableMark", JSON.stringify({ at: mark.at, fewer: false }));
+      }
       await sendMoveNotices(env);
     } catch (mvErr) {
       console.error("Seats not checked", String(mvErr));
@@ -5076,6 +5094,16 @@ function parseSessions(settings) {
   });
 }
 
+// When speaking ends if the admin typed no end: everybody of the last session has had a turn.
+function speakingEnd(sessions) {
+  let last = 0;
+  for (const s of sessions) {
+    last = Math.max(last, getSessionMinutes(s.label) + s.dur);
+    if (s.speaking) last = Math.max(last, getSessionMinutes(s.label) + s.dur + Math.ceil(s.seats / s.teachers) * s.sdur + s.buf + s.sdur);
+  }
+  return last;
+}
+
 // The same speaking grid the website draws (buildSpeakingGrid and
 // normalizeDayConfig in public/app.js); returns {sessionId: ["HH:MM", …]}.
 function speakingGrid(sessions, settings) {
@@ -5083,13 +5111,10 @@ function speakingGrid(sessions, settings) {
   if (!ms.length) return {};
   let dc = {};
   try { dc = JSON.parse(settings.session_day_config || "{}") || {}; } catch (e) {}
-  let last = 0;
-  for (const s of sessions) {
-    last = Math.max(last, getSessionMinutes(s.label) + s.dur);
-    if (s.speaking) last = Math.max(last, getSessionMinutes(s.label) + s.dur + Math.ceil(s.seats / s.teachers) * s.sdur + s.buf + s.sdur);
-  }
+  let last = speakingEnd(sessions);
   const dur = ms[0].sdur;
   const start = getSessionMinutes(dc.dayStart || "08:00");
+  if (dc.keep) last = Math.max(last, getSessionMinutes(dc.keep)); // see holdDay
   let close = dc.dayCloseOverride && dc.dayClose ? getSessionMinutes(dc.dayClose) : last;
   if (close <= start) close = start + dur;
   const out = {};
@@ -5107,22 +5132,52 @@ function speakingGrid(sessions, settings) {
 // booked. Whoever holds a time that no longer exists gets the nearest free one of their own
 // session and a message in Telegram. A session keeps its people when only its hour changes
 // (same id). Nobody is moved after the test, or once their own time has begun.
+// Fewer teachers: where a time now has more people than teachers, whoever registered first keeps
+// it and the others move (`crowd`). With as many teachers as before, or more, nobody moves.
 // ============================================================
 const TIMETABLE_KEYS = ["session_config", "session_day_config", "registration_mode"];
+const poolSize = (settings) => speakingSlotTeachers(parseSessions(settings).map((s) => ({ speakingEnabled: s.speaking, teachers: s.teachers })));
+const sameTime = (a, b) => normalizeTimeLabel(a) === normalizeTimeLabel(b);
+// The session of the new timetable a seat belongs to: by id, so a new hour keeps its people.
+function sessionFinder(was, settings) {
+  const before = parseSessions(was), sessions = parseSessions(settings);
+  return (label) => {
+    const old = before.find((s) => sameTime(s.label, label));
+    return (old && sessions.find((s) => s.id === old.id)) || sessions.find((s) => sameTime(s.label, label)) || null;
+  };
+}
+
+// When nobody typed an end for the day it is worked out from seats and teachers, so more
+// teachers make the day shorter. That is no reason to take away a time somebody has: the end
+// of the last booked talk is kept in session_day_config.keep. An end typed by the admin counts
+// as it is. Changes `settings`, returns true when it did.
+function holdDay(was, settings, regs) {
+  let dc = {};
+  try { dc = JSON.parse(settings.session_day_config || "{}") || {}; } catch (e) {}
+  const had = String(dc.keep || ""), sessions = parseSessions(settings), first = sessions.find((s) => s.speaking), home = sessionFinder(was, settings);
+  delete dc.keep;
+  if (first && !(dc.dayCloseOverride && dc.dayClose)) {
+    const auto = speakingEnd(sessions);
+    let end = auto;
+    for (const r of regs) {
+      const t = normalizeTimeLabel(r.SpeakingTime || r.speakingtime), s = t && home(plainLabel(r.Session || r.session));
+      if (s && s.speaking) end = Math.max(end, getSessionMinutes(t) + first.sdur);
+    }
+    if (end > auto && end < 24 * 60) dc.keep = formatMinutesToHHMM(end);
+  }
+  if (String(dc.keep || "") === had) return false;
+  settings.session_day_config = JSON.stringify(dc);
+  return true;
+}
 
 // Changes the rows in `regs` and returns {moves, stuck, changed}.
-function planSeatMoves(regs, was, settings, nowMs) {
+function planSeatMoves(regs, was, settings, crowd, nowMs) {
   const out = { moves: [], stuck: [], changed: false }, now = nowMs || Date.now(), anchor = testAnchor(settings);
   const sessions = parseSessions(settings);
   if (String(settings.registration_mode || "").trim() === "regular" || !sessions.length || (anchor && testDayIsOver(anchor, now))) return out;
-  const grid = speakingGrid(sessions, settings), cap = speakingSlotTeachers(sessions.map((s) => ({ speakingEnabled: s.speaking, teachers: s.teachers })));
+  const grid = speakingGrid(sessions, settings), cap = poolSize(settings);
   const local = new Date(now + UZT_OFFSET_MS), clock = daysUntilTest(settings, now) === 0 ? local.getUTCHours() * 60 + local.getUTCMinutes() : -1;
-  const same = (a, b) => normalizeTimeLabel(a) === normalizeTimeLabel(b), far = (a, b) => Math.abs(getSessionMinutes(a) - getSessionMinutes(b));
-  const before = parseSessions(was);
-  const home = (label) => {
-    const old = before.find((s) => same(s.label, label));
-    return (old && sessions.find((s) => s.id === old.id)) || sessions.find((s) => same(s.label, label)) || null;
-  };
+  const same = sameTime, home = sessionFinder(was, settings), far = (a, b) => Math.abs(getSessionMinutes(a) - getSessionMinutes(b));
   const byAge = (a, b) => (a.r.Confirmed === true ? 0 : 1) - (b.r.Confirmed === true ? 0 : 1) || String(a.r.Timestamp || "").localeCompare(String(b.r.Timestamp || "")) || a.cn.localeCompare(b.cn);
   const nearest = (s, from, used) => (grid[s.id] || []).filter((t) => (used[t] || 0) < cap && getSessionMinutes(t) > clock).sort((a, b) => far(a, from) - far(b, from) || (a < b ? -1 : 1))[0] || "";
 
@@ -5145,7 +5200,8 @@ function planSeatMoves(regs, was, settings, nowMs) {
   for (const x of list.filter((x) => x.s).sort(byAge)) {
     if (!x.s.speaking) { x.to = ""; continue; }
     if (!x.speak && !x.away) { x.to = ""; continue; } // they choose it themselves, the page asks for it
-    if (x.speak && (grid[x.s.id] || []).includes(x.speak) && (used[x.speak] || 0) < cap) { x.to = x.speak; take(x.speak); } else lost.push(x);
+    const there = !!x.speak && (grid[x.s.id] || []).includes(x.speak);
+    if (there && (!crowd || (used[x.speak] || 0) < cap)) { x.to = x.speak; take(x.speak); } else { x.crowd = there; lost.push(x); }
   }
   for (const x of lost.sort((a, b) => (a.speak || a.label).localeCompare(b.speak || b.label) || byAge(a, b))) {
     x.to = nearest(x.s, x.speak || x.label, used);
@@ -5168,6 +5224,7 @@ function planSeatMoves(regs, was, settings, nowMs) {
     }
     if (x.begun) continue;
     const row = { cn: x.cn, name: String(x.r.Name || x.r.name || ""), from: { session: normalizeTimeLabel(x.label), speak: x.speak } };
+    if (x.crowd) row.crowd = true;
     if (x.stuck) out.stuck.push(Object.assign(row, { why: x.stuck }));
     if (!x.s || (plainLabel(x.r.Session || x.r.session) === x.s.label && x.to === x.speak)) continue;
     set(x.r, x.s, x.to);
@@ -5179,12 +5236,12 @@ function planSeatMoves(regs, was, settings, nowMs) {
   return out;
 }
 
-async function applySeatMoves(env, was, settings) {
+async function applySeatMoves(env, was, settings, crowd) {
   const db = env.MOCK_DB, moved = {};
   let stuck = [];
   // A second look: somebody may have booked one of the old times in the meantime.
   for (let round = 0; round < 2; round++) {
-    const regs = await readRegistrations(db), plan = planSeatMoves(regs, round ? settings : was, settings);
+    const regs = await readRegistrations(db), plan = planSeatMoves(regs, round ? settings : was, settings, crowd);
     stuck = plan.stuck;
     if (!plan.changed) break;
     await db.put("Registrations", JSON.stringify(regs));
@@ -5200,7 +5257,7 @@ async function applySeatMoves(env, was, settings) {
   const line = (m) => "• " + escHtml(m.name) + " · <code>" + m.cn + "</code>: " + (m.from.session !== m.to.session ? "session " + m.from.session + " → " + m.to.session + (m.to.speak ? ", " : "") : "") +
     (m.to.speak ? "speaking " + (m.from.speak && m.from.speak !== m.to.speak ? m.from.speak + " → " : "") + m.to.speak : m.from.speak ? ", no speaking" : "");
   const some = (l, f) => l.slice(0, 30).map(f).join("\n") + (l.length > 30 ? "\n… and " + (l.length - 30) + " more" : "");
-  await tellAdmins(env, "🕒 <b>" + moves.length + (moves.length === 1 ? " seat was" : " seats were") + " moved</b>\nTheir time is not in the timetable any more.\n\n" + some(moves, line) +
+  await tellAdmins(env, "🕒 <b>" + moves.length + (moves.length === 1 ? " seat was" : " seats were") + " moved</b>\n" + (moves.some((m) => m.crowd) ? "There are fewer teachers now, so not everybody could keep their time." : "Their time is not in the timetable any more.") + "\n\n" + some(moves, line) +
     (untold.length ? "\n\n📵 <b>Not told, please call them:</b>\n" + some(untold, (m) => "• " + escHtml(m.name) + " · <code>" + m.cn + "</code>") : "") +
     (stuck.length ? "\n\n⚠️ <b>No free time left for:</b>\n" + some(stuck, (m) => "• " + escHtml(m.name) + " · <code>" + m.cn + "</code>") : ""));
   return { moves, stuck, told: sent.told, failed: sent.failed, left: sent.left };
@@ -5221,7 +5278,7 @@ async function sendMoveNotices(env) {
     const row = regs.find((r) => cnOf(r) === cn), n = waiting[cn];
     if (!row || (n.from.session === n.to.session && n.from.speak === n.to.speak)) return; // cancelled, or moved back
     const change = (icon, label, a, b) => icon + " " + label + ": " + (a === b ? "<b>" + b + "</b> (as before)" : (a ? "<s>" + a + "</s> → " : "") + "<b>" + b + "</b>") + "\n";
-    const text = "🕒 <b>Your " + (n.from.session === n.to.session ? "speaking time" : "test time") + " has changed</b>\n\nThe test centre changed the timetable, and your earlier time is not in it any more. We moved you to the nearest free one.\n\n" +
+    const text = "🕒 <b>Your " + (n.from.session === n.to.session ? "speaking time" : "test time") + " has changed</b>\n\nThe test centre changed the timetable, and your earlier time is not free any more. We moved you to the nearest free one.\n\n" +
       "👤 " + escHtml(row.Name || row.name || "") + "\n" + (date ? "📅 " + escHtml(date) + "\n" : "") + change("📝", "Test", n.from.session, n.to.session) +
       (n.to.speak ? change("🗣", "Speaking", n.from.speak, n.to.speak) : n.from.speak ? "🗣 Speaking: not part of your session any more\n" : "") +
       (button ? "\nDoes it not suit you? Choose another free time below." : "\nIf you can't come at this time, please tell the test centre.");
