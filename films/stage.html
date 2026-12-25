@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>The stage the landing page's films are recorded from</title>
+  <!-- stage.html?scene=reading&size=pc (or phone). record.mjs opens it and takes it picture by picture. -->
+  <script>var Q = new URLSearchParams(location.search); document.documentElement.className = Q.get("size") || "pc"; document.documentElement.dataset.scene = Q.get("scene") || "listening";</script>
+  <link rel="stylesheet" href="stage.css">
+</head>
+<body>
+  <section id="listening">
+    <div class="demo"><div class="pc">
+        <div class="pc-top"><b>IELTS Listening</b><span class="clock" data-count="1712,1688">28:32</span><span class="vol"><i></i></span><em>Submit Test</em></div>
+        <div class="pc-body lis"><div class="head"><b>Part 1</b>Listen and answer questions 1–10.</div>
+          <h4>Questions 1–4</h4><p>Complete the notes. Write <b>ONE WORD AND/OR A NUMBER</b> for each answer.</p>
+          <h5>Harbour Cycling Club</h5>
+          <p>– New riders meet on <span class="gap" data-n="1" data-type="Saturday" data-at=".1,.22"></span> mornings</p>
+          <p>– Meet outside the <span class="gap" data-n="2" data-type="library" data-at=".32,.42"></span></p>
+          <p>– The ride is about <span class="gap" data-n="3" data-type="18" data-at=".54,.6"></span> kilometres</p>
+          <p>– Bring water and a spare <span class="gap" data-n="4" data-type="tyre" data-at=".74,.82"></span></p>
+          <div class="heard"><canvas id="voice" width="600" height="60"></canvas><p><span data-say="0,.27">“…so we ride every Saturday morning, whatever the weather.”</span><span data-say=".27,.49">“Not at the station any more, outside the library.”</span><span data-say=".49,.68">“It’s 15, no, sorry, 18 kilometres now.”</span><span data-say=".68,1.1">“And do bring a spare tyre, just in case.”</span></p></div>
+        </div>
+        <div class="pc-foot" data-fill="4,.2,.42,.6,.82"></div>
+      </div></div>
+  </section>
+
+  <section id="reading">
+    <div class="demo"><div class="pc" data-cursor=".0:.split:.5:.5 .1:.split:.5:.5 .24:.split:.5:.5 .32:.hl:0:.6 .5:.hl:1:.6 .56:.tip-note:.5:.5 .6:.tip-note:.5:.5 .74:.tip-note:.8:2.2 .86:.pick:.06:.5 1:.pick:.06:.5">
+        <div class="pc-top"><b>IELTS Reading</b><span class="clock" data-count="3180,3126">53:00</span><span class="notes">Notes<i></i></span><em>Submit Test</em></div>
+        <div class="pc-body rea"><div class="text"><h4>Why Old Bridges Sing</h4>
+          <p>On windy nights the people of the valley used to say that the bridge was singing. <span class="hl">The sound came from its cables</span><span class="pin"></span>, which trembled as the air passed between them.</p>
+          <p>Engineers first took the noise for a warning. Only after a long winter of measurements did they agree that it was harmless, and that it even told them something useful.</p>
+          <p>A cable that has lost its tension sings a lower note than its neighbours. Today the bridge is checked by listening.</p>
+          <span class="tips"><i>Highlight</i><i class="tip-note">Note</i></span>
+          <div class="pop"><b>Note</b><p data-type="cables = question 2" data-at=".62,.74"></p></div></div>
+          <div class="split"><i></i></div>
+          <div class="ask"><h4>Questions 1–2</h4><p>Choose <b>TRUE</b>, <b>FALSE</b> or <b>NOT GIVEN</b>.</p>
+          <p><b class="no">1</b> Engineers liked the sound at once.</p><p class="o"><i></i>TRUE</p><p class="o on"><i></i>FALSE</p><p class="o"><i></i>NOT GIVEN</p>
+          <p><b class="no">2</b> The wind made the cables move.</p><p class="o pick" data-on=".88"><i></i>TRUE</p><p class="o"><i></i>FALSE</p><p class="o"><i></i>NOT GIVEN</p></div>
+        </div>
+        <div class="pc-foot" data-fill="2,-1,.88"></div>
+        <svg class="cur" viewBox="0 0 20 24"><path d="M2 1v18l5-4.500 3 7 3.500-1.500-3-7H17z" fill="#0f1c33" stroke="#fff" stroke-width="1.500"/></svg>
+      </div></div>
+  </section>
+
+  <section id="writing">
+    <div class="demo"><div class="pc">
+        <div class="pc-top"><b>IELTS Writing</b><span class="clock" data-count="2140,1560">35:40</span><em>Submit Test</em></div>
+        <div class="pc-body wri"><div class="head"><b>Part 2</b>You should spend about 40 minutes on this task. Write at least 250 words.</div>
+          <div class="cols"><p>Some people think that children should learn to cook at school. Others say that this is the job of the family.<br><br>Discuss both views and give your own opinion.</p>
+          <div class="paper"><p data-type="Cooking looks like a skill for the kitchen at home, yet the reasons to teach it at school are stronger than they first appear. A child who can prepare a simple meal understands money, health and time. Families can teach this too, but not every family has the hours or the habit, and a school reaches everyone. For this reason I believe that a short course, with real food and real knives, belongs in every timetable." data-at=".04,.94"></p><small>Words: <b id="wc">0</b></small></div></div>
+        </div>
+      </div></div>
+  </section>
+
+  <section id="speaking">
+    <canvas id="world"></canvas>
+    <div class="demo talk"><div class="cue"><b>Describe a skill you would like to learn.</b><p>You should say:</p><ul><li data-lit=".18">what the skill is</li><li data-lit=".36">why it interests you</li><li data-lit=".54">how you would learn it</li></ul><p data-lit=".72">and explain how it would change your life.</p></div>
+        <div class="two"><div><span>Examiner</span><b data-count="60,0">1:00</b><small>to prepare</small></div><div><span>You</span><b data-count="0,120" data-from=".4">0:00</b><small>speaking</small></div></div></div>
+  </section>
+
+  <section id="results">
+    <div class="demo sheetdemo"><div class="sample"><p class="tag">An example, not a real candidate</p>
+        <div class="row" data-row=".04" data-m="nynenynynn"><b>30%</b><span>Matching headings<small>Reading</small></span></div>
+        <div class="row" data-row=".2" data-m="ynyynnyeyn"><b>50%</b><span>Map and plan<small>Listening</small></span></div>
+        <div class="row" data-row=".36" data-m="yynyynyyny"><b>70%</b><span>True, False, Not Given<small>Reading</small></span></div>
+        <div class="row" data-row=".52" data-m="yyyyynyyyy"><b>90%</b><span>Form and note completion<small>Listening</small></span></div>
+        <p class="tell" data-lit=".72"><b>Work on Matching headings first.</b> Read the first and last sentence of a paragraph, then say its main idea in five words.</p></div></div>
+  </section>
+
+  <script src="/world.js"></script>
+  <script src="stage.js"></script>
+</body>
+</html>

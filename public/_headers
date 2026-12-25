@@ -1,0 +1,3 @@
+# Pictures and films of the landing page: kept for a week, so a second visit downloads nothing.
+/films/*
+  Cache-Control: public, max-age=604800

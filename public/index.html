@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; font-src 'self'; connect-src 'self'; img-src 'self' data:;">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; font-src 'self'; connect-src 'self'; img-src 'self' data:; media-src 'self' blob:;">
   <meta name="description" content="Sit a full IELTS mock test on a computer: Listening, Reading, Writing and Speaking. See your bands, and the kinds of questions you get wrong.">
   <meta name="theme-color" content="#0a1428">
   <title>Mock Test: the whole IELTS on a computer</title>
@@ -19,10 +19,10 @@
   <link rel="stylesheet" href="/account.css">
   <link rel="stylesheet" href="/home.css">
 </head>
-<body data-tone="dark">
+<body>
   <canvas id="world" aria-hidden="true"></canvas>
   <a class="skip" href="#book">Skip to the next test</a>
-  <header class="bar">
+  <header class="bar" data-tone="dark">
     <a class="mark" href="/">Mock Test</a>
     <nav><a href="/register" data-signin="/register" id="mine">Sign in</a><a class="solid" href="/register" data-signin="/register">Register</a></nav>
   </header>
@@ -41,89 +41,55 @@
     <div class="parts-top"><h2>Four parts, as on the day</h2><nav class="tabs" id="tabs" aria-label="Parts of the test"></nav></div>
     <div class="reel" id="reel">
     <section class="place" id="listening" data-tone="dark">
+      <img class="back" src="/films/back-listening.webp" width="1920" height="1080" loading="lazy" alt="">
       <div class="hold"><div class="copy">
         <h2>Listening</h2>
-        <p>One recording, four parts, 40 questions. You hear it once, through headphones, just as on the day.</p>
-        <ul><li>Type straight into the gaps</li><li>2 minutes to check at the end</li></ul>
+        <p>One recording, four parts, 40 questions. You hear it once, through headphones, then have 2 minutes to check.</p>
       </div>
-      <div class="demo" aria-hidden="true"><div class="pc">
-        <div class="pc-top"><b>IELTS Listening</b><span class="clock" data-count="1712,1688">28:32</span><span class="vol"><i></i></span><em>Submit Test</em></div>
-        <div class="pc-body lis"><div class="head"><b>Part 1</b>Listen and answer questions 1–10.</div>
-          <h4>Questions 1–4</h4><p>Complete the notes. Write <b>ONE WORD AND/OR A NUMBER</b> for each answer.</p>
-          <h5>Harbour Cycling Club</h5>
-          <p>– New riders meet on <span class="gap" data-n="1" data-type="Saturday" data-at=".1,.22"></span> mornings</p>
-          <p>– Meet outside the <span class="gap" data-n="2" data-type="library" data-at=".32,.42"></span></p>
-          <p>– The ride is about <span class="gap" data-n="3" data-type="18" data-at=".54,.6"></span> kilometres</p>
-          <p>– Bring water and a spare <span class="gap" data-n="4" data-type="tyre" data-at=".74,.82"></span></p>
-          <div class="heard"><canvas id="voice" width="600" height="60"></canvas><p><span data-say="0,.27">“…so we ride every Saturday morning, whatever the weather.”</span><span data-say=".27,.49">“Not at the station any more, outside the library.”</span><span data-say=".49,.68">“It’s 15, no, sorry, 18 kilometres now.”</span><span data-say=".68,1.1">“And do bring a spare tyre, just in case.”</span></p></div>
-        </div>
-        <div class="pc-foot" data-fill="4,.2,.42,.6,.82"></div>
-      </div></div></div>
+      <figure class="film" data-film="listening"><picture><source media="(max-width: 900px), (max-height: 500px)" srcset="/films/listening-phone.webp" width="350" height="430"><img src="/films/listening-pc.webp" width="800" height="560" loading="lazy" alt="A film of the Listening screen: the answers Saturday, library, 18 and tyre are typed into the gaps as the recording plays."></picture><video muted loop playsinline preload="none" tabindex="-1" aria-hidden="true"></video><button class="hush" type="button" hidden></button></figure>
+      <ol class="beats" aria-label="Moments of the film"><li><button type="button" data-at="0"><span>Type straight into the gaps</span></button></li><li><button type="button" data-at="6.8"><span>Catch it when the speaker changes their mind</span></button></li><li><button type="button" data-at="10.5"><span>See which answers are still empty</span></button></li></ol></div>
     </section>
 
     <section class="place" id="reading" data-tone="light">
+      <img class="back" src="/films/back-reading.webp" width="1920" height="1080" loading="lazy" alt="">
       <div class="hold"><div class="copy">
         <h2>Reading</h2>
         <p>Three texts in 60 minutes. The text stays on the left, the questions on the right.</p>
-        <ul><li>Mark words as you read</li><li>Leave a note exactly where you need it</li><li>Pull the line to make either side wider</li></ul>
       </div>
-      <div class="demo" aria-hidden="true"><div class="pc" data-cursor=".0:.split:.5:.5 .1:.split:.5:.5 .24:.split:.5:.5 .32:.hl:0:.6 .5:.hl:1:.6 .56:.tip-note:.5:.5 .6:.tip-note:.5:.5 .74:.tip-note:.8:2.2 .86:.pick:.06:.5 1:.pick:.06:.5">
-        <div class="pc-top"><b>IELTS Reading</b><span class="clock" data-count="3180,3126">53:00</span><span class="notes">Notes<i></i></span><em>Submit Test</em></div>
-        <div class="pc-body rea"><div class="text"><h4>Why Old Bridges Sing</h4>
-          <p>On windy nights the people of the valley used to say that the bridge was singing. <span class="hl">The sound came from its cables</span><span class="pin"></span>, which trembled as the air passed between them.</p>
-          <p>Engineers first took the noise for a warning. Only after a long winter of measurements did they agree that it was harmless, and that it even told them something useful.</p>
-          <p>A cable that has lost its tension sings a lower note than its neighbours. Today the bridge is checked by listening.</p>
-          <span class="tips"><i>Highlight</i><i class="tip-note">Note</i></span>
-          <div class="pop"><b>Note</b><p data-type="cables = question 2" data-at=".62,.74"></p></div></div>
-          <div class="split"><i></i></div>
-          <div class="ask"><h4>Questions 1–2</h4><p>Choose <b>TRUE</b>, <b>FALSE</b> or <b>NOT GIVEN</b>.</p>
-          <p><b class="no">1</b> Engineers liked the sound at once.</p><p class="o"><i></i>TRUE</p><p class="o on"><i></i>FALSE</p><p class="o"><i></i>NOT GIVEN</p>
-          <p><b class="no">2</b> The wind made the cables move.</p><p class="o pick" data-on=".88"><i></i>TRUE</p><p class="o"><i></i>FALSE</p><p class="o"><i></i>NOT GIVEN</p></div>
-        </div>
-        <div class="pc-foot" data-fill="2,-1,.88"></div>
-        <svg class="cur" viewBox="0 0 20 24"><path d="M2 1v18l5-4.500 3 7 3.500-1.500-3-7H17z" fill="#0f1c33" stroke="#fff" stroke-width="1.500"/></svg>
-      </div></div></div>
+      <figure class="film" data-film="reading"><picture><source media="(max-width: 900px), (max-height: 500px)" srcset="/films/reading-phone.webp" width="350" height="430"><img src="/films/reading-pc.webp" width="800" height="560" loading="lazy" alt="A film of the Reading screen: the line between text and questions is pulled, words are marked, a note is written and question 2 is answered."></picture><video muted loop playsinline preload="none" tabindex="-1" aria-hidden="true"></video><button class="hush" type="button" hidden></button></figure>
+      <ol class="beats" aria-label="Moments of the film"><li><button type="button" data-at="0"><span>Pull the line to make either side wider</span></button></li><li><button type="button" data-at="3.9"><span>Mark words as you read</span></button></li><li><button type="button" data-at="7.2"><span>Leave a note exactly where you need it</span></button></li><li><button type="button" data-at="11.1"><span>Answer beside the text</span></button></li></ol></div>
     </section>
 
     <section class="place" id="writing" data-tone="light">
+      <img class="back" src="/films/back-writing.webp" width="1920" height="1080" loading="lazy" alt="">
       <div class="hold"><div class="copy">
         <h2>Writing</h2>
-        <p>A report and an essay in 60 minutes, typed. The word count grows as you write.</p>
-        <ul><li>New questions every time you sit the test</li><li>Marked by a teacher, not by a machine</li></ul>
+        <p>A report and an essay in 60 minutes, typed. New questions every time, marked by a teacher and not by a machine.</p>
       </div>
-      <div class="demo" aria-hidden="true"><div class="pc">
-        <div class="pc-top"><b>IELTS Writing</b><span class="clock" data-count="2140,1560">35:40</span><em>Submit Test</em></div>
-        <div class="pc-body wri"><div class="head"><b>Part 2</b>You should spend about 40 minutes on this task. Write at least 250 words.</div>
-          <div class="cols"><p>Some people think that children should learn to cook at school. Others say that this is the job of the family.<br><br>Discuss both views and give your own opinion.</p>
-          <div class="paper"><p data-type="Cooking looks like a skill for the kitchen at home, yet the reasons to teach it at school are stronger than they first appear. A child who can prepare a simple meal understands money, health and time. Families can teach this too, but not every family has the hours or the habit, and a school reaches everyone. For this reason I believe that a short course, with real food and real knives, belongs in every timetable." data-at=".04,.94"></p><small>Words: <b id="wc">0</b></small></div></div>
-        </div>
-      </div></div></div>
+      <figure class="film" data-film="writing"><picture><source media="(max-width: 900px), (max-height: 500px)" srcset="/films/writing-phone.webp" width="350" height="430"><img src="/films/writing-pc.webp" width="800" height="560" loading="lazy" alt="A film of the Writing screen: an essay is typed next to its question and the word count grows."></picture><video muted loop playsinline preload="none" tabindex="-1" aria-hidden="true"></video><button class="hush" type="button" hidden></button></figure>
+      <ol class="beats" aria-label="Moments of the film"><li><button type="button" data-at="0"><span>The question stays beside your text</span></button></li><li><button type="button" data-at="4"><span>Your words are counted as you type</span></button></li></ol></div>
     </section>
 
     <section class="place" id="speaking" data-tone="dark">
+      <img class="back" src="/films/back-speaking.webp" width="1920" height="1080" loading="lazy" alt="">
       <div class="hold"><div class="copy">
         <h2>Speaking</h2>
-        <p>Face to face with an examiner, 11 to 14 minutes, at a time you choose yourself.</p>
-        <ul><li>One minute to prepare, up to two to speak</li><li>Before or after the main test, as you like</li></ul>
+        <p>Face to face with an examiner, 11 to 14 minutes, before or after the main test, at a time you choose.</p>
       </div>
-      <div class="demo talk" aria-hidden="true"><div class="cue"><b>Describe a skill you would like to learn.</b><p>You should say:</p><ul><li data-lit=".18">what the skill is</li><li data-lit=".36">why it interests you</li><li data-lit=".54">how you would learn it</li></ul><p data-lit=".72">and explain how it would change your life.</p></div>
-        <div class="two"><div><span>Examiner</span><b data-count="60,0">1:00</b><small>to prepare</small></div><div><span>You</span><b data-count="0,120" data-from=".4">0:00</b><small>speaking</small></div></div></div></div>
+      <figure class="film" data-film="speaking"><picture><source media="(max-width: 900px), (max-height: 500px)" srcset="/films/speaking-phone.webp" width="350" height="430"><img src="/films/speaking-pc.webp" width="800" height="560" loading="lazy" alt="A film of a Speaking task card: a minute to prepare runs down, then two minutes of speaking run up."></picture><video muted loop playsinline preload="none" tabindex="-1" aria-hidden="true"></video><button class="hush" type="button" hidden></button></figure>
+      <ol class="beats" aria-label="Moments of the film"><li><button type="button" data-at="0"><span>One minute to prepare</span></button></li><li><button type="button" data-at="4.4"><span>Up to two minutes to speak</span></button></li></ol></div>
     </section>
 
     </div>
     </div>
 
     <section class="place" id="results" data-tone="light">
+      <img class="back" src="/films/back-results.webp" width="1920" height="1080" loading="lazy" alt="">
       <div class="hold"><div class="copy">
         <h2>Then see what went wrong</h2>
-        <p>Your Listening and Reading bands are ready when you finish. Your own page keeps every question of every test, sorted by type, with the hardest first.</p>
-              </div>
-      <div class="demo sheetdemo" aria-hidden="true"><div class="sample"><p class="tag">An example, not a real candidate</p>
-        <div class="row" data-row=".04" data-m="nynenynynn"><b>30%</b><span>Matching headings<small>Reading</small></span></div>
-        <div class="row" data-row=".2" data-m="ynyynnyeyn"><b>50%</b><span>Map and plan<small>Listening</small></span></div>
-        <div class="row" data-row=".36" data-m="yynyynyyny"><b>70%</b><span>True, False, Not Given<small>Reading</small></span></div>
-        <div class="row" data-row=".52" data-m="yyyyynyyyy"><b>90%</b><span>Form and note completion<small>Listening</small></span></div>
-        <p class="tell" data-lit=".72"><b>Work on Matching headings first.</b> Read the first and last sentence of a paragraph, then say its main idea in five words.</p></div></div></div>
+        <p>Your Listening and Reading bands are ready when you finish. Your own page keeps every question of every test, sorted by type, with the hardest first.</p></div>
+      <figure class="film" data-film="results"><picture><source media="(max-width: 900px), (max-height: 500px)" srcset="/films/results-phone.webp" width="350" height="430"><img src="/films/results-pc.webp" width="800" height="560" loading="lazy" alt="A film of an example results page, not a real candidate: Matching headings 30%, Map and plan 50%, True, False, Not Given 70%. It advises to work on Matching headings first."></picture><video muted loop playsinline preload="none" tabindex="-1" aria-hidden="true"></video><button class="hush" type="button" hidden></button></figure>
+      <ol class="beats" aria-label="Moments of the film"><li><button type="button" data-at="0"><span>Every kind of question, the hardest first</span></button></li><li><button type="button" data-at="4.2"><span>What to work on next</span></button></li></ol></div>
     </section>
 
     <section class="try" data-tone="light" id="try">
@@ -135,20 +101,20 @@
     </section>
 
     <section class="place last" id="book" data-tone="dark">
+      <img class="back" src="/films/back-book.webp" width="1920" height="1080" loading="lazy" alt="">
       <div class="hold"><div class="copy wide">
         <h2 id="book-h">Take a seat</h2>
         <p id="book-p">Continue with Telegram, then choose a session and a speaking time. The bot reminds you the evening before and brings your results.</p>
         <div class="sessions" id="sessions"></div>
         <p class="acts"><a class="btn" href="/register" data-signin="/register">Register with Telegram</a></p>
-        <p class="foot"><a href="https://maps.app.goo.gl/TTibuZHDg4HzDf4E8" target="_blank" rel="noopener">24th School Branch, open the map</a><a href="/results">Find a result</a><a href="/register#/admin">Staff</a></p>
+        <p class="foot"><a href="https://maps.app.goo.gl/TTibuZHDg4HzDf4E8" target="_blank" rel="noopener">24th School Branch (map)</a><a href="/results">Find a result</a><a href="/register#/admin">Staff</a></p>
       </div></div>
     </section>
   </main>
 
-  <nav class="rail" id="rail" aria-label="Parts of this page"></nav>
+  <nav class="rail" id="rail" data-tone="dark" aria-label="Parts of this page"></nav>
   <div class="dock" id="dock" hidden><span id="dock-when">The next mock test</span><a class="btn" href="/register" data-signin="/register">Register</a></div>
   <script src="/account.js"></script>
-  <script src="/world.js"></script>
   <script src="/home.js"></script>
 </body>
 </html>
