@@ -5187,7 +5187,7 @@ function planSeatMoves(regs, was, settings, crowd, nowMs) {
     x.s = x.begun ? null : home(x.label);
   }
   // Their session was taken away: the nearest one with a free seat, of the same kind if there is one.
-  const held = (s) => list.filter((x) => (x.s ? x.s === s : same(x.label, s.label))).length;
+  const held = (s) => list.filter((x) => (x.s ? x.s.id === s.id : same(x.label, s.label))).length;
   for (const x of list.filter((x) => !x.s && !x.begun).sort(byAge)) {
     const speaks = !!x.speak;
     x.s = sessions.filter((s) => held(s) < s.seats && getSessionMinutes(s.label) > clock).sort((a, b) => (a.speaking === speaks ? 0 : 1) - (b.speaking === speaks ? 0 : 1) || far(a.label, x.label) - far(b.label, x.label))[0] || null;

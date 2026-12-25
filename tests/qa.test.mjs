@@ -849,7 +849,8 @@ test("platform attempts: retries of one attempt update one row and record attemp
   assert.equal(up.body.data.AttemptID, body.AttemptID);
 });
 
-test("test keys are served only for a known test and module, and only for matching content", async () => {
+test("test keys are served only for a known test and module, and only for matching content", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-25T12:00:00Z") }); // handing out keys ended on 26 December
   const env = makeEnv(seeded());
   await env.MOCK_DB.put("testkey:test-1", JSON.stringify({ contentHashes: { reading: "abc123" }, reading: { 1: "TRUE" } }));
   const ok = await call(env, { method: "POST", path: "/api/tests/key", body: { testId: "test-1", module: "reading", contentHash: "abc123" } });
@@ -863,6 +864,8 @@ test("test keys are served only for a known test and module, and only for matchi
   assert.equal((await call(env, { method: "POST", path: "/api/tests/key", body: { testId: "test-1", module: "listening" } })).status, 404);
   assert.equal((await call(env, { method: "POST", path: "/api/tests/key", body: { testId: "../Registrations", module: "reading" } })).status, 400);
   assert.equal((await call(env, { method: "POST", path: "/api/tests/key", body: { testId: "test-1", module: "Registrations" } })).status, 400);
+  t.mock.timers.setTime(Date.parse("2026-12-26T12:00:00Z"));
+  assert.notEqual((await call(env, { method: "POST", path: "/api/tests/key", body: { testId: "test-1", module: "reading", contentHash: "abc123" } })).status, 200);
 });
 
 // ===========================================================================

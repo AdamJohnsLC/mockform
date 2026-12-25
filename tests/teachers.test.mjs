@@ -146,6 +146,14 @@ test("many people: everybody is told once, in groups", async () => {
   assert.ok(list.every((x) => told(x.TgChats[0]).length === 1));
 });
 
+test("a session taken away never overfills the one that stays", async () => {
+  const A = S({ mainSeats: 3 }), B = S({ id: "main_1300", label: "13:00", mainSeats: 3 }), b = (cn, name) => ({ ...seat(cn, name, ""), Session: "13:00 (est.)", MainTime: "" });
+  const s = site({ Settings: settings({ session_config: JSON.stringify([A, B]), session_day_config: hours("18:00") }), Registrations: [seat("100001", "Ali", "12:00"), seat("100002", "Bek", "12:15"), b("100003", "Vali"), b("100004", "Gani")] });
+  const r = await s.save({ session_config: JSON.stringify([A]) }); await s.cron();
+  const at = (await s.rows()).map((x) => x.Session.slice(0, 5)); assert.equal(at.filter((x) => x === "09:00").length, 3);
+  assert.deepEqual(r.json.seats.stuck.map((m) => [m.cn, m.why]), [["100004", "session"]]);
+});
+
 // ------------------------------------------------------------------ the number of teachers
 const teach = (n, more = {}) => JSON.stringify([S({ teachers: n, ...more })]), auto = JSON.stringify({ dayStart: "08:00", dayClose: "", dayCloseOverride: false });
 const mark = (s, v) => s.env.ROSTER.get().fetch("https://r/", { method: "POST", body: JSON.stringify({ op: "put", key: "TimetableMark", value: JSON.stringify(v) }) });
