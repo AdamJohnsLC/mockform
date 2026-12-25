@@ -11,7 +11,7 @@
   // ---------- the films ----------
   var films = all(".film").map(function (box) {
     var name = box.dataset.film, v = box.querySelector("video"), hush = box.querySelector(".hush"), beats = all("button", box.nextElementSibling), from = beats.map(function (b) { return +b.dataset.at; });
-    var me = { box: box, beat: -1 }, loading = null, seen = false, held = false;
+    var me = { box: box, beat: -1 }, loading = null, seen = false, stop = 0;
     beats.forEach(function (b) { b.insertAdjacentHTML("afterbegin", "<i></i>"); });
     // Fetched whole: the server gives no pieces of a file, and without those an iPhone refuses to play it.
     me.load = function () { return loading = loading || fetch("/films/" + name + (phone ? "-phone" : "-pc") + ".mp4").then(function (r) { if (!r.ok) throw 0; return r.blob(); }).then(function (b) { v.src = URL.createObjectURL(new Blob([b], { type: "video/mp4" })); hush.hidden = false; }).catch(function () { loading = null; throw 0; }); };
@@ -24,18 +24,21 @@
     }
     function play(at) { return me.load().then(function () { if (!seen) return; if (at !== undefined) v.currentTime = at; box.classList.add("rolling"); return v.play(); }).catch(function () {}).then(face); }
     v.addEventListener("play", function () { face(); tick(); }); v.addEventListener("pause", face);
-    function press() { if (v.paused) { held = false; play(); } else { held = true; v.pause(); } }
+    function press() { if (v.paused) play(); else v.pause(); }
     hush.onclick = press; v.onclick = press;
-    beats.forEach(function (b, i) { b.onclick = function () { held = false; seen = true; play(from[i]); }; });
+    beats.forEach(function (b, i) { b.onclick = function () { clearTimeout(stop); seen = true; play(from[i]); }; });
     if (!auto) hush.hidden = false; beats[0].setAttribute("aria-current", "true"); face();
     watch(box, { threshold: .55 }, function (on) {
-      if (on === seen) return; seen = on;
-      if (!on) { v.pause(); held = false; return; }
-      if (auto && !held) play(0).then(function () { var next = films[films.indexOf(me) + 1]; if (next && seen) next.load().catch(function () {}); });
+      if (on === seen) return; seen = on; clearTimeout(stop);
+      if (!on) { v.pause(); return; }
+      // A film that only flies past is not fetched: it would hold up the one the person stops at.
+      if (auto) stop = setTimeout(function () { if (v.paused) play(0).then(function () { var next = films[films.indexOf(me) + 1]; if (next && seen) next.load().catch(function () {}); }); }, 200);
     });
-    if (auto) watch(box, phone ? { threshold: .15 } : { rootMargin: "80% 0px" }, function (on) { if (on) me.load().catch(function () {}); });
     return me;
   });
+
+  // The first film is fetched as soon as the page itself has arrived; on a phone, only when it is reached.
+  if (auto && !phone) addEventListener("load", function () { films[0].load().catch(function () {}); });
 
   // ---------- the bar at the bottom, like the question bar of the test ----------
   var NAMES = { listening: "Listening", reading: "Reading", writing: "Writing", speaking: "Speaking", results: "Results", book: "Your seat" };
