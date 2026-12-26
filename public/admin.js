@@ -404,7 +404,7 @@ async function adminSaveBotAdmins() {
   var ids = document.getElementById("bot-admins").value.split(/[\s,;]+/).filter(Boolean);
   if (ids.some(function (x) { return !/^\d{5,15}$/.test(x); })) return showToast("Telegram IDs are numbers, for example 123456789", "error");
   try {
-    await adminApi("bot-admins", { ids: ids, notify: document.getElementById("bot-notify").checked });
+    await adminApi("bot-admins", { ids: ids, notify: document.getElementById("bot-notify").checked, copies: document.getElementById("bot-copies").checked });
     showToast("Saved", "success");
     await adminLoadBotHealth();
   } catch (e) { showToast(e.message, "error"); }
@@ -427,6 +427,7 @@ function renderBotHealth() {
     (botHealthNote ? '<p class="ro-status" role="status">' + esc(botHealthNote) + "</p>" : "") +
     '<h3 class="ro-h">Bot admins</h3><p class="ro-note">Admins get candidates\' questions, cancellations and the /admin menu in the bot. A colleague finds their Telegram ID by sending /admin to the bot.</p>' +
     '<label class="ro-lab" for="bot-admins">Extra admin IDs, separated by commas</label><input id="bot-admins" class="admin-input" inputmode="numeric" value="' + esc((h.adminIds || []).join(", ")) + '">' +
+    '<label class="ro-check"><input id="bot-copies" type="checkbox"' + (h.copies ? " checked" : "") + "> Send admins a copy of every message candidates get</label>" +
     '<label class="ro-check"><input id="bot-notify" type="checkbox"' + (h.notifyRegistrations ? " checked" : "") + "> Tell admins about every registration made in Telegram</label>" +
     '<button class="ro-btn strong" onclick="adminSaveBotAdmins()">Save</button>';
 }

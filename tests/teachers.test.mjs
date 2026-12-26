@@ -102,7 +102,7 @@ test("no free time left: the candidate gets one apology and the next free time, 
   const again = await s.save({ session_day_config: JSON.stringify({ dayStart: "12:00", dayClose: "12:15", dayCloseOverride: true }) });
   assert.equal(r.json.seats.stuck.length, 0); assert.deepEqual(again.json.seats.stuck.map((m) => [m.cn, m.why]), [["100002", "speaking"]]);
   assert.equal(told(100002).length, 2); assert.match(told(100002)[1], /We are sorry: there is no free speaking time[\s\S]*Speaking: <s>11:45<\/s>[\s\S]*come to your test as planned/);
-  assert.match(told(85075658).at(-1), /No free speaking time for 1 person/); assert.ok(!sent.at(-1).text.includes("undefined"));
+  assert.match(told(85075658).at(-2), /No free speaking time for 1 person/); assert.match(told(85075658).at(-1), /No speaking time left[\s\S]*Bek[\s\S]*We are sorry/); assert.ok(!sent.at(-1).text.includes("undefined"));
   await mark(s, { at: Date.now() - 36e5, fewer: false }); await s.cron(); await s.cron(); assert.equal(told(100002).length, 2, "said once");
   await s.save({ session_day_config: JSON.stringify({ dayStart: "12:00", dayClose: "12:30", dayCloseOverride: true }) });
   assert.deepEqual(speaks(await s.rows()), { 100001: "12:00", 100002: "12:15" }); assert.match(told(100002)[2], /<s>11:45<\/s> → <b>12:15<\/b>/); assert.equal((await s.rows())[1].NoSeat, undefined);
@@ -371,4 +371,36 @@ test("teachers are in the backups, and deleting the account ends it", async () =
   assert.equal(data.teachers.length, 1); await op({ op: "remove", uid: 900 }); assert.equal(await op({ op: "teacher", uid: 900 }), false);
   await op({ op: "load", data }); assert.equal(await op({ op: "teacher", uid: 900 }), true);
   delete data.teachers; await op({ op: "load", data }); assert.equal(await op({ op: "teacher", uid: 900 }), true, "an older copy without teachers changes nothing");
+});
+
+// ------------------------------------------------------------------ what candidates get, for the admins
+const ADM = 85075658, copiesOf = (id) => sent.filter((m) => m.chat_id === id && /^👁 <b>/.test(m.text));
+test("main session moved: every admin gets one copy with the message and everybody who got it", async () => {
+  const s = site({ Settings: settings({ admin_chat_ids: "[777001]" }), Registrations: [seat("100001", "Ali", "12:15"), seat("100002", "Bek", "12:30"), seat("100003", "Vali", "12:45")] });
+  blocked.add(100003);
+  await s.save({ session_config: JSON.stringify([S({ label: "09:10" })]) });
+  for (const id of [ADM, 777001]) {
+    const c = copiesOf(id); assert.equal(c.length, 1); assert.equal(c[0].disable_notification, true);
+    assert.match(c[0].text, /Test time changed<\/b>\nSent to 2 people:/); assert.match(c[0].text, /Ali · <code>100001/); assert.match(c[0].text, /Bek · <code>100002/);
+    assert.ok(!c[0].text.includes("Vali"), "not delivered, so not a copy"); assert.match(c[0].text, /Buttons: Choose another time/);
+  }
+  assert.ok(copiesOf(ADM)[0].text.includes(told(100001)[0]), "word for word"); assert.match(told(ADM)[0], /3 seats were moved[\s\S]*Not told[\s\S]*Vali/);
+});
+test("the admin's messages, reminders, broadcasts and cancellations are copied; the switch stops it", async () => {
+  const s = site({ Registrations: [seat("100001", "Ali", "12:00"), seat("100002", "Bek", "13:00")] });
+  const act = (action, more) => s.call("POST", "/api/admin/candidate", { cn: "100001", action, ...more }, ADMIN);
+  assert.equal((await act("message", { text: "Bring <ID>" })).json.ok, true);
+  assert.match(copiesOf(ADM)[0].text, /Message from the test centre[\s\S]*Sent to Ali[\s\S]*Bring &lt;ID&gt;/);
+  sent = []; await s.call("POST", "/api/admin/broadcast", { text: "Doors open at 8" }, ADMIN);
+  assert.equal(copiesOf(ADM).length, 1); assert.match(copiesOf(ADM)[0].text, /Broadcast[\s\S]*Sent to 2 people[\s\S]*Doors open at 8/);
+  sent = []; await act("remind"); assert.match(copiesOf(ADM)[0].text, /Test reminder[\s\S]*Buttons: ✅ I will be there · I can't come/); assert.ok(copiesOf(ADM)[0].text.includes(told(100001)[0]));
+  sent = []; await s.call("POST", "/api/tg/cancel", { cn: "100002" }, tg(100002)); assert.match(told(ADM)[0], /cancelled by the candidate[\s\S]*They received:/); assert.equal(told(ADM).length, 1);
+  assert.equal((await s.call("POST", "/api/admin/bot-admins", { ids: [], notify: false, copies: false }, ADMIN)).status, 200);
+  sent = []; await act("message", { text: "Hi" }); await act("cancel"); assert.equal(told(100001).length, 2); assert.equal(told(ADM).length, 0);
+  assert.ok(!JSON.stringify((await s.call("GET", "/api/?sheet=Settings")).json).includes("notify_admin"));
+});
+test("a sign-in message is never copied", async () => {
+  const s = site({}); s.env.TELEGRAM_WEBHOOK_SECRET = "hook";
+  await s.call("POST", "/bot", { message: { message_id: 1, chat: { id: 5551, type: "private" }, from: { id: 5551, first_name: "A" }, text: "/login" } }, { "X-Telegram-Bot-Api-Secret-Token": "hook" });
+  await new Promise((r) => setTimeout(r, 300)); assert.ok(told(5551).length > 0); assert.equal(told(ADM).length, 0);
 });

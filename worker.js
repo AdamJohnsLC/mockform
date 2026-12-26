@@ -1720,12 +1720,14 @@ async function handleKV(request, env, subPath, qsParams, parsedBody, ctx) {
           try {
             const users = (await db.get("TelegramUsers", "json")) || {};
             const cancelTexts = await loadBotTexts(db);
-            const told = [];
+            const told = [], copies = sentCopies(db, token);
             for (const r of removed) for (const c of regChats(users, r)) {
               if (told.indexOf(c) !== -1) continue;
               told.push(c);
-              await sendTelegram(token, "sendMessage", { chat_id: c, text: cancelTexts.bot_text_cancellation, parse_mode: "HTML" });
+              const res = await sendTelegram(token, "sendMessage", { chat_id: c, text: cancelTexts.bot_text_cancellation, parse_mode: "HTML" });
+              if (res && res.ok) copies.add("Registration cancelled", cancelTexts.bot_text_cancellation, r);
             }
+            await copies.send();
           } catch (e) { console.error("Cancellation message not sent", String(e)); }
         }
         // When the client requests confirmation (admin cancellation), AWAIT
@@ -1829,12 +1831,17 @@ async function handleKV(request, env, subPath, qsParams, parsedBody, ctx) {
               const users = (await db.get("TelegramUsers", "json")) || {};
               const settings = await readSettings(db);
               const texts = await loadBotTexts(db);
-              for (const r of changedRows) for (const c of regChats(users, r)) {
-                await sendTelegram(token, "sendMessage", {
-                  chat_id: c, text: registrationText(r, settings, texts, texts.bot_text_registration_updated_prefix),
-                  parse_mode: "HTML", disable_web_page_preview: true,
-                });
+              const copies = sentCopies(db, token);
+              for (const r of changedRows) {
+                const text = registrationText(r, settings, texts, texts.bot_text_registration_updated_prefix);
+                let ok = false;
+                for (const c of regChats(users, r)) {
+                  const res = await sendTelegram(token, "sendMessage", { chat_id: c, text, parse_mode: "HTML", disable_web_page_preview: true });
+                  if (res && res.ok) ok = true;
+                }
+                if (ok) copies.add("Registration changed", text, r);
               }
+              await copies.send();
             } catch (e) { console.error("Update message not sent", String(e)); }
           }
         }
@@ -2206,7 +2213,7 @@ async function handleBotMessage(db, token, env, message, chatId) {
   var text = String(message.text || "").trim();
   var low = text.toLowerCase();
   var isAdmin = adminIdsOf(await readSettings(db)).indexOf(message.from.id) !== -1;
-  if (isAdmin && message.reply_to_message && (await relayAdminReply(token, message))) return;
+  if (isAdmin && message.reply_to_message && (await relayAdminReply(db, token, message))) return;
 
   if (low === "/start" || low.startsWith("/start ")) {
     var payload = text.slice(7).trim();
@@ -2947,6 +2954,61 @@ async function tellAdmins(env, text, markup) {
   return ok;
 }
 
+// ---- What candidates were sent, for the admins ----
+// One message for the same text to many people: a full example and everybody who got it.
+// Answers to a button the candidate pressed, sign-in codes and links are not copied.
+function sentCopies(db, token) {
+  const kinds = new Map();
+  const self = {
+    // `person` is a registration row or {name, cn}; `o`: phone (shown), buttons (reply_markup),
+    // skip (admins who have the text already), loud (rings; the others arrive silently)
+    add(what, text, person, o) {
+      const k = kinds.get(what) || { text, people: [], buttons: "", phone: "", loud: false, skip: [], n: 0 };
+      kinds.set(what, k);
+      k.n++;
+      const p = person && { name: String(person.Name || person.name || ""), cn: person.cn || cnOf(person) };
+      if (p && (p.name || p.cn)) k.people.push(p);
+      if (o && o.phone) k.phone = o.phone;
+      if (o && o.skip) k.skip = o.skip;
+      if (o && o.loud) k.loud = true;
+      const rows = (o && o.buttons && o.buttons.inline_keyboard) || [];
+      if (!k.buttons) k.buttons = [].concat(...rows).map((b) => b.text).join(" · ");
+    },
+    // Never throws: the candidates have their message already.
+    async send() {
+      if (!token || !kinds.size) return;
+      const list = [...kinds];
+      kinds.clear();
+      try {
+        const settings = await readSettings(db);
+        if (settings.notify_admin_copies === "no") return;
+        for (const [what, k] of list) {
+          const who = k.people.slice(0, 40).map((p) => escHtml(p.name) + (p.cn ? " · <code>" + escHtml(p.cn) + "</code>" : ""));
+          const many = k.n > 1;
+          const head = "👁 <b>" + escHtml(what) + "</b>\n" + (many ? "Sent to " + k.n + " people" + (who.length ? ":\n• " + who.join("\n• ") + (k.people.length > 40 ? "\n… and " + (k.people.length - 40) + " more" : "") : "")
+            : "Sent to " + (who[0] || "a candidate") + (k.phone ? "\n" + escHtml(k.phone) : "")) +
+            (many && k.people.length ? "\n\n<i>What the first one got, the others with their own details:</i>" : "\n\n<i>The message:</i>");
+          const foot = k.buttons ? "\n\n<i>Buttons: " + escHtml(k.buttons) + "</i>" : "";
+          const whole = head + "\n\n" + k.text + foot;
+          const parts = whole.length > 4000 ? [head, k.text] : [whole];
+          await Promise.all(adminIdsOf(settings).filter((id) => k.skip.indexOf(id) === -1).map(async (id) => {
+            for (const text of parts) {
+              const r = await sendTelegram(token, "sendMessage", { chat_id: id, text, parse_mode: "HTML", disable_web_page_preview: true, disable_notification: !k.loud });
+              if (!r || !r.ok) console.error("Copy for an admin not sent", (r && r.description) || "");
+            }
+          }));
+        }
+      } catch (e) { console.error("Copies for the admins not sent", String(e)); }
+    },
+  };
+  return self;
+}
+async function sendCopy(db, token, what, text, person, o) {
+  const c = sentCopies(db, token);
+  c.add(what, text, person, o);
+  await c.send();
+}
+
 function fmtDayMonth(ms) {
   const d = new Date(ms + UZT_OFFSET_MS);
   return d.getUTCDate() + " " + MONTHS[d.getUTCMonth()] + " " + d.getUTCFullYear();
@@ -3055,24 +3117,23 @@ async function confirmFromChat(db, token, chatId, env, cn) {
   if (!linked) return null;
   const settings = await readSettings(db);
   const botTexts = await loadBotTexts(db);
+  const text = "✅ <b>Registration confirmed!</b>\n\n" + registrationText(linked.row, settings, botTexts, botTexts.bot_text_registration_success_prefix);
   await sendTelegram(token, "sendMessage", {
-    chat_id: chatId,
-    text: "✅ <b>Registration confirmed!</b>\n\n" + registrationText(linked.row, settings, botTexts, botTexts.bot_text_registration_success_prefix),
+    chat_id: chatId, text,
     parse_mode: "HTML", disable_web_page_preview: true, reply_markup: getReplyKeyboard(),
   });
   for (const other of linked.warn) {
-    await sendTelegram(token, "sendMessage", {
-      chat_id: other,
-      text: "ℹ️ Another Telegram account was linked to the registration of <b>" + escHtml(linked.row.Name || "") + "</b>. " +
-        "It does not see your results. If this was not you, tell the test centre.",
-      parse_mode: "HTML",
-    });
+    const warning = "ℹ️ Another Telegram account was linked to the registration of <b>" + escHtml(linked.row.Name || "") + "</b>. " +
+      "It does not see your results. If this was not you, tell the test centre.";
+    await sendTelegram(token, "sendMessage", { chat_id: other, text: warning, parse_mode: "HTML" });
+    await sendCopy(db, token, "Another account linked", warning, linked.row);
   }
-  await announceRegistration(env, settings, linked.row, "New registration");
+  await announceRegistration(env, settings, linked.row, "New registration", text);
   return linked.row;
 }
 
-async function announceRegistration(env, settings, row, title) {
+async function announceRegistration(env, settings, row, title, text) {
+  if (settings.notify_admin_copies !== "no") return sendCopy(env.MOCK_DB, env.BOT_TOKEN, title, text, row, { phone: formatPhoneForSheet(row.Phone), loud: settings.notify_admin_registrations === "yes" });
   if (settings.notify_admin_registrations !== "yes") return;
   const speak = normalizeTimeLabel(row.SpeakingTime);
   await tellAdmins(env, "🆕 <b>" + title + "</b>\n" + escHtml(row.Name || "") + " · <code>" + cnOf(row) + "</code>\n" +
@@ -3081,8 +3142,9 @@ async function announceRegistration(env, settings, row, title) {
 
 // A freed seat matters to the admins even when registration notices are off.
 async function announceCancel(env, row) {
+  const copy = (await readSettings(env.MOCK_DB)).notify_admin_copies === "no" ? "" : "\n\n<i>They received:</i>\n\n" + (await loadBotTexts(env.MOCK_DB)).bot_text_cancellation;
   await tellAdmins(env, "❌ <b>Seat cancelled by the candidate</b>\n" + escHtml(row.Name || "") + " · <code>" + cnOf(row) + "</code>\n" +
-    escHtml(String(row.Session || "").replace(/ \(est\.\)$/, "")) + "\n" + escHtml(formatPhoneForSheet(row.Phone)));
+    escHtml(String(row.Session || "").replace(/ \(est\.\)$/, "")) + "\n" + escHtml(formatPhoneForSheet(row.Phone)) + copy);
 }
 
 // Buttons under messages. Every action checks again who is pressing it.
@@ -3191,12 +3253,17 @@ async function adminAccessAnswer(db, token, env, act, arg, replace, original) {
   const cn = p[0], chat = Number(p[1]);
   if (!isCandidateNumber(cn) || !chat) return;
   const head = escHtml((original.split("\n\n")[1] || "Results access request") + " · " + cn);
+  const person = { cn, name: ((await candidateDirectory(db))[cn] || {}).name };
   if (act === "gn") {
-    await sendTelegram(token, "sendMessage", { chat_id: chat, text: "The test centre could not confirm your request for candidate " + cn + ". Please contact them directly." });
+    const text = "The test centre could not confirm your request for candidate " + cn + ". Please contact them directly.";
+    await sendTelegram(token, "sendMessage", { chat_id: chat, text });
+    await sendCopy(db, token, "Results access refused", text, person);
     return replace(head + "\n\n❌ Refused");
   }
   await grantResults(db, chat, cn);
-  await sendTelegram(token, "sendMessage", { chat_id: chat, text: "🔓 The test centre has opened the results of candidate " + cn + " for you." });
+  const opened = "🔓 The test centre has opened the results of candidate " + cn + " for you.";
+  await sendTelegram(token, "sendMessage", { chat_id: chat, text: opened });
+  await sendCopy(db, token, "Results access given", opened + "\n\n<i>Then their results and the result document.</i>", person);
   await deliverResult(db, token, chat, env, cn);
   return replace(head + "\n\n✅ Access given");
 }
@@ -3273,8 +3340,12 @@ async function adminFind(token, env, chatId, query) {
   });
 }
 
+async function personOfChat(db, chat) {
+  return (await seatsOfChat(db, chat))[0] || { name: "Telegram user " + chat };
+}
+
 // An admin's reply to a forwarded question goes back to the person who asked.
-async function relayAdminReply(token, message) {
+async function relayAdminReply(db, token, message) {
   const src = message.reply_to_message;
   const m = src && String(src.text || "").match(/#u(\d+)\s*$/);
   if (!m) return false;
@@ -3282,6 +3353,8 @@ async function relayAdminReply(token, message) {
   await sendTelegram(token, "sendMessage", { chat_id: to, text: "💬 <b>Test centre:</b>", parse_mode: "HTML" });
   const r = await sendTelegram(token, "copyMessage", { chat_id: to, from_chat_id: message.chat.id, message_id: message.message_id });
   await sendTelegram(token, "sendMessage", { chat_id: message.chat.id, text: r && r.ok ? "Answer delivered ✅" : "Not delivered: " + ((r && r.description) || "no answer from Telegram") });
+  // The other admins; whoever wrote it has it in front of them.
+  if (r && r.ok) await sendCopy(db, token, "Answer to a question", "💬 <b>Test centre:</b>\n" + escHtml(message.text || message.caption || "(a photo or a file)").slice(0, 3500), await personOfChat(db, to), { skip: [message.chat.id] });
   return true;
 }
 
@@ -3335,6 +3408,8 @@ async function adminCandidateAction(env, body) {
     const chats = chatsAllowedFor(await tgAccessIndex(db), cn, dir[cn] && dir[cn].phone);
     if (!chats.length) return jsonResp({ ok: false, error: "This candidate has not confirmed their number in the bot. Send them a results link instead." }, 409);
     for (const c of chats) await deliverResult(db, token, c, env, cn);
+    const known = latestRowOf(await allResultRows(db), cn);
+    await sendCopy(db, token, "Results sent", (known ? resultMessage(known) : "The results that are ready so far.") + "\n\n<i>And the result document, if there is one.</i>", { cn, name: dir[cn] && dir[cn].name });
     return jsonResp({ ok: true, sent: chats.length }, 200);
   }
 
@@ -3372,7 +3447,9 @@ async function adminCandidateAction(env, body) {
     await db.put("Registrations", JSON.stringify(regs.filter((r) => r !== row)));
     if (body.notify !== false && token) {
       const texts = await loadBotTexts(db);
-      for (const c of chats) await sendTelegram(token, "sendMessage", { chat_id: c, text: texts.bot_text_cancellation, parse_mode: "HTML" });
+      let ok = false;
+      for (const c of chats) { const r = await sendTelegram(token, "sendMessage", { chat_id: c, text: texts.bot_text_cancellation, parse_mode: "HTML" }); if (r && r.ok) ok = true; }
+      if (ok) await sendCopy(db, token, "Registration cancelled by the test centre", texts.bot_text_cancellation, row);
     }
     return jsonResp({ ok: true, told: chats.length }, 200);
   }
@@ -3386,10 +3463,12 @@ async function adminCandidateAction(env, body) {
     const text = String(body.text || "").trim().slice(0, 3500);
     if (!text) return jsonResp({ ok: false, error: "Type a message" }, 400);
     let sent = 0, error = "";
+    const full = "💬 <b>Test centre:</b>\n" + escHtml(text);
     for (const c of chats) {
-      const r = await sendTelegram(token, "sendMessage", { chat_id: c, text: "💬 <b>Test centre:</b>\n" + escHtml(text), parse_mode: "HTML" });
+      const r = await sendTelegram(token, "sendMessage", { chat_id: c, text: full, parse_mode: "HTML" });
       if (r && r.ok) sent++; else error = (r && r.description) || "no answer from Telegram";
     }
+    if (sent) await sendCopy(db, token, "Message from the test centre", full, row);
     return jsonResp({ ok: sent > 0, sent, error: sent ? undefined : error }, 200);
   }
   return jsonResp({ ok: false, error: "Unknown action" }, 400);
@@ -3437,15 +3516,17 @@ async function pushResults(env, opts) {
     queue.push({ r, cn, key, sig, proven, loose, changed: !!prev && !prev.q });
   }
   out.remaining = Math.max(0, queue.length - RESULT_BATCH);
+  const copies = sentCopies(db, token), pages = queue.length ? await pageButton(env, "📈 Stats and progress") : [];
   await Promise.all(queue.slice(0, RESULT_BATCH).map(async (it) => {
     let ok = false;
+    const msg = it.proven.length
+      ? { text: resultMessage(it.r, it.changed ? "Your results were updated" : "Your results are ready"),
+          reply_markup: { inline_keyboard: [[{ text: "📄 Get my result document", callback_data: "res:" + it.cn }]].concat(pages) } }
+      : { text: "📊 <b>Results are ready</b> for candidate <code>" + it.cn + "</code>.\n\nThey are private: press the button and confirm your phone number to open them.",
+          reply_markup: { inline_keyboard: [[{ text: "🔒 Open my results", callback_data: "vp" }]] } };
     for (const c of it.proven.length ? it.proven : it.loose) {
       try {
-        const res = await sendTelegram(token, "sendMessage", it.proven.length
-          ? { chat_id: c, text: resultMessage(it.r, it.changed ? "Your results were updated" : "Your results are ready"), parse_mode: "HTML",
-              reply_markup: { inline_keyboard: [[{ text: "📄 Get my result document", callback_data: "res:" + it.cn }]].concat(await pageButton(env, "📈 Stats and progress")) } }
-          : { chat_id: c, text: "📊 <b>Results are ready</b> for candidate <code>" + it.cn + "</code>.\n\nThey are private: press the button and confirm your phone number to open them.", parse_mode: "HTML",
-              reply_markup: { inline_keyboard: [[{ text: "🔒 Open my results", callback_data: "vp" }]] } });
+        const res = await sendTelegram(token, "sendMessage", Object.assign({ chat_id: c, parse_mode: "HTML" }, msg));
         if (res && res.ok) ok = true; else console.error("Result message refused for candidate " + it.cn, res && res.description);
       } catch (e) { console.error("Result message failed for candidate " + it.cn, String(e)); }
     }
@@ -3455,9 +3536,11 @@ async function pushResults(env, opts) {
       return;
     }
     if (it.proven.length) out.sentCount++; else out.asked++;
+    copies.add(!it.proven.length ? "Results ready, number not confirmed yet" : it.changed ? "Results updated" : "Results ready", msg.text, { cn: it.cn, name: (dir[it.cn] && dir[it.cn].name) || it.r.Name }, { buttons: msg.reply_markup });
     told[it.key] = { s: it.sig, t: Date.now(), q: it.proven.length ? undefined : 1 };
   }));
   if (queue.length) await db.put("ResultsNotified", JSON.stringify(told));
+  await copies.send();
   return out;
 }
 
@@ -3475,7 +3558,7 @@ async function botHealth(env) {
     setup: (await env.MOCK_DB.get("BotSetup", "json")) || null,
     botError: (await env.MOCK_DB.get("bot_last_error", "json")) || null,
     cronError: settings.cron_last_error || "",
-    adminIds: adminIdsOf(settings).slice(1), notifyRegistrations: settings.notify_admin_registrations === "yes",
+    adminIds: adminIdsOf(settings).slice(1), notifyRegistrations: settings.notify_admin_registrations === "yes", copies: settings.notify_admin_copies !== "no",
   };
 }
 
@@ -3601,7 +3684,7 @@ async function sendAllReminders(db, token, opts) {
     return out;
   }
 
-  const CONCURRENCY = 5;
+  const CONCURRENCY = 5, copies = sentCopies(db, token);
   for (let i = 0; i < regs.length; i += CONCURRENCY) {
     await Promise.all(regs.slice(i, i + CONCURRENCY).map(async (reg) => {
       const label = String(reg.Name || reg.name || "Student") + " " + cnOf(reg);
@@ -3616,9 +3699,10 @@ async function sendAllReminders(db, token, opts) {
           if (res && res.ok) ok = true;
         } catch (e) {}
       }
-      if (ok) out.sent++; else { out.failed++; out.failedNames.push(label); }
+      if (ok) { out.sent++; copies.add("Test reminder", messageFor(reg), reg, { buttons: buttonsFor(reg) }); } else { out.failed++; out.failedNames.push(label); }
     }));
   }
+  await copies.send();
   return out;
 }
 
@@ -3945,6 +4029,7 @@ async function handleAdminRoute(request, env, url, subPath, qsParams, ctx) {
     const settings = await readSettings(db);
     settings.admin_chat_ids = JSON.stringify(ids);
     settings.notify_admin_registrations = body && body.notify ? "yes" : "no";
+    if (body && body.copies !== undefined) settings.notify_admin_copies = body.copies ? "yes" : "no";
     await db.put("Settings", JSON.stringify(settings));
     return jsonResp({ ok: true, ids }, 200);
   }
@@ -4335,6 +4420,7 @@ async function processBroadcast(id, env) {
         "Sent: <b>" + rec.sent.length + "</b>\n" +
         "Failed: <b>" + rec.failed.length + "</b>\n" +
         "Recipients: <b>" + rec.recipients.length + "</b>");
+      if (rec.sent.length) await sendCopy(db, token, "Broadcast", rec.text, { name: rec.sent.length + (rec.sent.length === 1 ? " person" : " people") }, { skip: rec.sent });
     } catch (e) {}
   } catch (err) {
     // Leave the record in "running" so the cron can resume it.
@@ -4744,13 +4830,13 @@ async function sendPaymentReminders(db, token, settings) {
   if (!Array.isArray(regs)) regs = [];
   var users = (await db.get("TelegramUsers", "json")) || {};
 
-  var sent = 0, failed = 0, unlinked = 0;
+  var sent = 0, failed = 0, unlinked = 0, copies = sentCopies(db, token);
   var seen = {};
   for (const reg of regs) {
     if (reg.Confirmed !== true || reg.NoSeat === "session") continue; // a held seat is not a registration yet, a removed one not any more
     var cids = regChats(users, reg);
     if (!cids.length) { unlinked++; continue; }
-    var msg = renderPaymentReminderText(template, reg, settings);
+    var msg = renderPaymentReminderText(template, reg, settings), got = false;
     for (const cid of cids) {
       var key = cid + ":" + (reg.CandidateNumber || "");
       if (seen[key]) continue;
@@ -4762,10 +4848,12 @@ async function sendPaymentReminders(db, token, settings) {
           parse_mode: "HTML",
           disable_web_page_preview: true,
         });
-        if (res && res.ok) sent++; else failed++;
+        if (res && res.ok) { sent++; got = true; } else failed++;
       } catch (e) { failed++; }
     }
+    if (got) copies.add("Payment reminder", msg, reg);
   }
+  await copies.send();
   return { sent: sent, failed: failed, unlinked: unlinked };
 }
 
@@ -5368,7 +5456,7 @@ async function applySeatMoves(env, was, settings, crowd) {
   for (const m of moves) waiting[m.cn] = { from: waiting[m.cn] ? waiting[m.cn].from : m.from, to: m.to, at: Date.now(), ...(m.back ? { back: true } : {}) };
   for (const m of sorries) waiting[m.cn] = { from: m.from, to: m.to || null, at: Date.now(), sorry: m.sorry };
   await db.put("MoveNotices", JSON.stringify(waiting));
-  const sent = await sendMoveNotices(env), untold = moves.concat(sorries).filter((m) => sent.failed.includes(m.cn));
+  const copies = sentCopies(db, env.BOT_TOKEN), sent = await sendMoveNotices(env, copies), untold = moves.concat(sorries).filter((m) => sent.failed.includes(m.cn));
   const line = (m) => "• " + escHtml(m.name) + " · <code>" + m.cn + "</code>: " + (m.from.session !== m.to.session ? "session " + m.from.session + " → " + m.to.session + (m.to.speak ? ", " : "") : "") +
     (m.to.speak ? "speaking " + (m.from.speak && m.from.speak !== m.to.speak ? m.from.speak + " → " : "") + m.to.speak : m.from.speak ? ", no speaking" : "");
   const some = (l, f) => l.slice(0, 30).map(f).join("\n") + (l.length > 30 ? "\n… and " + (l.length - 30) + " more" : "");
@@ -5381,11 +5469,13 @@ async function applySeatMoves(env, was, settings, crowd) {
   await tellAdmins(env, lines.join("\n\n") +
     (untold.length ? "\n\n📵 <b>Not told, please call them:</b>\n" + some(untold, (m) => "• " + escHtml(m.name) + " · <code>" + m.cn + "</code>") : "") +
     (older.length ? "\n\n⚠️ <b>Still no free time for:</b>\n" + some(older, (m) => "• " + escHtml(m.name) + " · <code>" + m.cn + "</code>") : ""));
+  await copies.send(); // after the summary
   return { moves, stuck, sorry: sorries.map((m) => m.cn), told: sent.told, failed: sent.failed, left: sent.left };
 }
 
 const NOTICE_BATCH = 20;
-async function sendMoveNotices(env) {
+async function sendMoveNotices(env, held) {
+  const copies = held || sentCopies(env.MOCK_DB, env.BOT_TOKEN);
   const db = env.MOCK_DB, waiting = (await db.get("MoveNotices", "json")) || {}, cns = Object.keys(waiting).slice(0, NOTICE_BATCH), out = { told: [], failed: [], left: 0 };
   if (!cns.length || !env.BOT_TOKEN) return out;
   // Taken off the list first: a message sent twice is worse than one the admin is told about.
@@ -5419,7 +5509,9 @@ async function sendMoveNotices(env) {
       catch (e) { console.error("New time not told to candidate " + cn, String(e)); }
     }
     (ok ? out.told : out.failed).push(cn);
+    if (ok) copies.add(n.sorry === "session" ? "No seat left" : n.sorry ? "No speaking time left" : n.back ? "Seat found again" : n.from.session === n.to.session ? "Speaking time changed" : "Test time changed", text, row, b ? { buttons: { inline_keyboard: [[b]] } } : null);
   }));
+  if (!held) await copies.send();
   return out;
 }
 
@@ -5582,11 +5674,9 @@ async function miniRegister(db, user, body) {
 
 async function tellRegistered(env, chat, row, edited) {
   const settings = await readSettings(env.MOCK_DB), texts = await loadBotTexts(env.MOCK_DB);
-  await sendTelegram(env.BOT_TOKEN, "sendMessage", {
-    chat_id: chat, parse_mode: "HTML", disable_web_page_preview: true, reply_markup: getReplyKeyboard(),
-    text: registrationText(row, settings, texts, edited ? texts.bot_text_registration_updated_prefix : texts.bot_text_registration_success_prefix),
-  });
-  await announceRegistration(env, settings, row, edited ? "Registration changed" : "New registration");
+  const text = registrationText(row, settings, texts, edited ? texts.bot_text_registration_updated_prefix : texts.bot_text_registration_success_prefix);
+  await sendTelegram(env.BOT_TOKEN, "sendMessage", { chat_id: chat, parse_mode: "HTML", disable_web_page_preview: true, reply_markup: getReplyKeyboard(), text });
+  await announceRegistration(env, settings, row, edited ? "Registration changed" : "New registration", text);
 }
 
 async function handleTgApi(request, env, subPath, body, ctx) {
