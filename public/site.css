@@ -126,7 +126,7 @@ body::before { content: none; }
 .tg-card { margin: 0; padding: 18px 20px; border: 0; } .tg-card-title { font-size: 16px; } .tg-card-sub { font-size: 14.5px; } .tg-card-link { font-size: 15px; }
 .manage-acts { display: flex; flex-wrap: wrap; gap: 10px; } .manage-acts > * { width: auto; margin: 0; padding: 0 18px; } .manage-acts .btn-danger { margin-left: auto; border-color: transparent; }
 
-.site-footer { display: flex; flex-wrap: wrap; gap: 6px 24px; margin-top: 44px; font-size: 15px; } .site-footer a { padding: 8px 0; color: var(--muted); text-decoration: none; } .site-footer a:hover { color: var(--accent); text-decoration: underline; } #adminFab { margin-left: auto; }
+.site-footer { display: flex; flex-wrap: wrap; gap: 6px 24px; margin-top: 44px; font-size: 15px; } .site-footer a { padding: 8px 0; color: var(--muted); text-decoration: none; } .site-footer a:hover { color: var(--accent); text-decoration: underline; }
 button.admin-fab { right: 20px; bottom: 20px; left: auto; background: var(--navy); color: #fff; }
 
 /* ---------- admin ---------- */

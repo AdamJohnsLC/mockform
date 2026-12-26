@@ -27,6 +27,7 @@ var Shell = (function () {
   function show(yes) { nav.hidden = !yes; enter.hidden = yes; document.body.classList.toggle("has-tabs", yes); }
   var known = false, teacher = false; try { known = !!localStorage.getItem("mf-in"); teacher = !!localStorage.getItem("mf-t"); } catch (e) {}
   draw(teacher); at(now); show(known);
+  if (window.TgWindow) document.getElementById("bar-staff").hidden = true; // in the bot the staff have /admin
   if (window.Account) Account.info.then(function (i) { if (!i.ok) return; if (i.user && !!i.user.teacher !== teacher) { draw(!!i.user.teacher); at(now); } show(!!i.user); });
   return { at: at };
 })();

@@ -254,7 +254,7 @@
     });
   }
   // Staff signed in on the admin page may have no account here.
-  Account.info.then(function (i) { if (i.ok && !i.user) ask("list").then(function (d) { if (d.ok) { var a = document.createElement("a"); a.className = "mark"; a.href = "/register#/admin"; a.textContent = "Admin"; $("bar-in").replaceWith(a); } }); });
+  Account.info.then(function (i) { if (i.ok && !i.user) ask("list").then(function (d) { if (d.ok) $("bar-in").remove(); }); });
   document.addEventListener("account-in", function () { location.reload(); });
   setInterval(function () { if (rows && !document.hidden) load(); }, 30000);
   document.addEventListener("visibilitychange", function () { if (rows && !document.hidden) load(); });
