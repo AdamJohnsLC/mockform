@@ -404,3 +404,14 @@ test("a sign-in message is never copied", async () => {
   await s.call("POST", "/bot", { message: { message_id: 1, chat: { id: 5551, type: "private" }, from: { id: 5551, first_name: "A" }, text: "/login" } }, { "X-Telegram-Bot-Api-Secret-Token": "hook" });
   await new Promise((r) => setTimeout(r, 300)); assert.ok(told(5551).length > 0); assert.equal(told(ADM).length, 0);
 });
+
+test("the staff see one person's tests with their question types; nobody else does", async () => {
+  const s = site({ Registrations: [seat("100001", "Ali", ""), seat("100002", "Ali", "", { Phone: "998901000011" }), seat("100003", "Vali", "", { Phone: "998901000011" })] });
+  for (const [cn, t] of [["100001", "test-1"], ["100002", "test-2"], ["100003", "test-1"]])
+    await s.call("POST", "/api/results/submit", { CandidateNumber: cn, TestID: t, AttemptID: "attempt-" + cn + "-abcdef", Listening: "6,5", Reading: "-", ListeningRaw: 1, Stage: "listening", Marks: { listening: [[1, "gap-fill", 1], [2, "mcq", 0]] } });
+  assert.equal((await s.call("GET", "/api/admin/results/person?cn=100001")).status, 403);
+  assert.equal((await s.call("GET", "/api/admin/results/person?cn=x", null, ADMIN)).status, 400);
+  const r = (await s.call("GET", "/api/admin/results/person?cn=100001", null, ADMIN)).json.results;
+  assert.deepEqual(r.map((x) => x.cn).sort(), ["100001", "100002"], "both numbers of Ali, not Vali on the same phone");
+  assert.deepEqual(r[0].marks.listening, [[1, "gap-fill", 1], [2, "mcq", 0]]); assert.ok(!("attempt" in r[0]));
+});

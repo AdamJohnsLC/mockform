@@ -154,6 +154,9 @@
     out.append(box);
     return out;
   }
+  // Question types under a result; what was chosen stays while the page updates itself.
+  var picked = { all: false, skill: "listening", more: false };
+  function kinds(list, r) { var box = el("div", { class: "kinds" }); Breakdown.kinds(box, list, r, picked); return box; }
   function printButton() { return el("button", { class: "btn quiet", type: "button", onclick: function () { print(); } }, "Print or save as PDF"); }
 
   function mine(who, first) {
@@ -174,7 +177,7 @@
       if (part && Breakdown.has(r, part)) { now = null; return stats(r); }
       var note = r.state === "taking" ? "The test is still going. This page updates by itself." : "New marks appear here by themselves.";
       page.replaceChildren(result(d.name, r, now && key(now) === key(r) ? now : null, function (s) { part = s; now = null; history.pushState({ test: key(r), part: s, inside: true }, ""); draw(d); scrollTo(0, 0); page.focus({ preventScroll: true }); }),
-        el("div", { class: "under" }, overall(r) === null ? el("p", { class: "live" }, note) : el("p"), printButton()));
+        el("div", { class: "under" }, overall(r) === null ? el("p", { class: "live" }, note) : el("p"), printButton()), kinds(list, r));
       now = r;
       var rest = list.filter(function (x) { return x !== r; });
       if (!rest.length) return;
@@ -182,7 +185,7 @@
       SKILLS.concat("overall").forEach(function (s) { head.append(el("th", { scope: "col" }, NAMES[s])); });
       rest.forEach(function (x) {
         body.append(line(x, x.test, day(x.at), function () {
-          chosen = key(x); part = ""; now = null; history.pushState({ test: chosen }, ""); draw(d);
+          chosen = key(x); part = ""; picked.all = false; now = null; history.pushState({ test: chosen }, ""); draw(d);
           scrollTo({ top: 0, behavior: still ? "auto" : "smooth" }); page.focus({ preventScroll: true });
         }));
       });
@@ -250,14 +253,22 @@
       for (var h in heads) { if (h === sort) heads[h].setAttribute("aria-sort", down ? "descending" : "ascending"); else heads[h].removeAttribute("aria-sort"); }
       [].forEach.call(box.children, function (b) { b.setAttribute("aria-pressed", String(b.dataset.w === when)); });
       facts.replaceChildren(facts.firstChild, fact(taking, "taking a test now"), fact(span.length - taking, { today: "finished today", week: "finished in 7 days", all: "finished in all" }[when]), fact(mean("listening", span), "average Listening"), fact(mean("reading", span), "average Reading"));
-      body.replaceChildren.apply(body, list.map(function (r) { return line(r, r.name || "Not registered", "No. " + r.cn, function () { history.pushState({ sheet: key(r) }, ""); open(r); }, true, live ? prev[key(r)] || {} : null); }));
+      body.replaceChildren.apply(body, list.map(function (r) { return line(r, r.name || "Not registered", "No. " + r.cn, function () { history.pushState({ sheet: key(r) }, ""); picked.all = false; open(r); }, true, live ? prev[key(r)] || {} : null); }));
       empty.hidden = !!list.length;
       empty.textContent = q ? "Nobody matches “" + search.value.trim() + "”." : when === "today" ? "No results today yet. They appear here by themselves." : "No results yet.";
     }
     function open(r, was) {
       opened = key(r);
-      sheet.replaceChildren(result(r.name || "Not registered", r, was), el("div", { class: "under" }, el("p"), printButton(), el("button", { class: "btn", type: "button", onclick: function () { sheet.close(); } }, "Close")));
+      var types = el("div", { class: "kinds" }), told = el("p", { class: "told", role: "status" }, "Loading the question types…"), id = opened;
+      sheet.replaceChildren(result(r.name || "Not registered", r, was), types, el("div", { class: "under" }, told, printButton(), el("button", { class: "btn", type: "button", onclick: function () { sheet.close(); } }, "Close")));
       if (!sheet.open) sheet.showModal();
+      // Everybody's marks at once would be heavy: they are asked for one person, when opened.
+      ask("/api/admin/results/person?cn=" + encodeURIComponent(r.cn)).then(function (d) {
+        if (opened !== id || !types.isConnected) return;
+        told.textContent = d.error ? "The question types could not be loaded. Open the result again." : "";
+        var one = (d.results || []).filter(function (x) { return key(x) === id; })[0];
+        if (!d.error && !Breakdown.kinds(types, d.results, one, picked)) told.textContent = "No question types were kept for this test.";
+      });
     }
     function reopen(at) { (all || []).forEach(function (r) { if (key(r) === at.sheet) open(r); }); }
     onMove = function (at) { if (at.sheet) reopen(at); else if (sheet.open) sheet.close(); };

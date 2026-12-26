@@ -82,6 +82,7 @@ main { max-width: 1180px; margin: 0 auto; padding: 0 28px 72px; }
 .axis .steps span { display: block; text-align: right; }
 .under { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; margin-top: 24px; }
 .under > :first-child { margin-right: auto; }
+.told { color: var(--soft); font-size: 15px; }
 .live { display: flex; align-items: center; gap: 12px; color: var(--soft); font-size: 15px; }
 .live::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--good); animation: beat 2.4s ease-out infinite; }
 @keyframes beat { from { box-shadow: 0 0 0 0 color-mix(in srgb, var(--good) 50%, transparent); } 70%, to { box-shadow: 0 0 0 9px transparent; } }

@@ -1249,6 +1249,12 @@ async function withMarks(env, entries) {
   });
 }
 
+// Every test of one person, their earlier numbers too; somebody else on a shared phone keeps their own.
+async function resultsOfPerson(db, dir, cn) {
+  const me = dir[cn], name = (d) => String(d.name || "").trim().toLowerCase();
+  return (await resultEntries(db)).filter((e) => e.cn === cn || (me && dir[e.cn] && me.phone && dir[e.cn].phone === me.phone && name(dir[e.cn]) === name(me)));
+}
+
 // Two ways in, both of them proof: the candidate number with the phone number it was
 // registered with (what the bot asks for too), or the secret id of one finished test,
 // which only the computer it was taken on knows and which opens that test alone.
@@ -1268,9 +1274,7 @@ async function handleResultView(env, body, ctx) {
   const right = !!dir[cn] && dir[cn].phone === phone;
   if (await askRoster(env, { op: "gate", key: cn, miss: !right })) return jsonResp({ ok: false, error: "TOO_MANY" }, 429);
   if (!right) return jsonResp({ ok: false, error: "NO_MATCH" }, 404);
-  // Earlier numbers of the same person; somebody else on a shared phone keeps their own.
-  const same = (x) => dir[x] && dir[x].phone === phone && dir[x].name.trim().toLowerCase() === dir[cn].name.trim().toLowerCase();
-  const list = (await resultEntries(db)).filter((e) => e.cn === cn || same(e.cn));
+  const list = await resultsOfPerson(db, dir, cn);
   await lookForMarks(env, ctx, list.map(forPage));
   return jsonResp({ ok: true, name: dir[cn].name, cn, results: await withMarks(env, list.slice(0, 40)) }, 200);
 }
@@ -3993,6 +3997,12 @@ async function handleAdminRoute(request, env, url, subPath, qsParams, ctx) {
   if (subPath === "/admin/results" && method === "GET") {
     const dir = await candidateDirectory(db);
     return jsonResp({ ok: true, results: (await resultEntries(db)).slice(0, 2000).map((e) => Object.assign(forPage(e), { name: (dir[e.cn] && dir[e.cn].name) || e.name || "", known: !!dir[e.cn] })) }, 200);
+  }
+  // One person's tests with their question types, for the window the staff open.
+  if (subPath === "/admin/results/person" && method === "GET") {
+    const cn = String(url.searchParams.get("cn") || "");
+    if (!isCandidateNumber(cn)) return jsonResp({ ok: false, error: "BAD_REQUEST" }, 400);
+    return jsonResp({ ok: true, results: await withMarks(env, (await resultsOfPerson(db, await candidateDirectory(db), cn)).slice(0, 40)) }, 200);
   }
   // What a new timetable would do to the seats already taken: {Settings: {…}} as it would be saved.
   if (subPath === "/admin/seatcheck" && method === "POST") {

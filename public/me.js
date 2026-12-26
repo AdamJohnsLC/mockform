@@ -20,17 +20,18 @@
     var book = seat && seat.noSeat === "session" ? "<p>We are sorry: your session was cancelled and the others are full. If a seat becomes free, we give it to you and write to you in Telegram.</p>"
       : seat ? "<p>Your test is on <b>" + date + "</b> at <b>" + esc(seat.session) + "</b>. The bands for Listening and Reading appear here as soon as you finish.</p>"
       : "<p>The bands for Listening and Reading appear here as soon as you finish a test.</p>" + (!t.closed && t.date ? '<p><a class="go" href="/register">Register for ' + date + "</a></p>" : "");
-    return "<h1>Your results</h1>" + people() + (list.length ? '<ul class="tests">' + list.map(function (x) {
-      return "<li><h2>" + esc(x.test) + "<small>" + esc(x.state === "taking" ? "Being taken now" : day(x.at)) + "</small>" + (x.file ? '<a class="file" href="/api/account/file?cn=' + encodeURIComponent(x.cn) + "&test=" + encodeURIComponent(x.testId) + '" target="_blank" rel="noopener">Answers and essays</a>' : "") + "</h2>" + ALL.map(function (s) {
+    return "<h1>Your results</h1>" + people() + (list.length ? list.map(function (x, i) {
+      // The newest test, its question types, then the earlier ones.
+      return (i ? "" : '<ul class="tests">') + (i === 1 ? '</ul><div id="types"></div><h2 class="earlier">Earlier tests</h2><ul class="tests">' : "") + "<li><h2>" + esc(x.test) + "<small>" + esc(x.state === "taking" ? "Being taken now" : day(x.at)) + "</small>" + (x.file ? '<a class="file" href="/api/account/file?cn=' + encodeURIComponent(x.cn) + "&test=" + encodeURIComponent(x.testId) + '" target="_blank" rel="noopener">Answers and essays</a>' : "") + "</h2>" + ALL.map(function (s) {
         var in1 = "<span>" + NAME[s] + "</span><b>" + band(x[s]) + "</b>";
         return Breakdown.has(x, s) ? '<a class="cell" href="#' + [x.cn, x.testId, s].map(encodeURIComponent).join("/") + '" aria-label="' + NAME[s] + " " + band(x[s]) + ', see the stats">' + in1 + "<em>See stats</em></a>" : '<div class="cell">' + in1 + (waits(x, s) ? "<em>Not marked yet</em>" : "") + "</div>";
       }).join("") + "</li>";
-    }).join("") + "</ul>" + (list.some(function (x) { return !x.marks && x.state !== "taking"; }) ? '<p class="quiet">Tests without “See stats” were taken before question stats existed. Only their bands were kept.</p>' : "")
+    }).join("") + "</ul>" + (list.length === 1 ? '<div id="types"></div>' : "") + (list.some(function (x) { return !x.marks && x.state !== "taking"; }) ? '<p class="quiet">Tests without “See stats” were taken before question stats existed. Only their bands were kept.</p>' : "")
       : '<div class="empty"><h2>No results yet</h2>' + book + (data.phone ? "" : '<p class="quiet">Took a test before? <a data-telegram href="https://t.me/ajmockbot?start=results" target="_blank" rel="noopener">Confirm your phone number in the bot</a> to find it.</p>') + "</div>");
   }
 
   // ---------- Progress ----------
-  var graphs = [];
+  var graphs = [], picked = { all: false, skill: "listening", more: false };
   // One line, one scale. points: {v, label, title}; the numbers are written on the line itself.
   function graph(box, points, scale, move) {
     var W = Math.max(260, box.clientWidth), H = scale.h || 250, L = scale.step > 1 ? 54 : 40, R = 26, T = 30, B = 34, n = points.length, fit = Math.max(1, Math.ceil(n / Math.max(2, Math.floor((W - L) / 84))));
@@ -82,6 +83,8 @@
     if (t && t.name && n.length > 1) who = t.name;
     page.className = still ? "" : "enter";
     page.innerHTML = t && Breakdown.has(t, m[2]) ? Breakdown.html(t, m[2], { back: "All results", sub: t.test + ", " + day(t.at) }) : tab === "progress" ? progress() : tab === "account" ? account() : results();
+    var types = document.getElementById("types");
+    if (types) Breakdown.kinds(types, tests(), tests()[0], picked, tests().length > 1 ? '<a class="bk-link" href="#progress">See how each type changes</a>' : "");
     Shell.at(tab);
     page.setAttribute("aria-busy", "false"); plot(still ? moving : "all");
   }
